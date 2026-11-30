@@ -139,7 +139,7 @@ export default defineConfig({
         returnToTopLabel: 'Return to top',
         langMenuLabel: 'Change language',
         footer: {
-          message: 'VidHarbor v0.3.0 · Self-Hosted Multi-Platform Video Library',
+          message: 'VidHarbor v0.4.0 · Self-Hosted Multi-Platform Video Library',
           copyright: 'Source available on GitHub (cyber-tao/VidHarbor)',
         },
       },
@@ -197,7 +197,7 @@ export default defineConfig({
         returnToTopLabel: '返回顶部',
         langMenuLabel: '切换语言',
         footer: {
-          message: 'VidHarbor (影坞) v0.3.0 · 自托管多平台本地视频库',
+          message: 'VidHarbor (影坞) v0.4.0 · 自托管多平台本地视频库',
           copyright: '源码托管于 GitHub (cyber-tao/VidHarbor)',
         },
       },

@@ -1,6 +1,6 @@
 # REST 与 SSE 接口参考
 
-所有接口由 FastAPI 应用（`backend/app/main.py`，版本 `0.3.0`）提供。API 返回的所有时间字段均为带显式 UTC 偏移量的 ISO-8601 字符串（如 `2026-10-24T02:00:00.000+00:00`）。
+所有接口由 FastAPI 应用（`backend/app/main.py`，版本 `0.4.0`）提供。API 返回的所有时间字段均为带显式 UTC 偏移量的 ISO-8601 字符串（如 `2026-10-24T02:00:00.000+00:00`）。
 
 ## 1. 访问令牌与会话鉴权 (`backend/app/api/access.py`) {#auth-session}
 
@@ -11,7 +11,7 @@
 
 | 方法与路径 | 是否需鉴权 | 说明 |
 | --- | --- | --- |
-| `GET /api/health` | 否 | 健康检查，返回 `{"ok": true, "version": "0.3.0"}` |
+| `GET /api/health` | 否 | 健康检查，返回 `{"ok": true, "version": "0.4.0"}` |
 | `GET /api/auth/session` | 否 | 返回 `{"required": bool, "authenticated": bool}` |
 | `POST /api/auth/session` | 否 | 请求体 `{"token": "..."}`，使用 `hmac.compare_digest` 校验并下发 30 天有效期的 `HttpOnly` `vidharbor_session` Cookie |
 | `DELETE /api/auth/session` | 否 | 清除 `vidharbor_session` 会话 Cookie |

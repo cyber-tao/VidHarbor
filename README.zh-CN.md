@@ -286,7 +286,7 @@ WantedBy=default.target
 
 ### 字幕翻译与配音
 
-在「设置 → 翻译与配音」配置服务，再到视频详情页手动新建任务。可一次选择多个目标语种，生成翻译字幕、按字幕配音或原声传译。已有字幕优先用于翻译，缺少可用源字幕时调用 ASR。详情页可切换原声和 AI 配音，并下载 SRT、VTT 和配音 MP4。
+在「设置 → 字幕与配音」配置服务，再到视频详情页手动新建任务。可一次选择多个目标语种，生成翻译字幕、按字幕配音或原声传译。已有字幕优先用于翻译，缺少可用源字幕时调用 ASR。详情页可切换原声和 AI 配音，并下载 SRT、VTT 和配音 MP4。
 
 - **OpenAI** 支持字幕翻译、ASR、按字幕配音和原声传译。Base URL 默认为 `https://api.openai.com/v1`，可填写兼容服务的完整 API 前缀。字幕翻译可选 Responses API 或 Chat Completions API，语音功能取决于该地址是否提供转录和对应 Realtime 接口。
 - **火山 Agent Plan** 的字幕翻译、ASR 和 TTS 共用一个套餐专属密钥。字幕翻译走 `/api/plan/v3`，默认使用控制台管理的 `ark-code-latest`，可指定套餐模型、协议和采样温度。识别和合成使用豆包 ASR 2.0、TTS 2.0，可配置标点、数字规范化、语义顺滑和音色、语速、音高、音量。直接从原声生成译声的模式使用 OpenAI Realtime。 [套餐模型与使用范围](https://docs.volcengine.com/docs/ark/agent-plan-personal-plan-overview?lang=zh) · [Agent Plan 专属接口](https://docs.volcengine.com/docs/ark/agent-plan-personal-opencode?lang=zh)
@@ -381,6 +381,10 @@ vidharbor/
 ├── library/                # 本地视频库（git 忽略）
 └── tools/                  # Evil0ctal 兜底服务本地克隆目录（git 忽略）
 ```
+
+## 🔄 升级说明（v0.4.0）
+
+在「设置 → 字幕与配音」配置服务后，可从视频详情页为已入库的视频创建翻译和配音任务。生成的字幕和配音 MP4 保存在视频库中，可在详情页切换播放或下载。
 
 ## 🔄 升级说明（v0.3.0）
 

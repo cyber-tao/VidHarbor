@@ -1,6 +1,6 @@
 # Quickstart
 
-This guide walks you from a clean checkout of **VidHarbor (`v0.3.0`)** to a running web console and your first indexed MP4 video in `library/videos/`.
+This guide walks you from a clean checkout of **VidHarbor (`v0.4.0`)** to a running web console and your first indexed MP4 video in `library/videos/`.
 
 ## 1. Choose Your Installation Route {#choose-route}
 
@@ -10,7 +10,7 @@ This guide walks you from a clean checkout of **VidHarbor (`v0.3.0`)** to a runn
 | **Bare Metal** | **Python 3.11+**, [uv](https://docs.astral.sh/uv/), **Node.js 18+** (with `npm`), and **ffmpeg** (with `ffprobe` on `PATH`) | Local development, direct host GPU access on macOS (`hevc_videotoolbox`) or Windows, or running without containers |
 
 ::: info Distribution Note
-VidHarbor `v0.3.0` is distributed from source and builds its Docker image locally (`vidharbor:latest`) via `deploy.sh` / `deploy.ps1` or `docker compose up -d --build`.
+VidHarbor is distributed from source and builds its Docker image locally (`vidharbor:latest`) via `deploy.sh` / `deploy.ps1` or `docker compose up -d --build`.
 :::
 
 ## 2. Option A: Docker One-Command Start {#docker-start}
@@ -96,7 +96,7 @@ cd ../backend && uv run python run.py
    Expected JSON response:
 
    ```json
-   {"ok":true,"version":"0.3.0"}
+   {"ok":true,"version":"0.4.0"}
    ```
 
 2. **Open the Web Console:**

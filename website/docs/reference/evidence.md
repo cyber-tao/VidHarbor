@@ -1,6 +1,6 @@
 # Verification & Evidence Registry
 
-Every technical claim on the VidHarbor website is backed by source inspection, automated test execution, or repeatable measurement at revision **`v0.3.0` (`435b7ca` + bilingual/theme update)** on **2026-10-24**.
+The evidence below records source checks, tests, browser captures, and benchmarks from the **`v0.3.0` development cycle** on **2026-10-24**. Refer to the [API reference](./api.md#localizations-api) for the current localization endpoints.
 
 ## 1. Evidence Map {#evidence-map}
 

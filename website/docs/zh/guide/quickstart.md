@@ -1,6 +1,6 @@
 # 快速开始
 
-本指南带你从零克隆 **VidHarbor (`v0.3.0`)**，启动 Web 控制台，并完成第一条视频的下载、MP4 规范封装与入库验证。
+本指南带你从零克隆 **VidHarbor (`v0.4.0`)**，启动 Web 控制台，并完成第一条视频的下载、MP4 规范封装与入库验证。
 
 ## 1. 选择部署方式 {#choose-route}
 
@@ -10,7 +10,7 @@
 | **裸机运行** | **Python 3.11+**、[uv](https://docs.astral.sh/uv/)、**Node.js 18+**（含 `npm`）、**ffmpeg**（含 `ffprobe` 且在 `PATH` 中） | 本地开发调试、macOS 原生 `hevc_videotoolbox` 硬解硬编、或不使用容器的环境 |
 
 ::: info 分发说明
-VidHarbor `v0.3.0` 通过源码仓库分发，执行 `deploy.sh` / `deploy.ps1` 或 `docker compose up -d --build` 时会在本地构建多阶段镜像（`vidharbor:latest`）。
+VidHarbor 通过源码仓库分发，执行 `deploy.sh` / `deploy.ps1` 或 `docker compose up -d --build` 时会在本地构建多阶段镜像（`vidharbor:latest`）。
 :::
 
 ## 2. 方式 A：Docker 一键启动 {#docker-start}
@@ -96,7 +96,7 @@ cd ../backend && uv run python run.py
    预期返回 JSON：
 
    ```json
-   {"ok":true,"version":"0.3.0"}
+   {"ok":true,"version":"0.4.0"}
    ```
 
 2. **打开 Web 控制台：**

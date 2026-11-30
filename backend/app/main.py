@@ -21,6 +21,7 @@ from .scheduler import start_scheduler
 setup_logging()
 log = logging.getLogger("vidharbor.main")
 settings = get_settings()
+VERSION = "0.4.0"
 
 
 def _startup_checks() -> None:
@@ -78,7 +79,7 @@ async def lifespan(app: FastAPI):
     await asyncio.gather(asyncio.to_thread(queue.stop), asyncio.to_thread(localization_worker.stop))
 
 
-app = FastAPI(title="VidHarbor", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="VidHarbor", version=VERSION, lifespan=lifespan)
 
 for r in (tasks.router, videos.router, localizations.router, charts.router, stats.router, events.router,
           settings_api.router, auth.router, schedules.router):
@@ -89,7 +90,7 @@ app.include_router(access.router)
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "version": "0.3.0"}
+    return {"ok": True, "version": VERSION}
 
 
 # 前端静态托管（构建产物存在时）；SPA 路由回退到 index.html

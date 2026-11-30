@@ -1,6 +1,6 @@
 # REST & SSE API Reference
 
-All endpoints are served by the FastAPI application (`backend/app/main.py`, version `0.3.0`). All timestamps in API responses are ISO-8601 strings carrying an explicit UTC offset (e.g. `2026-10-24T02:00:00.000+00:00`).
+All endpoints are served by the FastAPI application (`backend/app/main.py`, version `0.4.0`). All timestamps in API responses are ISO-8601 strings carrying an explicit UTC offset (e.g. `2026-10-24T02:00:00.000+00:00`).
 
 ## 1. Authentication & Session (`backend/app/api/access.py`) {#auth-session}
 
@@ -11,7 +11,7 @@ When `VIDHARBOR_TOKEN` (`TOKEN` in `.env`) is set, every `/api/*` endpoint excep
 
 | Method & Path | Auth Required | Description |
 | --- | --- | --- |
-| `GET /api/health` | No | Returns `{"ok": true, "version": "0.3.0"}` |
+| `GET /api/health` | No | Returns `{"ok": true, "version": "0.4.0"}` |
 | `GET /api/auth/session` | No | Returns `{"required": bool, "authenticated": bool}` |
 | `POST /api/auth/session` | No | Body: `{"token": "..."}`. Validates token with `hmac.compare_digest` and sets the `HttpOnly` `vidharbor_session` cookie (30 days) |
 | `DELETE /api/auth/session` | No | Clears the `vidharbor_session` cookie |

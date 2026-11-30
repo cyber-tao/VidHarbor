@@ -36,6 +36,25 @@ Copy `config.example.toml` to `config.toml` in the repository root (or `~/.vidha
 | `server.port` | `int` | `8666` | No | `VIDHARBOR_SERVER__PORT` | Bind port for bare-metal `python run.py` |
 | `scheduler.timezone` | `string` | `"Asia/Shanghai"` | **Yes** | `VIDHARBOR_SCHEDULER__TIMEZONE` | IANA timezone name used for APScheduler triggers and daily intake statistics |
 
+### Video localization {#localization-config}
+
+Configure `[localization]` in `config.toml` or use **Settings → Subtitles and dubbing**. Environment variable names use `VIDHARBOR_LOCALIZATION__<FIELD>`. The Web settings accept all fields below except `separator_model_path`. The settings API reports the presence of each write-only key through `openai_api_key_set` and `volc_plan_api_key_set`.
+
+| Field | Default and behavior |
+| --- | --- |
+| `llm_provider`, `asr_provider`, `tts_provider` | `auto` uses Agent Plan when only its key is set, and OpenAI otherwise. Set `openai` or `volc` to choose the provider for a stage. |
+| `openai_api_key`, `openai_base_url` | Empty key and `https://api.openai.com/v1`. Supply the HTTP(S) scheme, host, optional port, and API path. Realtime WebSockets use the corresponding WS(S) URL and prefix. |
+| `openai_llm_protocol`, `openai_llm_model` | `responses` and `gpt-6-luna`. Set `chat_completions` to use that text translation protocol. |
+| `openai_asr_model`, `openai_tts_model`, `openai_voice` | `gpt-transcribe`, `gpt-realtime-2.1-mini`, and `marin`. Direct speech translation uses OpenAI Realtime. |
+| `volc_plan_api_key` | One Agent Plan subscription key shared by text translation, speech recognition, and speech synthesis. |
+| `volc_llm_model`, `volc_llm_protocol`, `volc_llm_temperature` | `ark-code-latest`, `chat_completions`, and the model default. `responses` is also selectable. When the selected model supports temperature, set a value from 0 to 2. |
+| `volc_asr_model`, `volc_asr_punctuation`, `volc_asr_normalize_numbers`, `volc_asr_smooth` | `doubao-seed-asr-2.0` with punctuation and number normalization enabled and transcript smoothing disabled. |
+| `volc_tts_model`, `volc_voice`, `volc_voices` | `doubao-seed-tts-2.0`, default voice `zh_female_vv_uranus_bigtts`, and an empty language-to-voice map. A matching language voice overrides the default. |
+| `volc_tts_speed`, `volc_tts_pitch`, `volc_tts_volume` | Speed and volume multipliers from 0.5 to 2.0, both defaulting to 1.0, and pitch from −12 to 12 semitones, defaulting to 0. These settings adjust the delivery estimated from the source audio. |
+| `separator_model_path` | Server path to the pinned MRX ONNX model. Leave empty to download and verify it under `data/models/` when dubbing first needs it. |
+
+See the [localization API](./api.md#localizations-api) for per-task options and output formats.
+
 ## 2. Docker `.env` Deployment Variables {#docker-env}
 
 When using `./deploy.sh`, `.\deploy.ps1`, or `docker compose`, the root `.env` file controls container port bindings and service composition:
