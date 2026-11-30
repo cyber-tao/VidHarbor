@@ -19,6 +19,7 @@ from ..config import (
     parse_timezone,
 )
 from ..db import get_sessionmaker
+from ..localization.checks import Capability, Provider, check_model
 from ..models import AppSetting
 from ..downloader.encoders import detect_hevc_encoder
 from ..scheduler import register_all
@@ -65,6 +66,22 @@ class SettingsUpdate(BaseModel):
     youtube: dict = Field(default_factory=dict)
     scheduler: dict = Field(default_factory=dict)
     localization: dict = Field(default_factory=dict)
+
+
+class LocalizationCheck(BaseModel):
+    provider: Provider
+    capability: Capability
+    clone_authorized: bool = False
+
+
+@router.post("/api/settings/localization/test")
+def test_localization(req: LocalizationCheck):
+    try:
+        return check_model(
+            req.provider, req.capability, get_settings().localization, clone_authorized=req.clone_authorized,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _apply_patch(current: dict, patch: dict) -> dict:

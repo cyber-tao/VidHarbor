@@ -70,6 +70,7 @@ The `localization` SSE event carries the latest per-language task state.
 | --- | --- |
 | `GET /api/settings` | Returns effective `settings` (with `api_key_set: bool` instead of secret values) and `meta` (`library_root`, `hevc_encoder`, `encoders`, `editable`) |
 | `PUT /api/settings` | Applies partial settings overrides to SQLite (`null` removes an override), updates transcode concurrency and scheduler timezone live |
+| `POST /api/settings/localization/test` | Runs a short built-in sample with the saved settings for `provider` (`openai` or `volc`) and `capability` (`llm`, `asr`, `tts`, or OpenAI `interpret`). Returns `ok`, `provider`, `capability`, `model`, and `detail`. An OpenAI custom voice test requires `clone_authorized: true`. |
 | `GET /api/auth/cookies` | Returns per-platform cookie status (`exists`, `updated_at`, `size`, Bilibili `nickname`) and supported browser names |
 | `POST /api/auth/bilibili/qr` | Generates a Bilibili login QR code (`qrcode_key`, `qr_data_url`, `expires_in: 180`) |
 | `GET /api/auth/bilibili/qr/{key}` | Polls QR login status (`waiting`, `scanned`, `expired`, `success`) and saves `bilibili.txt` on success |

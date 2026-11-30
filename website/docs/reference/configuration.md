@@ -45,13 +45,15 @@ Configure `[localization]` in `config.toml` or use **Settings → Subtitles and 
 | `llm_provider`, `asr_provider`, `tts_provider` | `auto` uses Agent Plan when only its key is set, and OpenAI otherwise. Set `openai` or `volc` to choose the provider for a stage. |
 | `openai_api_key`, `openai_base_url` | Empty key and `https://api.openai.com/v1`. Supply the HTTP(S) scheme, host, optional port, and API path. Realtime WebSockets use the corresponding WS(S) URL and prefix. |
 | `openai_llm_protocol`, `openai_llm_model` | `responses` and `gpt-6-luna`. Set `chat_completions` to use that text translation protocol. |
-| `openai_asr_model`, `openai_tts_model`, `openai_voice` | `gpt-transcribe`, `gpt-realtime-2.1-mini`, and `marin`. Direct speech translation uses OpenAI Realtime. |
+| `openai_asr_model`, `openai_tts_model`, `openai_interpret_model`, `openai_voice` | `gpt-transcribe`, `gpt-realtime-2.1-mini`, `gpt-realtime-translate`, and `marin`. Direct speech translation uses OpenAI Realtime. |
 | `volc_plan_api_key` | One Agent Plan subscription key shared by text translation, speech recognition, and speech synthesis. |
 | `volc_llm_model`, `volc_llm_protocol`, `volc_llm_temperature` | `ark-code-latest`, `chat_completions`, and the model default. `responses` is also selectable. When the selected model supports temperature, set a value from 0 to 2. |
-| `volc_asr_model`, `volc_asr_punctuation`, `volc_asr_normalize_numbers`, `volc_asr_smooth` | `doubao-seed-asr-2.0` with punctuation and number normalization enabled and transcript smoothing disabled. |
-| `volc_tts_model`, `volc_voice`, `volc_voices` | `doubao-seed-tts-2.0`, default voice `zh_female_vv_uranus_bigtts`, and an empty language-to-voice map. A matching language voice overrides the default. |
+| `volc_asr_model`, `volc_asr_punctuation`, `volc_asr_normalize_numbers`, `volc_asr_smooth` | `doubao-seed-asr-2.0` maps to `volc.seedasr.sauc.duration`. Punctuation and number normalization are enabled and transcript smoothing is disabled by default. |
+| `volc_tts_model`, `volc_voice`, `volc_voices` | `doubao-seed-tts-2.0` maps to `seed-tts-2.0`. The default voice is `zh_female_vv_uranus_bigtts`. A matching language voice overrides the default. |
 | `volc_tts_speed`, `volc_tts_pitch`, `volc_tts_volume` | Speed and volume multipliers from 0.5 to 2.0, both defaulting to 1.0, and pitch from −12 to 12 semitones, defaulting to 0. These settings adjust the delivery estimated from the source audio. |
 | `separator_model_path` | Server path to the pinned MRX ONNX model. Leave empty to download and verify it under `data/models/` when dubbing first needs it. |
+
+Enter any model ID supported by your provider or choose a preset. For Volcengine speech models, you can enter a Resource ID available to your Agent Plan account. Save your changes before running a model test. Tests use short built-in samples.
 
 See the [localization API](./api.md#localizations-api) for per-task options and output formats.
 

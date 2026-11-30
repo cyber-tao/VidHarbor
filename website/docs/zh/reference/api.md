@@ -70,6 +70,7 @@
 | --- | --- |
 | `GET /api/settings` | 返回当前生效的 `settings`（密钥字段仅返回 `api_key_set: bool`）与系统元信息 `meta`（`library_root`、`hevc_encoder`、`encoders`、`editable`） |
 | `PUT /api/settings` | 增量保存设置覆盖项（字段传 `null` 表示删除覆盖项），实时更新转码并发信号量与调度器时区 |
+| `POST /api/settings/localization/test` | 使用已保存的设置和内置短样本测试 `provider`（`openai` 或 `volc`）的 `capability`（`llm`、`asr`、`tts`，或仅 OpenAI 支持的 `interpret`）。返回 `ok`、`provider`、`capability`、`model` 和 `detail`。测试 OpenAI 自定义音色需要 `clone_authorized: true`。 |
 | `GET /api/auth/cookies` | 返回各平台 cookies 状态（`exists`、`updated_at`、`size`、B站 `nickname`）与支持的浏览器列表 |
 | `POST /api/auth/bilibili/qr` | 生成 B站登录二维码（返回 `qrcode_key`、`qr_data_url`、`expires_in: 180`） |
 | `GET /api/auth/bilibili/qr/{key}` | 轮询扫码状态（`waiting`、`scanned`、`expired`、`success`），成功时自动保存 `bilibili.txt` |

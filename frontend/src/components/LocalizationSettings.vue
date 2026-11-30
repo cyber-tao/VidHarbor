@@ -1,17 +1,21 @@
 <script setup>
-import { computed, nextTick, ref, useId, watch } from 'vue'
+import { computed, nextTick, reactive, ref, useId, watch } from 'vue'
+import { api } from '../api.js'
 import { isZh as zh, t } from '../i18n.js'
 
 const draft = defineModel({ type: Object, required: true })
 const props = defineProps({
   keyStates: { type: Object, required: true },
   saving: Boolean,
+  dirty: Boolean,
   invalidField: { type: String, default: '' },
 })
 const emit = defineEmits(['edit', 'toggle-key'])
 const id = useId()
 const validationFields = {}
 const revealed = ref({})
+const testResults = reactive({})
+const customVoiceAuthorized = ref(false)
 const voiceError = computed(() => props.invalidField === 'volc_voices_text')
 const temperatureError = computed(() => props.invalidField === 'volc_llm_temperature')
 const translationProtocols = [
@@ -22,6 +26,7 @@ const planModels = [
   'ark-code-latest', 'doubao-seed-2.1-pro', 'doubao-seed-2.1-lite', 'doubao-seed-evolving',
   'glm-5.4', 'kimi-k3.1-pro', 'deepseek-v4.1-flash',
 ]
+const capabilities = ['llm', 'asr', 'tts', 'interpret']
 const providerChoices = computed(() => [
   { key: 'auto', label: zh.value ? '自动选择' : 'Auto' },
   { key: 'openai', label: 'OpenAI' },
@@ -55,10 +60,23 @@ const providerGroups = computed(() => [
         key: 'openai_llm_protocol', label: zh.value ? '字幕翻译协议' : 'Subtitle translation protocol',
         options: translationProtocols,
       },
-      { key: 'openai_llm_model', label: zh.value ? '字幕翻译模型' : 'Translation model' },
-      { key: 'openai_asr_model', label: zh.value ? '语音识别模型' : 'Transcription model' },
-      { key: 'openai_tts_model', label: zh.value ? '语音合成模型' : 'Synthesis model' },
+      {
+        key: 'openai_llm_model', label: zh.value ? '字幕翻译模型' : 'Translation model', capability: 'llm',
+        suggestions: ['gpt-6-luna', 'gpt-6.2-sol', 'gpt-6.2-astra'],
+      },
+      {
+        key: 'openai_asr_model', label: zh.value ? '语音识别模型' : 'Transcription model', capability: 'asr',
+        suggestions: ['gpt-transcribe'],
+      },
+      {
+        key: 'openai_tts_model', label: zh.value ? '语音合成模型' : 'Synthesis model', capability: 'tts',
+        suggestions: ['gpt-realtime-2.1-mini', 'gpt-realtime-2.1'],
+      },
       { key: 'openai_voice', label: zh.value ? '合成音色' : 'Synthesis voice', placeholder: 'marin' },
+      {
+        key: 'openai_interpret_model', label: zh.value ? '原声传译模型' : 'Direct speech translation model', capability: 'interpret',
+        suggestions: ['gpt-realtime-translate'],
+      },
     ],
   },
   {
@@ -76,15 +94,24 @@ const providerGroups = computed(() => [
     models: [
       { key: 'volc_llm_protocol', label: zh.value ? '字幕翻译协议' : 'Subtitle translation protocol', options: translationProtocols },
       {
-        key: 'volc_llm_model', label: zh.value ? '字幕翻译模型' : 'Translation model', suggestions: planModels,
+        key: 'volc_llm_model', label: zh.value ? '字幕翻译模型' : 'Translation model', capability: 'llm', suggestions: planModels,
         hint: zh.value ? '可选择模型别名，也可输入套餐支持的模型名。ark-code-latest 自动选择模型。'
           : 'Choose a model alias or enter a model supported by your plan. ark-code-latest selects a model automatically.',
+      },
+      {
+        key: 'volc_asr_model', label: zh.value ? '语音识别模型' : 'Transcription model', capability: 'asr',
+        suggestions: ['doubao-seed-asr-2.0', 'volc.seedasr.sauc.duration'],
+      },
+      {
+        key: 'volc_tts_model', label: zh.value ? '语音合成模型' : 'Synthesis model', capability: 'tts',
+        suggestions: ['doubao-seed-tts-2.0', 'seed-tts-2.0'],
       },
     ],
   },
 ])
 
 function edit(field, value) {
+  invalidateTestResults(field)
   draft.value = { ...draft.value, [field]: value }
   emit('edit', field)
 }
@@ -100,8 +127,38 @@ function scaleValue(scale) {
 }
 
 function clearOrRestore(key) {
+  invalidateTestResults(key)
   revealed.value[key] = false
   emit('toggle-key', key)
+}
+
+function invalidateTestResults(field) {
+  const [provider, scope] = field.split('_')
+  if (provider !== 'openai' && provider !== 'volc') return
+  const capability = scope === 'voice' || scope === 'voices' ? 'tts' : scope
+  const affectedCapabilities = capabilities.includes(capability) ? [capability] : capabilities
+  if (provider === 'openai' && affectedCapabilities.includes('tts')) customVoiceAuthorized.value = false
+  for (const affected of affectedCapabilities) {
+    delete testResults[`${provider}_${affected}_model`]
+  }
+}
+
+function requiresTestAuthorization(model) {
+  return model.key === 'openai_tts_model' && draft.value.openai_voice.trim().startsWith('voice_')
+}
+
+async function testModel(provider, model) {
+  const customVoice = requiresTestAuthorization(model)
+  if (props.saving || props.dirty || testResults[model.key]?.pending || (customVoice && !customVoiceAuthorized.value)) return
+  const token = Symbol()
+  testResults[model.key] = { token, pending: true }
+  let result
+  try {
+    result = await api.testLocalization(provider, model.capability, customVoice ? customVoiceAuthorized.value : undefined)
+  } catch (error) {
+    result = { ok: false, detail: error.message }
+  }
+  if (testResults[model.key]?.token === token) testResults[model.key] = result
 }
 
 function registerValidationField(field, element) {
@@ -142,6 +199,10 @@ watch(() => props.invalidField, async (field) => {
       </div>
       <p :id="`${id}-auto-provider`" class="text-xs text-zinc-400">
         {{ zh ? '自动选择优先使用已配置密钥的 OpenAI，其次使用 Agent Plan。' : 'Auto uses OpenAI when its key is configured, then Agent Plan.' }}
+      </p>
+      <p :id="`${id}-test-notice`" class="text-xs text-zinc-400">
+        {{ dirty ? (zh ? '请先保存更改，再测试模型。' : 'Save your changes before testing a model.')
+          : (zh ? '模型测试使用已保存的配置。' : 'Model tests use saved settings.') }}
       </p>
 
       <details v-for="provider in providerGroups" :key="provider.key" :open="provider.active"
@@ -199,6 +260,29 @@ watch(() => props.invalidField, async (field) => {
             <datalist v-if="model.suggestions" :id="`${id}-${model.key}-options`">
               <option v-for="alias in model.suggestions" :key="alias" :value="alias" />
             </datalist>
+            <div v-if="model.capability" class="space-y-1.5">
+              <label v-if="requiresTestAuthorization(model)" class="flex min-h-7 items-center gap-2 text-xs text-zinc-300">
+                <input v-model="customVoiceAuthorized" type="checkbox" class="accent-indigo-500" />
+                <span>{{ zh ? '我有权使用此自定义音色。' : 'I have permission to use this custom voice.' }}</span>
+              </label>
+              <button type="button"
+                :disabled="dirty || saving || testResults[model.key]?.pending || (requiresTestAuthorization(model) && !customVoiceAuthorized)"
+                :aria-label="`${zh ? '测试' : 'Test'} ${provider.name} ${model.label}`"
+                :aria-describedby="`${id}-test-notice`" @click="testModel(provider.key, model)"
+                class="min-h-8 rounded-lg border border-zinc-700 px-2.5 text-xs text-zinc-300 hover:border-indigo-500/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400 disabled:opacity-40">
+                {{ zh ? '测试' : 'Test' }}
+              </button>
+              <div role="status" class="break-words text-xs">
+                <span v-if="testResults[model.key]?.pending" class="text-zinc-400">{{ zh ? '正在测试…' : 'Testing…' }}</span>
+                <template v-else-if="testResults[model.key]">
+                  <span :class="testResults[model.key].ok ? 'text-emerald-300' : 'text-red-300'">
+                    {{ testResults[model.key].ok ? (zh ? '测试通过' : 'Test passed') : (zh ? '测试失败' : 'Test failed') }}
+                  </span>
+                  <span v-if="testResults[model.key].model" class="text-zinc-300"> · {{ testResults[model.key].model }}</span>
+                  <p v-if="testResults[model.key].detail" class="text-zinc-400">{{ testResults[model.key].detail }}</p>
+                </template>
+              </div>
+            </div>
           </div>
 
           <div v-if="provider.key === 'volc'" class="min-w-0 space-y-1.5 sm:col-span-2">
@@ -219,14 +303,6 @@ watch(() => props.invalidField, async (field) => {
 
           <fieldset v-if="provider.key === 'volc'" class="min-w-0 space-y-2 border-t border-zinc-800 pt-2 sm:col-span-2">
             <legend class="pr-2 text-xs font-medium text-zinc-300">{{ zh ? '语音识别' : 'Speech recognition' }}</legend>
-            <div class="space-y-1.5">
-              <label :for="`${id}-volc-asr-model`" class="block text-xs text-zinc-400">{{ zh ? '识别模型' : 'Recognition model' }}</label>
-              <select :id="`${id}-volc-asr-model`" name="volc_asr_model" :value="draft.volc_asr_model"
-                @change="edit('volc_asr_model', $event.target.value)"
-                class="min-h-9 max-w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 font-mono text-sm text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400">
-                <option value="doubao-seed-asr-2.0">doubao-seed-asr-2.0</option>
-              </select>
-            </div>
             <div class="flex flex-wrap gap-x-4 gap-y-1">
               <div v-for="option in recognitionOptions" :key="option.key" class="flex min-w-0 items-center gap-2">
                 <input :id="`${id}-${option.key}`" :name="option.key" type="checkbox" :checked="draft[option.key]"
@@ -238,22 +314,12 @@ watch(() => props.invalidField, async (field) => {
 
           <fieldset v-if="provider.key === 'volc'" class="min-w-0 space-y-3 border-t border-zinc-800 pt-2 sm:col-span-2">
             <legend class="pr-2 text-xs font-medium text-zinc-300">{{ zh ? '语音合成' : 'Speech synthesis' }}</legend>
-            <div class="grid gap-3 sm:grid-cols-2">
-              <div class="min-w-0 space-y-1.5">
-                <label :for="`${id}-volc-tts-model`" class="block text-xs text-zinc-400">{{ zh ? '合成模型' : 'Synthesis model' }}</label>
-                <select :id="`${id}-volc-tts-model`" name="volc_tts_model" :value="draft.volc_tts_model"
-                  @change="edit('volc_tts_model', $event.target.value)"
-                  class="min-h-9 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 font-mono text-sm text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400">
-                  <option value="doubao-seed-tts-2.0">doubao-seed-tts-2.0</option>
-                </select>
-              </div>
-              <div class="min-w-0 space-y-1.5">
-                <label :for="`${id}-volc-voice`" class="block text-xs text-zinc-400">{{ zh ? '默认合成音色 ID' : 'Default synthesis voice ID' }}</label>
-                <input :id="`${id}-volc-voice`" name="volc_voice" type="text" :value="draft.volc_voice"
-                  autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
-                  @input="edit('volc_voice', $event.target.value)"
-                  class="min-h-9 w-full min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 font-mono text-sm text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400" />
-              </div>
+            <div class="min-w-0 space-y-1.5 sm:max-w-xs">
+              <label :for="`${id}-volc-voice`" class="block text-xs text-zinc-400">{{ zh ? '默认合成音色 ID' : 'Default synthesis voice ID' }}</label>
+              <input :id="`${id}-volc-voice`" name="volc_voice" type="text" :value="draft.volc_voice"
+                autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
+                @input="edit('volc_voice', $event.target.value)"
+                class="min-h-9 w-full min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 font-mono text-sm text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400" />
             </div>
             <div class="grid gap-3 sm:grid-cols-3">
               <div v-for="scale in synthesisScales" :key="scale.key" class="min-w-0">

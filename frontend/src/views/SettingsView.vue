@@ -19,7 +19,7 @@ const localizationDefaults = {
   llm_provider: 'auto', asr_provider: 'auto', tts_provider: 'auto',
   openai_base_url: 'https://api.openai.com/v1',
   openai_llm_protocol: 'responses', openai_llm_model: '', openai_asr_model: '',
-  openai_tts_model: '', openai_voice: '',
+  openai_tts_model: '', openai_voice: '', openai_interpret_model: 'gpt-realtime-translate',
   volc_llm_model: 'ark-code-latest', volc_llm_protocol: 'chat_completions', volc_llm_temperature: null,
   volc_asr_model: 'doubao-seed-asr-2.0', volc_asr_punctuation: true,
   volc_asr_normalize_numbers: true, volc_asr_smooth: false,
@@ -594,7 +594,7 @@ function closeQR() {
     </div>
 
     <LocalizationSettings v-if="localization" v-model="localization"
-      :key-states="localizationKeys" :saving="saving" :invalid-field="invalidLocalizationField"
+      :key-states="localizationKeys" :saving="saving" :dirty="dirty" :invalid-field="invalidLocalizationField"
       @edit="editLocalization" @toggle-key="toggleLocalizationKey" />
 
     <!-- Bottom Save -->

@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import Event
 
 import httpx
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import InvalidStatus, WebSocketException
 from websockets.sync.client import ClientConnection, connect
 
 from app.downloader.ytdlp import DownloadCancelled
@@ -31,6 +31,10 @@ _SUCCESS = 20000000
 
 VOLC_ASR_MODEL = "doubao-seed-asr-2.0"
 VOLC_TTS_MODEL = "doubao-seed-tts-2.0"
+_PLAN_RESOURCE_IDS = {
+    VOLC_ASR_MODEL: "volc.seedasr.sauc.duration",
+    VOLC_TTS_MODEL: "seed-tts-2.0",
+}
 VOLC_ASR_LANGUAGES = {
     "zh": "zh-CN", "en": "en-US", "ja": "ja-JP", "id": "id-ID", "es": "es-MX",
     "pt": "pt-BR", "de": "de-DE", "fr": "fr-FR", "ko": "ko-KR", "fil": "fil-PH",
@@ -63,6 +67,13 @@ def _api_key(cfg: dict) -> str:
     if not key:
         raise RuntimeError("Volcengine Agent Plan API key is missing.")
     return key
+
+
+def _resource_id(cfg: dict, field: str, default: str) -> str:
+    selected = cfg.get(field, default)
+    if not isinstance(selected, str) or not selected or any(not "!" <= char <= "~" for char in selected):
+        raise RuntimeError("Enter a Volcengine Agent Plan model name or Resource ID without whitespace.")
+    return _PLAN_RESOURCE_IDS[default] if selected == default else selected
 
 
 def _open_wave(wav: Path) -> wave.Wave_read:
@@ -155,11 +166,26 @@ def _asr_reply(frame: bytes) -> tuple[dict, bool]:
     return result, bool(flags & 2)
 
 
+def _asr_timestamp_range(section: dict) -> tuple[int, int] | None:
+    start, end = section.get("start_time"), section.get("end_time")
+    if type(start) is int and type(end) is int and 0 <= start < end:
+        return start, end
+    return None
+
+
+def _asr_word_timestamp_range(words: object) -> tuple[int, int] | None:
+    if not isinstance(words, list):
+        return None
+    ranges = [_asr_timestamp_range(word) for word in words if isinstance(word, dict)]
+    valid = [word_range for word_range in ranges if word_range is not None]
+    if not valid:
+        return None
+    return min(start for start, _ in valid), max(end for _, end in valid)
+
+
 def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[dict], str]:
     """Transcribe one normalized WAV using the Agent Plan offline-oriented stream."""
     _check_cancel(cancel)
-    if cfg.get("volc_asr_model", VOLC_ASR_MODEL) != VOLC_ASR_MODEL:
-        raise RuntimeError("The selected ASR model is unavailable for Volcengine Agent Plan.")
     key = _api_key(cfg)
     locale = _language_code(language, VOLC_ASR_LANGUAGES)
     auto_language = not language.strip() or language.strip().lower() == "auto"
@@ -168,7 +194,7 @@ def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[d
     request_id = str(uuid.uuid4())
     headers = {
         "X-Api-Key": key,
-        "X-Api-Resource-Id": "volc.seedasr.sauc.duration",
+        "X-Api-Resource-Id": _resource_id(cfg, "volc_asr_model", VOLC_ASR_MODEL),
         "X-Api-Request-Id": request_id,
         "X-Api-Connect-Id": request_id,
         "X-Api-Sequence": "-1",
@@ -191,10 +217,10 @@ def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[d
     }
     segments: dict[int, dict] = {}
     detected = locale.split("-", 1)[0] if locale else "auto"
-    has_transcript = False
+    has_final_transcript = False
 
     def consume(frame: bytes) -> bool:
-        nonlocal detected, has_transcript
+        nonlocal detected, has_final_transcript
         reply, final = _asr_reply(frame)
         results = reply.get("result", [])
         if isinstance(results, dict):
@@ -204,7 +230,7 @@ def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[d
         for result in results:
             if not isinstance(result, dict):
                 continue
-            has_transcript |= bool(result.get("text"))
+            has_final_transcript |= final and bool(result.get("text"))
             additions = result.get("additions") or {}
             reported_language = result.get("language")
             if not reported_language and isinstance(additions, dict):
@@ -217,14 +243,19 @@ def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[d
             if not isinstance(utterances, list):
                 raise RuntimeError("Volcengine Agent Plan ASR returned invalid transcript data.")
             for utterance in utterances:
-                if not isinstance(utterance, dict) or not (final or utterance.get("definite")):
+                if not isinstance(utterance, dict):
+                    continue
+                definite = utterance.get("definite")
+                if definite is not True and not (final and definite is None):
                     continue
                 text = utterance.get("text")
-                start = utterance.get("start_time")
-                end = utterance.get("end_time")
-                if isinstance(text, str) and text.strip() and type(start) is int and type(end) is int:
-                    if 0 <= start < end:
-                        segments[start] = {"start_ms": start, "end_ms": end, "text": text.strip()}
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                time_range = _asr_timestamp_range(utterance) or _asr_word_timestamp_range(utterance.get("words"))
+                if time_range is None:
+                    raise RuntimeError("Volcengine Agent Plan ASR did not provide transcript timestamps.")
+                start, end = time_range
+                segments[start] = {"start_ms": start, "end_ms": end, "text": text.strip()}
         return final
 
     def packets(audio: wave.Wave_read) -> Iterator[tuple[bytes, float, bool]]:
@@ -250,19 +281,22 @@ def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[d
                 if started is None or consume(started):
                     raise RuntimeError("Volcengine Agent Plan ASR did not start.")
                 _exchange_audio(socket, packets(audio), consume, cancel)
+        except InvalidStatus as exc:
+            _check_cancel(cancel)
+            raise RuntimeError(
+                f"Volcengine Agent Plan ASR rejected the connection (HTTP {exc.response.status_code})."
+            ) from None
         except (OSError, WebSocketException):
             _check_cancel(cancel)
             raise RuntimeError("Could not complete the Volcengine Agent Plan ASR connection.") from None
-    if has_transcript and not segments:
+    if has_final_transcript and not segments:
         raise RuntimeError("Volcengine Agent Plan ASR did not provide transcript timestamps.")
     return [segments[start] for start in sorted(segments)], detected
 
 
 def volc_tts(text: str, language: str, style: dict, cfg: dict, cancel: Event) -> bytes:
-    """Synthesize one cue with Agent Plan TTS 2.0 as 24 kHz mono PCM16."""
+    """Synthesize one cue with Agent Plan as 24 kHz mono PCM16."""
     _check_cancel(cancel)
-    if cfg.get("volc_tts_model", VOLC_TTS_MODEL) != VOLC_TTS_MODEL:
-        raise RuntimeError("The selected TTS model is unavailable for Volcengine Agent Plan.")
     key = _api_key(cfg)
     locale = _language_code(language, VOLC_TTS_LANGUAGES)
     if not locale:
@@ -270,7 +304,7 @@ def volc_tts(text: str, language: str, style: dict, cfg: dict, cancel: Event) ->
     voice = str(cfg.get("volc_voice") or _DEFAULT_VOICE).strip() or _DEFAULT_VOICE
     headers = {
         "X-Api-Key": key,
-        "X-Api-Resource-Id": "seed-tts-2.0",
+        "X-Api-Resource-Id": _resource_id(cfg, "volc_tts_model", VOLC_TTS_MODEL),
         "X-Api-Request-Id": str(uuid.uuid4()),
     }
     speed = float(style.get("speed", 1.0)) * float(cfg.get("volc_tts_speed", 1.0))
@@ -304,17 +338,17 @@ def volc_tts(text: str, language: str, style: dict, cfg: dict, cancel: Event) ->
                 if not isinstance(reply, dict) or type(reply.get("code")) is not int:
                     raise ValueError
                 code = reply["code"]
+                if code not in (0, _SUCCESS):
+                    raise RuntimeError(f"Volcengine Agent Plan TTS returned error code {code}.")
+                data = reply.get("data")
+                if data is not None:
+                    if not isinstance(data, str):
+                        raise ValueError
+                    audio.extend(base64.b64decode(data, validate=True))
                 if code == _SUCCESS:
                     if not audio or len(audio) % 2:
                         raise RuntimeError("Volcengine Agent Plan TTS returned no usable audio.")
                     return bytes(audio)
-                if code != 0:
-                    raise RuntimeError(f"Volcengine Agent Plan TTS returned error code {code}.")
-                data = reply.get("data")
-                if data:
-                    if not isinstance(data, str):
-                        raise ValueError
-                    audio.extend(base64.b64decode(data, validate=True))
     except ValueError:
         raise RuntimeError("Volcengine Agent Plan TTS returned an invalid response.") from None
     except httpx.HTTPError:

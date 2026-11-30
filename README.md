@@ -323,6 +323,8 @@ browser (the page only shows whether a key is set) and can be cleared from the p
 
 Configure providers under **Settings → Subtitles and dubbing**, then start a task from a library video's detail page. Choose one or more target languages and translate subtitles, dub from subtitles, or translate the original speech. VidHarbor uses existing source subtitles when available and transcribes audio when it needs them. You can switch between the original and dubbed audio in the player and download SRT, VTT, and dubbed MP4 files.
 
+Choose a preset or enter your own model ID. After saving, test each configured model with a short built-in sample and check the result in Settings.
+
 - **OpenAI** supports subtitle translation, ASR, text-based dubbing, and speech translation. The default base URL is `https://api.openai.com/v1`. For a compatible server, enter the full API prefix and select Responses or Chat Completions for subtitle translation. Speech features require the corresponding transcription and Realtime endpoints at that address.
 - **Volcengine Agent Plan** uses one dedicated key for subtitle translation, Doubao ASR 2.0, and TTS 2.0. Translation uses `/api/plan/v3` with the console-managed `ark-code-latest` or an explicit plan model and configurable protocol and temperature. Configure punctuation, number formatting, and transcript smoothing for ASR, and voice, speed, pitch, and volume for TTS. Direct speech translation uses OpenAI Realtime. [Agent Plan models and usage limits](https://docs.volcengine.com/docs/ark/agent-plan-personal-plan-overview?lang=zh) · [Agent Plan endpoints](https://docs.volcengine.com/docs/ark/agent-plan-personal-opencode?lang=zh)
 

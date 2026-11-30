@@ -135,16 +135,17 @@ class LocalizationCfg(BaseModel):
     openai_llm_model: str = "gpt-6-luna"
     openai_asr_model: str = "gpt-transcribe"
     openai_tts_model: str = "gpt-realtime-2.1-mini"
+    openai_interpret_model: str = "gpt-realtime-translate"
     openai_voice: str = "marin"
     volc_plan_api_key: str = ""
     volc_llm_model: str = "ark-code-latest"
     volc_llm_protocol: Literal["responses", "chat_completions"] = "chat_completions"
     volc_llm_temperature: float | None = Field(default=None, ge=0, le=2)
-    volc_asr_model: Literal["doubao-seed-asr-2.0"] = "doubao-seed-asr-2.0"
+    volc_asr_model: str = Field(default="doubao-seed-asr-2.0", min_length=1)
     volc_asr_punctuation: bool = True
     volc_asr_normalize_numbers: bool = True
     volc_asr_smooth: bool = False
-    volc_tts_model: Literal["doubao-seed-tts-2.0"] = "doubao-seed-tts-2.0"
+    volc_tts_model: str = Field(default="doubao-seed-tts-2.0", min_length=1)
     volc_voice: str = "zh_female_vv_uranus_bigtts"
     volc_voices: dict[str, str] = Field(default_factory=dict)
     volc_tts_speed: float = Field(default=1.0, ge=0.5, le=2.0)

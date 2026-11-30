@@ -45,13 +45,15 @@ config.toml  <  环境变量 (VIDHARBOR_<SECTION>__<FIELD>)  <  Web 设置页覆
 | `llm_provider`、`asr_provider`、`tts_provider` | 默认 `auto`。仅填写 Agent Plan 密钥时自动选用 Agent Plan，其余情况默认选用 OpenAI。指定 `openai` 或 `volc` 可固定各环节的提供方。 |
 | `openai_api_key`、`openai_base_url` | 密钥默认为空，基础地址默认为 `https://api.openai.com/v1`。地址由 HTTP(S) 协议、主机、可选端口和 API 路径组成。Realtime 使用对应的 WS(S) 地址并保留路径前缀。 |
 | `openai_llm_protocol`、`openai_llm_model` | 默认 `responses` 和 `gpt-6-luna`。字幕翻译也可选择 `chat_completions` 协议。 |
-| `openai_asr_model`、`openai_tts_model`、`openai_voice` | 默认 `gpt-transcribe`、`gpt-realtime-2.1-mini` 和 `marin`。直接从原声生成译声使用 OpenAI Realtime。 |
+| `openai_asr_model`、`openai_tts_model`、`openai_interpret_model`、`openai_voice` | 默认 `gpt-transcribe`、`gpt-realtime-2.1-mini`、`gpt-realtime-translate` 和 `marin`。直接从原声生成译声使用 OpenAI Realtime。 |
 | `volc_plan_api_key` | Agent Plan 套餐专属密钥，字幕翻译、语音识别和语音合成共用。 |
 | `volc_llm_model`、`volc_llm_protocol`、`volc_llm_temperature` | 默认 `ark-code-latest`、`chat_completions` 和模型默认采样温度。协议还可选择 `responses`。模型支持时可设置 0 至 2 的采样温度。 |
-| `volc_asr_model`、`volc_asr_punctuation`、`volc_asr_normalize_numbers`、`volc_asr_smooth` | 使用 `doubao-seed-asr-2.0`，默认开启标点和数字规范化，关闭语义顺滑。 |
-| `volc_tts_model`、`volc_voice`、`volc_voices` | 使用 `doubao-seed-tts-2.0`，默认音色为 `zh_female_vv_uranus_bigtts`。语种音色映射默认为空，匹配时优先于默认音色。 |
+| `volc_asr_model`、`volc_asr_punctuation`、`volc_asr_normalize_numbers`、`volc_asr_smooth` | `doubao-seed-asr-2.0` 映射到 `volc.seedasr.sauc.duration`。默认开启标点和数字规范化，关闭语义顺滑。 |
+| `volc_tts_model`、`volc_voice`、`volc_voices` | `doubao-seed-tts-2.0` 映射到 `seed-tts-2.0`。默认音色为 `zh_female_vv_uranus_bigtts`，语种匹配的音色优先使用。 |
 | `volc_tts_speed`、`volc_tts_pitch`、`volc_tts_volume` | 语速和音量倍率为 0.5 至 2.0，默认 1.0。音高为 −12 至 12 个半音，默认 0。这些参数用于调整从原声估算的语音表现。 |
 | `separator_model_path` | 固定版本的 MRX ONNX 权重在服务器上的路径。留空时首次配音按需下载并校验权重，保存到 `data/models/`。 |
+
+模型可选预置或手动输入。火山语音模型也接受账号已开通的 Resource ID。保存设置后可分别用内置短样本测试模型。
 
 任务级选项和产物格式见[字幕翻译与配音 API](./api.md#localizations-api)。
 

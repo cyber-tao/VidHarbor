@@ -389,7 +389,8 @@ def openai_interpret(
         raise RuntimeError("OpenAI speech translation does not support the target language")
     audio = bytearray()
     transcript = []
-    url = _realtime_endpoint(cfg, "realtime/translations", "gpt-realtime-translate")
+    model = _setting(cfg, "openai_interpret_model", "gpt-realtime-translate")
+    url = _realtime_endpoint(cfg, "realtime/translations", model)
     with wave.open(str(wav), "rb") as source:
         if (source.getframerate(), source.getnchannels(), source.getsampwidth()) != (SAMPLE_RATE, 1, 2):
             raise RuntimeError("OpenAI speech translation requires 24 kHz mono PCM16 audio")

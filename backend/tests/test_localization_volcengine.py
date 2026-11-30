@@ -48,16 +48,17 @@ def _asr_response(payload, sequence=1, final=False):
     ) + data
 
 
-@pytest.mark.parametrize(("options", "controls"), [
-    ({}, {"enable_punc": True, "enable_itn": True, "enable_ddc": False}),
-    ({"volc_asr_punctuation": False, "volc_asr_normalize_numbers": False, "volc_asr_smooth": True},
-     {"enable_punc": False, "enable_itn": False, "enable_ddc": True}),
+@pytest.mark.parametrize(("options", "controls", "resource_id"), [
+    ({}, {"enable_punc": True, "enable_itn": True, "enable_ddc": False}, "volc.seedasr.sauc.duration"),
+    ({"volc_asr_punctuation": False, "volc_asr_normalize_numbers": False, "volc_asr_smooth": True,
+      "volc_asr_model": "volc.SeedASR.custom-X"},
+     {"enable_punc": False, "enable_itn": False, "enable_ddc": True}, "volc.SeedASR.custom-X"),
 ])
-def test_plan_asr_uses_official_protocol_and_combines_updated_cues(monkeypatch, tmp_path, options, controls):
+def test_plan_asr_uses_official_protocol_and_combines_updated_cues(monkeypatch, tmp_path, options, controls, resource_id):
     wav = _speech_wav(tmp_path / "speech.wav", 4000)
     first = {"start_time": 30, "end_time": 125, "text": "One", "definite": True}
     draft = {"start_time": 150, "end_time": 190, "text": "Dra", "definite": False}
-    last = {"start_time": 150, "end_time": 245, "text": "Two"}
+    last = {"words": [{"start_time": 150, "end_time": 245, "text": "Two"}], "text": "Two"}
 
     def respond(packet):
         sequence, length = struct.unpack(">iI", packet[4:12])
@@ -67,6 +68,7 @@ def test_plan_asr_uses_official_protocol_and_combines_updated_cues(monkeypatch, 
             assert packet[:4] == b"\x11\x11\x11\x00"
             body = json.loads(data)
             assert body["audio"] == {"format": "pcm", "codec": "raw", "rate": 16000, "bits": 16, "channel": 1}
+            assert body["request"]["model_name"] == "bigmodel"
             assert body["request"]["enable_auto_lang"] is True
             assert body["request"]["show_utterances"] is True
             assert {name: body["request"][name] for name in controls} == controls
@@ -79,7 +81,7 @@ def test_plan_asr_uses_official_protocol_and_combines_updated_cues(monkeypatch, 
         assert packet[:4] == b"\x11\x23\x01\x00"
         assert data == b"\x12\x34" * 800
         return [_asr_response({"result": {
-            "text": "One Two", "language": "en-US", "utterances": [first, last],
+            "text": "One Two", "language": "en-US", "utterances": [first, last, draft],
         }}, 3, True)]
 
     socket = _Socket(respond)
@@ -87,7 +89,7 @@ def test_plan_asr_uses_official_protocol_and_combines_updated_cues(monkeypatch, 
     def connect(url, additional_headers, **kwargs):
         assert url == "wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_nostream"
         assert additional_headers["X-Api-Key"] == "plan-test-key"
-        assert additional_headers["X-Api-Resource-Id"] == "volc.seedasr.sauc.duration"
+        assert additional_headers["X-Api-Resource-Id"] == resource_id
         return nullcontext(socket)
 
     monkeypatch.setattr(volcengine, "connect", connect)
@@ -97,13 +99,14 @@ def test_plan_asr_uses_official_protocol_and_combines_updated_cues(monkeypatch, 
     ], "en")
 
 
-@pytest.mark.parametrize(("terminal", "options", "prosody"), [
-    (True, {}, (20, -25, -2)),
-    (False, {}, (20, -25, -2)),
-    (True, {"volc_tts_speed": 1.25, "volc_tts_volume": 1.2, "volc_tts_pitch": 5}, (50, -10, 3)),
-    (True, {"volc_tts_speed": 2.0, "volc_tts_volume": 0.5, "volc_tts_pitch": -12}, (100, -50, -12)),
+@pytest.mark.parametrize(("terminal", "options", "prosody", "resource_id"), [
+    (True, {}, (20, -25, -2), "seed-tts-2.0"),
+    (False, {}, (20, -25, -2), "seed-tts-2.0"),
+    (True, {"volc_tts_speed": 1.25, "volc_tts_volume": 1.2, "volc_tts_pitch": 5}, (50, -10, 3), "seed-tts-2.0"),
+    (True, {"volc_tts_speed": 2.0, "volc_tts_volume": 0.5, "volc_tts_pitch": -12,
+            "volc_tts_model": "seed-TTS-custom-X"}, (100, -50, -12), "seed-TTS-custom-X"),
 ])
-def test_plan_tts_maps_prosody_and_requires_success_frame(monkeypatch, terminal, options, prosody):
+def test_plan_tts_maps_prosody_and_requires_success_frame(monkeypatch, terminal, options, prosody, resource_id):
     pcm = b"\x01\x00\x03\x00"
     speed, volume, pitch = prosody
 
@@ -111,7 +114,7 @@ def test_plan_tts_maps_prosody_and_requires_success_frame(monkeypatch, terminal,
         assert request.method == "POST"
         assert request.url == "https://openspeech.bytedance.com/api/v3/plan/tts/unidirectional"
         assert request.headers["x-api-key"] == "plan-test-key"
-        assert request.headers["x-api-resource-id"] == "seed-tts-2.0"
+        assert request.headers["x-api-resource-id"] == resource_id
         body = json.loads(request.content)["req_params"]
         assert body["speaker"] == "zh_female_vv_uranus_bigtts"
         assert body["text"] == "Bonjour !"
@@ -121,10 +124,11 @@ def test_plan_tts_maps_prosody_and_requires_success_frame(monkeypatch, terminal,
         assert json.loads(body["additions"]) == {
             "explicit_language": "fr", "post_process": {"pitch": pitch}, "context_texts": ["Warm tone."],
         }
-        packets = [{"code": 0, "data": base64.b64encode(pcm[:2]).decode()},
-                   {"code": 0, "data": base64.b64encode(pcm[2:]).decode()}]
-        if terminal:
-            packets.append({"code": 20000000})
+        packets = [
+            {"code": 0, "data": base64.b64encode(pcm[:2]).decode()},
+            {"code": 0, "data": None, "sentence": {"text": "Bonjour !"}},
+            {"code": 20000000 if terminal else 0, "data": base64.b64encode(pcm[2:]).decode()},
+        ]
         return httpx.Response(200, text="\n".join(json.dumps(packet) for packet in packets))
 
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
@@ -139,11 +143,12 @@ def test_plan_tts_maps_prosody_and_requires_success_frame(monkeypatch, terminal,
                 volcengine.volc_tts(*args)
 
 
-def test_plan_rejects_models_outside_its_speech_catalog(tmp_path):
-    with pytest.raises(RuntimeError, match="selected ASR model"):
-        volcengine.volc_asr(tmp_path / "unused.wav", "auto", {"volc_asr_model": "whisper-1"}, Event())
-    with pytest.raises(RuntimeError, match="selected TTS model"):
-        volcengine.volc_tts("Hello", "en", {}, {"volc_tts_model": "doubao-seed-tts-3.0"}, Event())
+def test_plan_rejects_invalid_resource_header_values(tmp_path):
+    cfg = {"volc_plan_api_key": "plan-test-key", "volc_asr_model": "invalid\nrequest", "volc_tts_model": ""}
+    with pytest.raises(RuntimeError, match="Resource ID"):
+        volcengine.volc_asr(tmp_path / "unused.wav", "auto", cfg, Event())
+    with pytest.raises(RuntimeError, match="Resource ID"):
+        volcengine.volc_tts("Hello", "en", {}, cfg, Event())
 
 
 def test_cancelled_speech_never_connects(tmp_path):

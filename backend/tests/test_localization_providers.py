@@ -221,10 +221,14 @@ def test_realtime_translation_uploads_pcm_and_drains_after_close(mock_socket, tm
     with wave.open(str(clip), "wb") as source:
         source.setparams((1, 2, 24_000, 0, "NONE", "not compressed"))
         source.writeframes(pcm)
-    socket = mock_socket("wss://gateway.example:9443/tenant/openai/v1/realtime/translations?model=gpt-realtime-translate", [
+    model = "gpt-realtime-translate" if outputs else "proxy-translator"
+    cfg = {**CONFIG, "openai_base_url": CUSTOM_BASE}
+    if not outputs:
+        cfg["openai_interpret_model"] = model
+    socket = mock_socket(f"wss://gateway.example:9443/tenant/openai/v1/realtime/translations?model={model}", [
         {"type": "session.created"}, {"type": "session.updated"}, *outputs, {"type": "session.closed"},
     ])
-    assert providers.openai_interpret(clip, "fr-FR", {**CONFIG, "openai_base_url": CUSTOM_BASE}, Event()) == expected
+    assert providers.openai_interpret(clip, "fr-FR", cfg, Event()) == expected
     assert socket.sent[0]["session"] == {"audio": {"output": {"language": "fr"}}}
     assert socket.sent[-1] == {"type": "session.close"}
     chunks = [base64.b64decode(event["audio"]) for event in socket.sent[1:-1]]
