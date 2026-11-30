@@ -20,7 +20,8 @@ from ..downloader.ytdlp import DownloadCancelled
 
 SOURCE_RATE = 44_100
 DUB_RATE = 24_000
-_MAX_TEMPO = 1.25
+_DEFAULT_MAX_TEMPO = 1.25
+_MAX_TEMPO = 1.75
 _MRX_BYTES = 31_287_081
 _MRX_SHA256 = "d876c92d224f5d8cd2207d528b23369da895a6de71fb24132416fcb16f9f8424"
 _MRX_URL = (
@@ -405,18 +406,21 @@ def voice_style(
 
 def fit_voice(
     pcm: bytes, duration_ms: int, cancel: threading.Event | None,
+    *, max_tempo: float = _DEFAULT_MAX_TEMPO,
 ) -> bytes | None:
     _check_cancel(cancel)
+    if not 1 <= max_tempo <= _MAX_TEMPO:
+        raise ValueError("Maximum voice tempo must be between 1.0 and 1.75.")
     if not pcm or len(pcm) % 2 or duration_ms <= 0:
         return None
     target_bytes = round(duration_ms * DUB_RATE / 1000) * 2
     if len(pcm) > target_bytes:
         tempo = len(pcm) / target_bytes
-        if tempo > _MAX_TEMPO:
+        if tempo > max_tempo:
             return None
         pcm, _ = _capture([
             *_FFMPEG, "-loglevel", "error", "-f", "s16le", "-ar", str(DUB_RATE),
-            "-ac", "1", "-i", "pipe:0", "-af", f"atempo={min(_MAX_TEMPO, tempo * 1.015):.6f}",
+            "-ac", "1", "-i", "pipe:0", "-af", f"atempo={min(max_tempo, tempo * 1.015):.6f}",
             "-f", "s16le", "pipe:1",
         ], cancel, input_data=pcm)
         if not pcm or len(pcm) > target_bytes:
@@ -426,7 +430,7 @@ def fit_voice(
 
 def fit_dub_voice(
     pcm: bytes, start_ms: int, end_ms: int, previous_end_ms: int, next_start_ms: int,
-    cancel: threading.Event | None,
+    cancel: threading.Event | None, *, max_tempo: float = _DEFAULT_MAX_TEMPO,
 ) -> tuple[int, int, bytes] | None:
     """Fit a dub cue while preserving existing overlaps without extending them."""
     _check_cancel(cancel)
@@ -434,7 +438,7 @@ def fit_dub_voice(
         return None
 
     def fit(start: int, end: int) -> tuple[int, int, bytes] | None:
-        fitted = fit_voice(pcm, end - start, cancel)
+        fitted = fit_voice(pcm, end - start, cancel, max_tempo=max_tempo)
         return (start, end, fitted) if fitted is not None else None
 
     if (fitted := fit(start_ms, end_ms)) is not None:
@@ -445,7 +449,7 @@ def fit_dub_voice(
     latest = max(end_ms, min(next_start_ms, end_ms + borrow_ms))
     natural_ms = math.ceil(len(pcm) * 1000 / (2 * DUB_RATE))
     # Allow for atempo's frame-level rounding without borrowing the entire gap.
-    needed_ms = min(natural_ms, math.ceil(natural_ms / _MAX_TEMPO) + 20)
+    needed_ms = min(natural_ms, math.ceil(natural_ms / max_tempo) + 20)
     right = min(latest, max(end_ms + 1, start_ms + needed_ms))
     if right > end_ms and (fitted := fit(start_ms, right)) is not None:
         return fitted

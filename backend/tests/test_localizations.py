@@ -375,6 +375,40 @@ def test_interpret_retry_can_switch_protocol_without_sending_asr_to_an_unavailab
     assert client.get("/api/settings").json()["settings"]["localization"]["openai_interpret_protocol"] == "realtime_translate"
 
 
+@pytest.mark.parametrize("needs_compact_audio", [False, True])
+def test_chat_audio_retimes_original_audio_before_requesting_compact_translation(
+    monkeypatch, tmp_path, needs_compact_audio,
+):
+    from app.config import Settings
+
+    pipeline = Pipeline(Settings(), tmp_path / "source.mp4", [], {
+        "mode": "interpret", "interpret_protocol": "chat_audio",
+    }, tmp_path)
+    pipeline.dialogue, pipeline.duration = tmp_path / "dialogue.wav", 15_080
+    pipeline.source_language = "en"
+    pipeline.source_cues = [{"id": "1", "start_ms": 0, "end_ms": 15_080, "text": "Source speech"}]
+    requests, tempos = [], []
+    audio, compact = b"\x01\x00" * media.DUB_RATE, b"\x02\x00" * media.DUB_RATE
+
+    def interpret(*args, max_duration_ms=None):
+        requests.append(max_duration_ms)
+        return (audio, "原始译文") if max_duration_ms is None else (compact, "简短译文")
+
+    def fit(pcm, start, end, previous_end, next_start, cancel, max_tempo=1.25):
+        tempos.append(max_tempo)
+        if max_tempo == 1.75 and (pcm == compact or not needs_compact_audio):
+            return start, end, pcm
+        return None
+
+    monkeypatch.setattr(pipeline, "_interpreted_audio", interpret)
+    monkeypatch.setattr(media, "fit_dub_voice", fit)
+    cues, clips = pipeline._interpret("zh", Event(), lambda *args: None)
+    assert requests == ([None, 15_080] if needs_compact_audio else [None])
+    assert tempos == ([1.25, 1.75, 1.75] if needs_compact_audio else [1.25, 1.75])
+    assert cues[0]["text"] == ("简短译文" if needs_compact_audio else "原始译文")
+    assert clips == [(0, compact if needs_compact_audio else audio)]
+
+
 @pytest.mark.parametrize("mode,oversize", [("subtitle", False), ("dub", False), ("dub", True)])
 def test_agent_plan_alone_transcribes_and_dubs_the_source_language(
     client, source_video, monkeypatch, dubbing_audio, restore_settings_overlay, mode, oversize,

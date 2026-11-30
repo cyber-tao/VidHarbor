@@ -63,6 +63,24 @@ def test_fit_voice_bounds_adjustment_and_pads_exactly():
     assert media.fit_voice(b"invalid", 1000, None) is None
 
 
+@_NEEDS_FFMPEG
+def test_fit_voice_allows_opt_in_tempo_without_trimming_the_end():
+    rate = media.DUB_RATE
+    long_audio = _tone(rate, 1.14, 440).tobytes() + _tone(rate, 0.4, 660).tobytes()
+    assert media.fit_voice(long_audio, 1000, None) is None
+    compressed = media.fit_voice(long_audio, 1000, None, max_tempo=1.75)
+    assert compressed is not None and len(compressed) == 2 * rate
+    tail = np.frombuffer(compressed, dtype="<i2")[-rate // 5:]
+    spectrum = np.abs(np.fft.rfft(tail * np.hanning(len(tail))))
+    assert np.argmax(spectrum) * rate / len(tail) == pytest.approx(660, abs=5)
+
+
+def test_fit_voice_rejects_tempo_above_supported_bound():
+    pcm = _tone(media.DUB_RATE, 0.5, 440).tobytes()
+    with pytest.raises(ValueError, match="Maximum voice tempo"):
+        media.fit_voice(pcm, 1000, None, max_tempo=1.8)
+
+
 def test_fit_dub_voice_keeps_an_available_source_slot():
     pcm = _tone(media.DUB_RATE, 0.5, 440).tobytes()
     fitted = media.fit_dub_voice(pcm, 1000, 2000, 800, 2400, None)
@@ -101,6 +119,18 @@ def test_fit_dub_voice_preserves_existing_overlaps_without_expanding_them():
 def test_fit_dub_voice_keeps_oversized_audio_infeasible():
     oversized = _tone(media.DUB_RATE, 3, 440).tobytes()
     assert media.fit_dub_voice(oversized, 400, 1600, 0, 3000, None) is None
+
+
+@_NEEDS_FFMPEG
+def test_fit_dub_voice_higher_tempo_stays_inside_the_available_gap():
+    pcm = _tone(media.DUB_RATE, 2, 440).tobytes()
+    assert media.fit_dub_voice(pcm, 1000, 2000, 1000, 2300, None) is None
+    fitted = media.fit_dub_voice(pcm, 1000, 2000, 1000, 2300, None, max_tempo=1.75)
+    assert fitted is not None
+    start, end, audio = fitted
+    assert start == 1000 and 2000 < end <= 2300
+    assert len(audio) == (end - start) * media.DUB_RATE * 2 // 1000
+    assert media.fit_dub_voice(pcm, 1000, 2000, 1000, 2000, None, max_tempo=1.75) is None
 
 
 def test_cancel_before_processing_keeps_existing_output(tmp_path):

@@ -370,7 +370,10 @@ def _chat_audio_reply(data, transcript="你好。", finish_reason="stop"):
     }}}]}
 
 
-def test_chat_audio_translation_uses_configured_host_and_reads_streaming_wav(mock_post, tmp_path, monkeypatch):
+@pytest.mark.parametrize("max_duration_ms", [None, 15_080])
+def test_chat_audio_translation_uses_configured_host_and_reads_streaming_wav(
+    mock_post, tmp_path, monkeypatch, max_duration_ms,
+):
     clip = tmp_path / "speech.wav"
     clip.write_bytes(_pcm_wav(b"\x01\x02" * 400))
     output = b"\x12\x34\x56\x78"
@@ -389,6 +392,10 @@ def test_chat_audio_translation_uses_configured_host_and_reads_streaming_wav(moc
         assert prompt["type"] == "text"
         assert "ISO code zh" in prompt["text"]
         assert "pace" in prompt["text"] and "tone" in prompt["text"]
+        if max_duration_ms is None:
+            assert "for a timed dub" not in prompt["text"]
+        else:
+            assert "naturally in at most 15.08 seconds. Preserve key meaning and names." in prompt["text"]
         assert audio["type"] == "input_audio"
         assert audio["input_audio"]["format"] == "wav"
         assert base64.b64decode(audio["input_audio"]["data"]) == clip.read_bytes()
@@ -402,7 +409,9 @@ def test_chat_audio_translation_uses_configured_host_and_reads_streaming_wav(moc
     config = {**CONFIG, "openai_base_url": CUSTOM_BASE, "openai_interpret_protocol": "chat_audio",
               "openai_chat_audio_model": "tenant-audio-model"}
     providers.preflight_openai_interpret(config, Event())
-    assert providers.openai_interpret(clip, "zh-CN", config, Event()) == (output, "你好。")
+    assert providers.openai_interpret(
+        clip, "zh-CN", config, Event(), max_duration_ms=max_duration_ms,
+    ) == (output, "你好。")
 
 
 @pytest.mark.parametrize("response, detail", [

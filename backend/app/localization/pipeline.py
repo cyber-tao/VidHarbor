@@ -22,6 +22,7 @@ _TEXT_SUBTITLES = {"ass", "mov_text", "srt", "ssa", "subrip", "text", "webvtt"}
 _TRANSLATION_BATCH = 40
 _VOLC_TRANSLATION_BATCH = 12
 _VOLC_TRANSLATION_CHARACTERS = 2400
+_CHAT_AUDIO_MAX_TEMPO = 1.75
 _TRANSLATION_KEYS = {"openai": "openai_api_key", "volc": "volc_plan_api_key"}
 _TRANSLATION_PROVIDERS = {"openai": "OpenAI translation", "volc": "Volcengine Agent Plan translation"}
 Progress = Callable[[str, float], None]
@@ -484,14 +485,33 @@ class Pipeline:
         clips = []
         cues = []
         previous_end = 0
+        chat_audio = self.config["openai_interpret_protocol"] == "chat_audio"
+        progress("interpret", 0.40)
         for index, (start, end) in enumerate(windows, 1):
             check_cancel(cancel)
             next_start = windows[index][0] if index < len(windows) else self.duration
             clip_end = min(end + 250, next_start)
             pcm, text = self._interpreted_audio(clip, target, index, start, clip_end, cancel)
             fitted = media.fit_dub_voice(pcm, start, end, previous_end, next_start, cancel) if pcm and text.strip() else None
+            if fitted is None and chat_audio and pcm and text.strip():
+                fitted = media.fit_dub_voice(
+                    pcm, start, end, previous_end, next_start, cancel, max_tempo=_CHAT_AUDIO_MAX_TEMPO,
+                )
+                if fitted is None:
+                    compact, compact_text = self._interpreted_audio(
+                        clip, target, index, start, clip_end, cancel, max_duration_ms=end - start,
+                    )
+                    if compact and compact_text.strip():
+                        pcm, text = compact, compact_text
+                        fitted = media.fit_dub_voice(
+                            pcm, start, end, previous_end, next_start, cancel, max_tempo=_CHAT_AUDIO_MAX_TEMPO,
+                        )
             if fitted is None:
-                raise ValueError(f"Speech translation could not be aligned at {start / 1000:.2f}s.")
+                speech_ms = len(pcm) * 1000 // (2 * media.DUB_RATE)
+                raise ValueError(
+                    f"Speech translation could not be aligned at {start / 1000:.2f}s "
+                    f"({end - start} ms for {speech_ms} ms of speech)."
+                )
             fitted_start, previous_end, audio = fitted
             clips.append((fitted_start, audio))
             cues.extend(_approximate_captions(text.strip(), fitted_start, previous_end))
@@ -499,13 +519,16 @@ class Pipeline:
         return order_cues(cues), clips
 
     def _interpreted_audio(
-        self, clip: Path, target: str, index: int, start: int, end: int, cancel: Event,
+        self, clip: Path, target: str, index: int, start: int, end: int, cancel: Event, *,
+        max_duration_ms: int | None = None,
     ) -> tuple[bytes, str]:
         fields = ("openai_base_url", "openai_interpret_protocol", "openai_interpret_model", "openai_chat_audio_model")
-        signature = _fingerprint(
-            (self.source_signature, target, start, end, [self.config[key] for key in fields]),
-        )
-        checkpoint = self.work / f"interpreted-{target}-{index}.json"
+        identity = (self.source_signature, target, start, end, [self.config[key] for key in fields])
+        if max_duration_ms is not None:
+            identity += (max_duration_ms,)
+        signature = _fingerprint(identity)
+        suffix = "-compact" if max_duration_ms is not None else ""
+        checkpoint = self.work / f"interpreted-{target}-{index}{suffix}.json"
         record = _read_checkpoint(checkpoint, signature)
         if record and isinstance(record.get("pcm"), str) and isinstance(record.get("text"), str):
             try:
@@ -516,7 +539,12 @@ class Pipeline:
                 pass
         assert self.dialogue is not None
         media.cut_audio(self.dialogue, start, end, clip, providers.SAMPLE_RATE, cancel)
-        pcm, text = providers.openai_interpret(clip, target, self.config, cancel)
+        if max_duration_ms is None:
+            pcm, text = providers.openai_interpret(clip, target, self.config, cancel)
+        else:
+            pcm, text = providers.openai_interpret(
+                clip, target, self.config, cancel, max_duration_ms=max_duration_ms,
+            )
         check_cancel(cancel)
         if pcm and len(pcm) % 2 == 0 and text.strip():
             _write_checkpoint(checkpoint, signature, pcm=base64.b64encode(pcm).decode("ascii"), text=text)
