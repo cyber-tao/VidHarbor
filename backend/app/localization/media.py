@@ -22,6 +22,8 @@ SOURCE_RATE = 44_100
 DUB_RATE = 24_000
 _DEFAULT_MAX_TEMPO = 1.25
 _MAX_TEMPO = 1.75
+_DEFAULT_MAX_GAP_MS = 500
+_MAX_GAP_MS = 1500
 _MRX_BYTES = 31_287_081
 _MRX_SHA256 = "d876c92d224f5d8cd2207d528b23369da895a6de71fb24132416fcb16f9f8424"
 _MRX_URL = (
@@ -431,9 +433,12 @@ def fit_voice(
 def fit_dub_voice(
     pcm: bytes, start_ms: int, end_ms: int, previous_end_ms: int, next_start_ms: int,
     cancel: threading.Event | None, *, max_tempo: float = _DEFAULT_MAX_TEMPO,
+    max_gap_ms: int = _DEFAULT_MAX_GAP_MS,
 ) -> tuple[int, int, bytes] | None:
-    """Fit a dub cue while preserving existing overlaps without extending them."""
+    """Fit a dub cue, borrowing at most max_gap_ms of free space on each side."""
     _check_cancel(cancel)
+    if not 0 <= max_gap_ms <= _MAX_GAP_MS:
+        raise ValueError("Maximum voice gap must be between 0 and 1500 milliseconds.")
     if not pcm or len(pcm) % 2 or start_ms < 0 or end_ms <= start_ms:
         return None
 
@@ -444,9 +449,8 @@ def fit_dub_voice(
     if (fitted := fit(start_ms, end_ms)) is not None:
         return fitted
 
-    borrow_ms = 500
-    earliest = min(start_ms, max(0, previous_end_ms, start_ms - borrow_ms))
-    latest = max(end_ms, min(next_start_ms, end_ms + borrow_ms))
+    earliest = min(start_ms, max(0, previous_end_ms, start_ms - max_gap_ms))
+    latest = max(end_ms, min(next_start_ms, end_ms + max_gap_ms))
     natural_ms = math.ceil(len(pcm) * 1000 / (2 * DUB_RATE))
     # Allow for atempo's frame-level rounding without borrowing the entire gap.
     needed_ms = min(natural_ms, math.ceil(natural_ms / max_tempo) + 20)

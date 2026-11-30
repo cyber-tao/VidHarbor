@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from app.downloader.postprocess import run_ffprobe
 from app.downloader.ytdlp import DownloadCancelled
 from app.localization import media, providers, volcengine
-from app.localization.pipeline import Pipeline, _translation_batches
+from app.localization.pipeline import Pipeline, _join_short_interpret_windows, _translation_batches
 
 pytestmark = pytest.mark.skipif(
     not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
@@ -394,8 +394,8 @@ def test_chat_audio_retimes_original_audio_before_requesting_compact_translation
         requests.append(max_duration_ms)
         return (audio, "原始译文") if max_duration_ms is None else (compact, "简短译文")
 
-    def fit(pcm, start, end, previous_end, next_start, cancel, max_tempo=1.25):
-        tempos.append(max_tempo)
+    def fit(pcm, start, end, previous_end, next_start, cancel, max_tempo=1.25, max_gap_ms=500):
+        tempos.append((max_tempo, max_gap_ms))
         if max_tempo == 1.75 and (pcm == compact or not needs_compact_audio):
             return start, end, pcm
         return None
@@ -404,9 +404,18 @@ def test_chat_audio_retimes_original_audio_before_requesting_compact_translation
     monkeypatch.setattr(media, "fit_dub_voice", fit)
     cues, clips = pipeline._interpret("zh", Event(), lambda *args: None)
     assert requests == ([None, 15_080] if needs_compact_audio else [None])
-    assert tempos == ([1.25, 1.75, 1.75] if needs_compact_audio else [1.25, 1.75])
+    assert tempos == [(1.25, 500)] + [(1.75, 1200)] * (2 if needs_compact_audio else 1)
     assert cues[0]["text"] == ("简短译文" if needs_compact_audio else "原始译文")
     assert clips == [(0, compact if needs_compact_audio else audio)]
+
+
+def test_chat_audio_joins_very_short_turns_across_only_small_gaps():
+    windows = [(78932, 84372), (84692, 86852), (88002, 97242),
+               (109642, 115282), (115602, 117282), (117642, 120882)]
+    assert _join_short_interpret_windows(windows) == [
+        (78932, 84372), (84692, 86852), (88002, 97242),
+        (109642, 117282), (117642, 120882),
+    ]
 
 
 @pytest.mark.parametrize("mode,oversize", [("subtitle", False), ("dub", False), ("dub", True)])

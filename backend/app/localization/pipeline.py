@@ -23,6 +23,7 @@ _TRANSLATION_BATCH = 40
 _VOLC_TRANSLATION_BATCH = 12
 _VOLC_TRANSLATION_CHARACTERS = 2400
 _CHAT_AUDIO_MAX_TEMPO = 1.75
+_CHAT_AUDIO_MAX_GAP_MS = 1200
 _TRANSLATION_KEYS = {"openai": "openai_api_key", "volc": "volc_plan_api_key"}
 _TRANSLATION_PROVIDERS = {"openai": "OpenAI translation", "volc": "Volcengine Agent Plan translation"}
 Progress = Callable[[str, float], None]
@@ -480,12 +481,14 @@ class Pipeline:
         assert self.dialogue is not None
         if self.source_language and base_language(self.source_language) == base_language(target):
             raise ValueError("Select a different target language for speech translation.")
+        chat_audio = self.config["openai_interpret_protocol"] == "chat_audio"
         windows = _interpret_windows(self.source_cues)
+        if chat_audio:
+            windows = _join_short_interpret_windows(windows)
         clip = self.work / "interpret.wav"
         clips = []
         cues = []
         previous_end = 0
-        chat_audio = self.config["openai_interpret_protocol"] == "chat_audio"
         progress("interpret", 0.40)
         for index, (start, end) in enumerate(windows, 1):
             check_cancel(cancel)
@@ -495,7 +498,8 @@ class Pipeline:
             fitted = media.fit_dub_voice(pcm, start, end, previous_end, next_start, cancel) if pcm and text.strip() else None
             if fitted is None and chat_audio and pcm and text.strip():
                 fitted = media.fit_dub_voice(
-                    pcm, start, end, previous_end, next_start, cancel, max_tempo=_CHAT_AUDIO_MAX_TEMPO,
+                    pcm, start, end, previous_end, next_start, cancel,
+                    max_tempo=_CHAT_AUDIO_MAX_TEMPO, max_gap_ms=_CHAT_AUDIO_MAX_GAP_MS,
                 )
                 if fitted is None:
                     compact, compact_text = self._interpreted_audio(
@@ -504,7 +508,8 @@ class Pipeline:
                     if compact and compact_text.strip():
                         pcm, text = compact, compact_text
                         fitted = media.fit_dub_voice(
-                            pcm, start, end, previous_end, next_start, cancel, max_tempo=_CHAT_AUDIO_MAX_TEMPO,
+                            pcm, start, end, previous_end, next_start, cancel,
+                            max_tempo=_CHAT_AUDIO_MAX_TEMPO, max_gap_ms=_CHAT_AUDIO_MAX_GAP_MS,
                         )
             if fitted is None:
                 speech_ms = len(pcm) * 1000 // (2 * media.DUB_RATE)
@@ -563,6 +568,22 @@ def _interpret_windows(cues: list[dict]) -> list[tuple[int, int]]:
                 continue
         windows.append((start, end))
     return windows
+
+
+def _join_short_interpret_windows(windows: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Give Chat Audio enough nearby speech context to translate very short turns."""
+    joined: list[tuple[int, int]] = []
+    for start, end in windows:
+        if joined:
+            previous_start, previous_end = joined[-1]
+            if (
+                min(previous_end - previous_start, end - start) < 2000
+                and start - previous_end <= 600 and end - previous_start <= 16000
+            ):
+                joined[-1] = (previous_start, end)
+                continue
+        joined.append((start, end))
+    return joined
 
 
 def _approximate_captions(text: str, start: int, end: int) -> list[dict]:

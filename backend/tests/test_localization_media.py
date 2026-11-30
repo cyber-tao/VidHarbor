@@ -133,6 +133,26 @@ def test_fit_dub_voice_higher_tempo_stays_inside_the_available_gap():
     assert media.fit_dub_voice(pcm, 1000, 2000, 1000, 2000, None, max_tempo=1.75) is None
 
 
+@_NEEDS_FFMPEG
+def test_fit_dub_voice_can_use_wider_existing_silence_on_both_sides():
+    pcm = _tone(media.DUB_RATE, 5.9, 440).tobytes()
+    previous_end, start, end, next_start = 84_372, 84_692, 86_852, 88_002
+    options = {"max_tempo": 1.75, "max_gap_ms": 1200}
+    assert media.fit_dub_voice(pcm, start, end, previous_end, next_start, None, max_tempo=1.75) is None
+    fitted = media.fit_dub_voice(pcm, start, end, previous_end, next_start, None, **options)
+    assert fitted is not None
+    fitted_start, fitted_end, audio = fitted
+    assert previous_end <= fitted_start < start < end < fitted_end <= next_start
+    assert len(audio) == (fitted_end - fitted_start) * media.DUB_RATE * 2 // 1000
+    assert media.fit_dub_voice(pcm, start, end, start, next_start, None, **options) is None
+
+
+def test_fit_dub_voice_rejects_gap_above_supported_bound():
+    pcm = _tone(media.DUB_RATE, 0.5, 440).tobytes()
+    with pytest.raises(ValueError, match="Maximum voice gap"):
+        media.fit_dub_voice(pcm, 1000, 2000, 0, 3500, None, max_gap_ms=1501)
+
+
 def test_cancel_before_processing_keeps_existing_output(tmp_path):
     cancel = threading.Event()
     cancel.set()
