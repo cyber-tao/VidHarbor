@@ -71,6 +71,9 @@ openai_llm_model = "gpt-6-luna"
 openai_asr_model = "gpt-transcribe"
 openai_tts_model = "gpt-realtime-2.1-mini"
 openai_interpret_model = "gpt-realtime-translate"
+# realtime_translate 使用专用 WebSocket。chat_audio 使用固定合成音色，通过 Chat Completions 传译原声。
+openai_interpret_protocol = "realtime_translate"
+openai_chat_audio_model = "gpt-audio-1.5"
 openai_voice = "marin"
 # [Web] Agent Plan 专属密钥，由语言模型、ASR 和 TTS 共用。
 volc_plan_api_key = ""

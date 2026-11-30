@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import io
 import json
 import wave
 from collections import deque
@@ -9,6 +10,9 @@ from threading import Event, Thread
 
 import httpx
 import pytest
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
 
 from app.downloader.ytdlp import DownloadCancelled
 from app.localization import providers
@@ -347,6 +351,99 @@ def test_realtime_translation_uploads_pcm_and_drains_after_close(mock_socket, tm
     chunks = [base64.b64decode(event["audio"]) for event in socket.sent[1:-1]]
     assert [len(chunk) for chunk in chunks] == [9600, 200]
     assert b"".join(chunks) == pcm
+
+
+def _pcm_wav(pcm, *, rate=24_000, streaming_sizes=False):
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav:
+        wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        wav.writeframes(pcm)
+    data = output.getvalue()
+    if streaming_sizes:
+        return data[:4] + b"\xff" * 4 + data[8:40] + b"\xff" * 4 + data[44:]
+    return data
+
+
+def _chat_audio_reply(data, transcript="你好。", finish_reason="stop"):
+    return {"choices": [{"finish_reason": finish_reason, "message": {"audio": {
+        "data": base64.b64encode(data).decode(), "transcript": transcript,
+    }}}]}
+
+
+def test_chat_audio_translation_uses_configured_host_and_reads_streaming_wav(mock_post, tmp_path, monkeypatch):
+    clip = tmp_path / "speech.wav"
+    clip.write_bytes(_pcm_wav(b"\x01\x02" * 400))
+    output = b"\x12\x34\x56\x78"
+
+    def handle(request):
+        assert request.url == "https://gateway.example:9443/tenant/openai/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer openai-test-key"
+        payload = json.loads(request.content)
+        assert payload["model"] == "tenant-audio-model"
+        assert payload["modalities"] == ["text", "audio"]
+        assert payload["audio"] == {"voice": "alloy", "format": "wav"}
+        assert payload["store"] is False
+        message, = payload["messages"]
+        assert message["role"] == "user"
+        prompt, audio = message["content"]
+        assert prompt["type"] == "text"
+        assert "ISO code zh" in prompt["text"]
+        assert "pace" in prompt["text"] and "tone" in prompt["text"]
+        assert audio["type"] == "input_audio"
+        assert audio["input_audio"]["format"] == "wav"
+        assert base64.b64decode(audio["input_audio"]["data"]) == clip.read_bytes()
+        return httpx.Response(200, json=_chat_audio_reply(_pcm_wav(output, streaming_sizes=True)))
+
+    def no_socket(*args, **kwargs):
+        pytest.fail("Chat Audio must not open a WebSocket")
+
+    monkeypatch.setattr(providers, "connect", no_socket)
+    mock_post(handle)
+    config = {**CONFIG, "openai_base_url": CUSTOM_BASE, "openai_interpret_protocol": "chat_audio",
+              "openai_chat_audio_model": "tenant-audio-model"}
+    providers.preflight_openai_interpret(config, Event())
+    assert providers.openai_interpret(clip, "zh-CN", config, Event()) == (output, "你好。")
+
+
+@pytest.mark.parametrize("response, detail", [
+    (_chat_audio_reply(_pcm_wav(b"\x01\x02"), finish_reason="length"), "did not return complete"),
+    (_chat_audio_reply(_pcm_wav(b"\x01\x02"), transcript="  "), "did not return complete"),
+    (_chat_audio_reply(b"not WAV"), "invalid 24 kHz"),
+    (_chat_audio_reply(_pcm_wav(b"\x01\x02", rate=16_000)), "invalid 24 kHz"),
+    (_chat_audio_reply(_pcm_wav(b"\x01\x02\x03\x04")[:-2]), "invalid 24 kHz"),
+    (_chat_audio_reply(_pcm_wav(b"\x01\x02", streaming_sizes=True) + b"\x03"), "invalid 24 kHz"),
+])
+def test_chat_audio_translation_rejects_incomplete_or_malformed_output(mock_post, tmp_path, response, detail):
+    clip = tmp_path / "speech.wav"
+    clip.write_bytes(_pcm_wav(b"\x01\x02"))
+    mock_post(lambda _: httpx.Response(200, json=response))
+    with pytest.raises(RuntimeError, match=detail):
+        providers.openai_interpret(clip, "fr", {**CONFIG, "openai_interpret_protocol": "chat_audio"}, Event())
+
+
+def test_chat_audio_translation_rejects_more_audio_than_the_limit(monkeypatch):
+    monkeypatch.setattr(providers, "_MAX_CHAT_AUDIO_PCM_BYTES", 4)
+    wav = _pcm_wav(b"\x01\x02" * 3, streaming_sizes=True)
+    with pytest.raises(RuntimeError, match="invalid 24 kHz"):
+        providers._decode_chat_audio_wav(base64.b64encode(wav).decode())
+
+
+def test_realtime_translation_preflight_confirms_session_without_audio(mock_socket):
+    socket = mock_socket("wss://api.openai.com/v1/realtime/translations?model=gpt-realtime-translate", [
+        {"type": "session.created"},
+    ])
+    providers.preflight_openai_interpret(CONFIG, Event())
+    assert socket.sent == []
+
+
+def test_realtime_translation_preflight_explains_404_without_exposing_response(monkeypatch):
+    def not_found(*args, **kwargs):
+        raise InvalidStatus(Response(404, "Not Found", Headers(), b"private gateway diagnostic"))
+
+    monkeypatch.setattr(providers, "connect", not_found)
+    with pytest.raises(RuntimeError, match=r"HTTP 404.*?/v1/realtime/translations.*?select Chat Audio") as exc:
+        providers.preflight_openai_interpret(CONFIG, Event())
+    assert "private gateway diagnostic" not in str(exc.value)
 
 
 def test_realtime_redirect_is_not_followed(monkeypatch):

@@ -131,6 +131,8 @@ def check_model(
         raise ValueError("This provider does not offer a speech translation check.")
     settings = config.model_dump()
     model_field = f"{provider}_{capability}_model"
+    if capability == "interpret" and config.openai_interpret_protocol == "chat_audio":
+        model_field = "openai_chat_audio_model"
     model = settings[model_field] or LocalizationCfg.model_fields[model_field].default
     api_key = config.openai_api_key if provider == "openai" else config.volc_plan_api_key
     if not api_key:

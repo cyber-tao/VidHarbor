@@ -45,7 +45,8 @@ config.toml  <  环境变量 (VIDHARBOR_<SECTION>__<FIELD>)  <  Web 设置页覆
 | `llm_provider`、`asr_provider`、`tts_provider` | 默认 `auto`。仅填写 Agent Plan 密钥时自动选用 Agent Plan，其余情况默认选用 OpenAI。指定 `openai` 或 `volc` 可固定各环节的提供方。 |
 | `openai_api_key`、`openai_base_url` | 密钥默认为空，基础地址默认为 `https://api.openai.com/v1`。地址由 HTTP(S) 协议、主机、可选端口和 API 路径组成。Realtime 使用对应的 WS(S) 地址并保留路径前缀。 |
 | `openai_llm_protocol`、`openai_llm_model` | 默认 `responses` 和 `gpt-6-luna`。字幕翻译也可选择 `chat_completions` 协议。 |
-| `openai_asr_model`、`openai_tts_model`、`openai_interpret_model`、`openai_voice` | 默认 `gpt-transcribe`、`gpt-realtime-2.1-mini`、`gpt-realtime-translate` 和 `marin`。直接从原声生成译声使用 OpenAI Realtime。 |
+| `openai_asr_model`、`openai_tts_model`、`openai_voice` | 默认 `gpt-transcribe`、`gpt-realtime-2.1-mini` 和 `marin`。 |
+| `openai_interpret_protocol`、`openai_interpret_model`、`openai_chat_audio_model` | 原声传译默认使用 `realtime_translate`，通过专用 Realtime Translation WebSocket 调用 `gpt-realtime-translate`。网关支持 Chat Completions 音频输入和输出时，可选择 `chat_audio`，默认模型为 `gpt-audio-1.5`，使用固定合成音色。 |
 | `volc_plan_api_key` | Agent Plan 套餐专属密钥，字幕翻译、语音识别和语音合成共用。 |
 | `volc_llm_model`、`volc_llm_protocol`、`volc_llm_temperature` | 默认 `ark-code-latest`、`chat_completions` 和模型默认采样温度。协议还可选择 `responses`。模型支持时可设置 0 至 2 的采样温度。 |
 | `volc_asr_model`、`volc_asr_punctuation`、`volc_asr_normalize_numbers`、`volc_asr_smooth` | `doubao-seed-asr-2.0` 映射到 `volc.seedasr.sauc.duration`。默认开启标点和数字规范化，关闭语义顺滑。 |

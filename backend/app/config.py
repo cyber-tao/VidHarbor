@@ -136,6 +136,8 @@ class LocalizationCfg(BaseModel):
     openai_asr_model: str = "gpt-transcribe"
     openai_tts_model: str = "gpt-realtime-2.1-mini"
     openai_interpret_model: str = "gpt-realtime-translate"
+    openai_interpret_protocol: Literal["realtime_translate", "chat_audio"] = "realtime_translate"
+    openai_chat_audio_model: str = "gpt-audio-1.5"
     openai_voice: str = "marin"
     volc_plan_api_key: str = ""
     volc_llm_model: str = "ark-code-latest"

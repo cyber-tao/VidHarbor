@@ -22,11 +22,24 @@ const translationProtocols = [
   { value: 'chat_completions', label: 'Chat Completions API' },
   { value: 'responses', label: 'Responses API' },
 ]
+const speechTranslationProtocols = computed(() => [
+  {
+    value: 'realtime_translate', label: 'Realtime Translation',
+    hint: zh.value ? '使用专用 Realtime 接口，根据原声调整译声的表达。'
+      : 'Uses the dedicated Realtime endpoint and adapts delivery to the source speech.',
+  },
+  {
+    value: 'chat_audio', label: 'Chat Audio',
+    hint: zh.value ? '通过 Chat Completions 直接翻译音频，使用固定合成音色。'
+      : 'Uses Chat Completions to translate audio with a fixed synthesized voice.',
+  },
+])
 const planModels = [
   'ark-code-latest', 'doubao-seed-2.1-pro', 'doubao-seed-2.1-lite', 'doubao-seed-evolving',
   'glm-5.4', 'kimi-k3.1-pro', 'deepseek-v4.1-flash',
 ]
 const capabilities = ['llm', 'asr', 'tts', 'interpret']
+const testCapabilityByScope = { voice: 'tts', voices: 'tts', chat: 'interpret' }
 const providerChoices = computed(() => [
   { key: 'auto', label: zh.value ? '自动选择' : 'Auto' },
   { key: 'openai', label: 'OpenAI' },
@@ -74,9 +87,18 @@ const providerGroups = computed(() => [
       },
       { key: 'openai_voice', label: zh.value ? '合成音色' : 'Synthesis voice', placeholder: 'marin' },
       {
-        key: 'openai_interpret_model', label: zh.value ? '原声传译模型' : 'Direct speech translation model', capability: 'interpret',
-        suggestions: ['gpt-realtime-translate'],
+        key: 'openai_interpret_protocol', label: zh.value ? '原声传译协议' : 'Direct speech translation protocol',
+        choices: speechTranslationProtocols.value, wide: true,
       },
+      draft.value.openai_interpret_protocol === 'chat_audio'
+        ? {
+            key: 'openai_chat_audio_model', label: zh.value ? 'Chat Audio 模型' : 'Chat Audio model',
+            capability: 'interpret', suggestions: ['gpt-audio-1.5'],
+          }
+        : {
+            key: 'openai_interpret_model', label: zh.value ? 'Realtime Translation 模型' : 'Realtime Translation model',
+            capability: 'interpret', suggestions: ['gpt-realtime-translate'],
+          },
     ],
   },
   {
@@ -135,9 +157,10 @@ function clearOrRestore(key) {
 function invalidateTestResults(field) {
   const [provider, scope] = field.split('_')
   if (provider !== 'openai' && provider !== 'volc') return
-  const capability = scope === 'voice' || scope === 'voices' ? 'tts' : scope
+  const capability = testCapabilityByScope[scope] || scope
   const affectedCapabilities = capabilities.includes(capability) ? [capability] : capabilities
   if (provider === 'openai' && affectedCapabilities.includes('tts')) customVoiceAuthorized.value = false
+  if (provider === 'openai' && affectedCapabilities.includes('interpret')) delete testResults.openai_chat_audio_model
   for (const affected of affectedCapabilities) {
     delete testResults[`${provider}_${affected}_model`]
   }
@@ -166,6 +189,7 @@ function registerValidationField(field, element) {
 }
 
 watch(() => props.keyStates, () => { revealed.value = {} })
+watch(() => draft.value.openai_interpret_protocol, () => invalidateTestResults('openai_interpret_protocol'))
 watch(() => props.invalidField, async (field) => {
   if (!field) return
   await nextTick()
@@ -244,22 +268,42 @@ watch(() => props.invalidField, async (field) => {
 
           <div v-for="model in provider.models" :key="model.key" class="min-w-0 space-y-1.5"
             :class="{ 'sm:col-span-2': model.wide }">
-            <label :for="`${id}-${model.key}`" class="block text-xs text-zinc-400">{{ model.label }}</label>
-            <p v-if="model.hint" :id="`${id}-${model.key}-hint`" class="text-xs text-zinc-400">{{ model.hint }}</p>
-            <select v-if="model.options" :id="`${id}-${model.key}`" :name="model.key" :value="draft[model.key]"
-              @change="edit(model.key, $event.target.value)"
-              class="min-h-9 w-full min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-sm text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400">
-              <option v-for="option in model.options" :key="option.value" :value="option.value">{{ option.label }}</option>
-            </select>
-            <input v-else :id="`${id}-${model.key}`" :name="model.key" :type="model.type || 'text'" :value="draft[model.key]"
-              :list="model.suggestions ? `${id}-${model.key}-options` : undefined"
-              :placeholder="model.placeholder" :aria-describedby="model.hint ? `${id}-${model.key}-hint` : undefined"
-              autocomplete="off" autocorrect="off" autocapitalize="none"
-              spellcheck="false" @input="edit(model.key, $event.target.value)"
-              class="min-h-9 w-full min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 font-mono text-sm text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400" />
-            <datalist v-if="model.suggestions" :id="`${id}-${model.key}-options`">
-              <option v-for="alias in model.suggestions" :key="alias" :value="alias" />
-            </datalist>
+            <fieldset v-if="model.choices" class="min-w-0 rounded-lg border border-zinc-800 px-3 pb-2">
+              <legend class="px-1 text-xs text-zinc-400">{{ model.label }}</legend>
+              <div class="grid gap-x-4 sm:grid-cols-2">
+                <div v-for="option in model.choices" :key="option.value" class="flex min-h-12 min-w-0 items-start gap-2 py-2">
+                  <input :id="`${id}-${model.key}-${option.value}`" :name="model.key" :value="option.value" type="radio"
+                    :checked="draft[model.key] === option.value"
+                    :aria-describedby="`${id}-${model.key}-${option.value}-hint`"
+                    @change="edit(model.key, option.value)"
+                    class="mt-0.5 accent-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400" />
+                  <div class="space-y-0.5 text-xs">
+                    <label :for="`${id}-${model.key}-${option.value}`" class="cursor-pointer text-zinc-200">
+                      {{ option.label }}
+                    </label>
+                    <p :id="`${id}-${model.key}-${option.value}-hint`" class="text-zinc-400">{{ option.hint }}</p>
+                  </div>
+                </div>
+              </div>
+            </fieldset>
+            <template v-else>
+              <label :for="`${id}-${model.key}`" class="block text-xs text-zinc-400">{{ model.label }}</label>
+              <p v-if="model.hint" :id="`${id}-${model.key}-hint`" class="text-xs text-zinc-400">{{ model.hint }}</p>
+              <select v-if="model.options" :id="`${id}-${model.key}`" :name="model.key" :value="draft[model.key]"
+                @change="edit(model.key, $event.target.value)"
+                class="min-h-9 w-full min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-sm text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400">
+                <option v-for="option in model.options" :key="option.value" :value="option.value">{{ option.label }}</option>
+              </select>
+              <input v-else :id="`${id}-${model.key}`" :name="model.key" :type="model.type || 'text'" :value="draft[model.key]"
+                :list="model.suggestions ? `${id}-${model.key}-options` : undefined"
+                :placeholder="model.placeholder" :aria-describedby="model.hint ? `${id}-${model.key}-hint` : undefined"
+                autocomplete="off" autocorrect="off" autocapitalize="none"
+                spellcheck="false" @input="edit(model.key, $event.target.value)"
+                class="min-h-9 w-full min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 font-mono text-sm text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400" />
+              <datalist v-if="model.suggestions" :id="`${id}-${model.key}-options`">
+                <option v-for="alias in model.suggestions" :key="alias" :value="alias" />
+              </datalist>
+            </template>
             <div v-if="model.capability" class="space-y-1.5">
               <label v-if="requiresTestAuthorization(model)" class="flex min-h-7 items-center gap-2 text-xs text-zinc-300">
                 <input v-model="customVoiceAuthorized" type="checkbox" class="accent-indigo-500" />

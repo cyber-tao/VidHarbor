@@ -290,8 +290,8 @@ WantedBy=default.target
 
 模型可选择预置值，也可自行输入。保存设置后，可分别测试各模型。测试向所选服务发送内置短样本，并显示请求是否成功。
 
-- **OpenAI** 支持字幕翻译、ASR、按字幕配音和原声传译。Base URL 默认为 `https://api.openai.com/v1`，可填写兼容服务的完整 API 前缀。字幕翻译可选 Responses API 或 Chat Completions API，语音功能取决于该地址是否提供转录和对应 Realtime 接口。
-- **火山 Agent Plan** 的字幕翻译、ASR 和 TTS 共用一个套餐专属密钥。字幕翻译走 `/api/plan/v3`，默认使用控制台管理的 `ark-code-latest`，可指定套餐模型、协议和采样温度。识别和合成使用豆包 ASR 2.0、TTS 2.0，可配置标点、数字规范化、语义顺滑和音色、语速、音高、音量。直接从原声生成译声的模式使用 OpenAI Realtime。 [套餐模型与使用范围](https://docs.volcengine.com/docs/ark/agent-plan-personal-plan-overview?lang=zh) · [Agent Plan 专属接口](https://docs.volcengine.com/docs/ark/agent-plan-personal-opencode?lang=zh)
+- **OpenAI** 支持字幕翻译、ASR、按字幕配音和原声传译。Base URL 默认为 `https://api.openai.com/v1`，可填写兼容服务的完整 API 前缀。字幕翻译可选 Responses API 或 Chat Completions API。原声传译可用专用 Realtime Translate WebSocket，或使用固定合成音色的 Chat Audio。
+- **火山 Agent Plan** 的字幕翻译、ASR 和 TTS 共用一个套餐专属密钥。字幕翻译走 `/api/plan/v3`，默认使用控制台管理的 `ark-code-latest`，可指定套餐模型、协议和采样温度。识别和合成使用豆包 ASR 2.0、TTS 2.0，可配置标点、数字规范化、语义顺滑和音色、语速、音高、音量。 [套餐模型与使用范围](https://docs.volcengine.com/docs/ark/agent-plan-personal-plan-overview?lang=zh) · [Agent Plan 专属接口](https://docs.volcengine.com/docs/ark/agent-plan-personal-opencode?lang=zh)
 
 配音在本机分离对白、音乐和环境音，只把任务所需的原声对白或文本发送到选择的服务。首次配音下载并校验约 31 MB 的 MRX ONNX 模型。离线部署可预先放置[固定版本权重](https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx)，并在服务器配置 `[localization].separator_model_path`。复杂混音可能残留少量原对白，原声传译的字幕时间为估算值。
 

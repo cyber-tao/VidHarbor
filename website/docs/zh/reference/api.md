@@ -44,9 +44,9 @@
 | --- | --- |
 | `GET /api/videos/{video_id}/localizations/source` | 返回源音轨、内嵌文本字幕、服务配置状态和语种能力 |
 | `GET /api/videos/{video_id}/localizations` | 返回 `{"tasks": [...]}`，每个目标语种一条记录，已完成记录含产物地址 |
-| `POST /api/videos/{video_id}/localizations` | 按 `target_languages` 排队，`mode` 可选 `subtitle`、`dub`、`interpret`。源轨可指定 `audio_stream`、`source_language` 以及 `subtitle_id` 或 `subtitle_stream`。`llm_provider`、`asr_provider` 和 `tts_provider` 可选 `openai` 或 `volc`。`interpret` 使用 OpenAI Realtime。使用已授权的 OpenAI 自定义音色需要 `clone_authorized: true` |
+| `POST /api/videos/{video_id}/localizations` | 按 `target_languages` 排队，`mode` 可选 `subtitle`、`dub`、`interpret`。源轨可指定 `audio_stream`、`source_language` 以及 `subtitle_id` 或 `subtitle_stream`。`llm_provider`、`asr_provider` 和 `tts_provider` 可选 `openai` 或 `volc`。`interpret` 使用设置中的 OpenAI 原声传译协议。使用已授权的 OpenAI 自定义音色需要 `clone_authorized: true` |
 | `DELETE /api/videos/{video_id}/localizations/{task_id}` | 取消排队中或运行中的任务 |
-| `POST /api/videos/{video_id}/localizations/{task_id}/retry` | 将失败或取消的任务重新排队 |
+| `POST /api/videos/{video_id}/localizations/{task_id}/retry` | 将失败或取消的任务重新排队。原声传译任务可在请求体填写 `interpret_protocol`，为此任务选择 `realtime_translate` 或 `chat_audio`。 |
 | `GET /api/videos/{video_id}/localizations/{task_id}/{filename}` | 提供已完成的 MP4、SRT、VTT，支持 Range。加 `?download=true` 按附件下载 |
 
 `localization` SSE 事件推送每种语言的最新任务状态。

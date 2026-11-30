@@ -134,12 +134,18 @@ def test_openai_custom_voice_check_uses_existing_consent_boundary(client, monkey
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg is required to resample the test audio")
-def test_openai_interpret_check_pairs_resampled_audio_with_translated_text(client, monkeypatch):
-    _save(client, openai_api_key="saved-openai-key", openai_interpret_model="custom-interpreter")
+@pytest.mark.parametrize(("protocol", "model_field"), [
+    ("realtime_translate", "openai_interpret_model"),
+    ("chat_audio", "openai_chat_audio_model"),
+])
+def test_openai_interpret_check_pairs_resampled_audio_with_translated_text(client, monkeypatch, protocol, model_field):
+    _save(client, openai_api_key="saved-openai-key", openai_interpret_protocol=protocol,
+          **{model_field: "custom-interpreter"})
     samples = []
 
     def interpret(path, target, cfg, cancel):
-        assert target == "zh" and cfg["openai_interpret_model"] == "custom-interpreter"
+        assert target == "zh" and cfg[model_field] == "custom-interpreter"
+        assert cfg["openai_interpret_protocol"] == protocol
         with wave.open(str(path), "rb") as sample:
             assert (sample.getframerate(), sample.getnchannels(), sample.getsampwidth()) == (24_000, 1, 2)
         samples.append(path)

@@ -316,6 +316,7 @@ def test_openai_speech_translation_saves_aligned_subtitles_and_video(
         raise AssertionError("Speech translation should not invoke text translation")
 
     monkeypatch.setattr(providers, "openai_interpret", interpret)
+    monkeypatch.setattr(providers, "preflight_openai_interpret", lambda *args: None)
     monkeypatch.setattr(providers, "openai_asr", _unexpected_asr)
     monkeypatch.setattr(providers, "translate", unexpected_translate)
     request = {
@@ -339,6 +340,39 @@ def test_openai_speech_translation_saves_aligned_subtitles_and_video(
     ]
     assert "Interpreted speech" in client.get(result["vtt_url"]).text
     _verify_dub(client, result, source_url, source_bytes, tmp_path / "interpreted.mp4")
+
+
+def test_interpret_retry_can_switch_protocol_without_sending_asr_to_an_unavailable_gateway(
+    client, source_video, monkeypatch, dubbing_audio,
+):
+    url = source_video([("Original speech", False)])
+    separation, pcm = dubbing_audio
+    attempts = []
+
+    def preflight(settings, cancel):
+        protocol = settings["openai_interpret_protocol"]
+        attempts.append(protocol)
+        if protocol == "realtime_translate":
+            raise RuntimeError("Speech translation WebSocket was not found (HTTP 404).")
+
+    def interpret(path, target, settings, cancel):
+        assert settings["openai_interpret_protocol"] == "chat_audio"
+        assert target == "fr"
+        return pcm, "Bonjour"
+
+    monkeypatch.setattr(providers, "preflight_openai_interpret", preflight)
+    monkeypatch.setattr(providers, "openai_interpret", interpret)
+    monkeypatch.setattr(providers, "openai_asr", _unexpected_asr)
+    [task] = _submit(client, url, ["fr"], mode="interpret", source_language="en")
+    failed = _wait(client, url, [task], "failed")[task["id"]]
+    assert "HTTP 404" in failed["error"]
+    assert not separation
+    response = client.post(f"{url}/{task['id']}/retry", json={"interpret_protocol": "chat_audio"})
+    assert response.status_code == 202, response.text
+    done = _wait(client, url, [task], "completed")[task["id"]]
+    assert attempts == ["realtime_translate", "chat_audio"]
+    assert "Bonjour" in client.get(done["srt_url"]).text
+    assert client.get("/api/settings").json()["settings"]["localization"]["openai_interpret_protocol"] == "realtime_translate"
 
 
 @pytest.mark.parametrize("mode,oversize", [("subtitle", False), ("dub", False), ("dub", True)])

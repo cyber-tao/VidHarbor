@@ -46,6 +46,12 @@ class LocalizeRequest(BaseModel):
     clone_authorized: bool = False
 
 
+class LocalizationRetry(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    interpret_protocol: Literal["realtime_translate", "chat_audio"] | None = None
+
+
 def _video(session, video_id: int) -> Video:
     video = session.get(Video, video_id)
     if video is None:
@@ -176,13 +182,19 @@ def cancel_localization(video_id: int, task_id: int, request: Request):
 
 
 @router.post("/{task_id}/retry", status_code=202)
-def retry_localization(video_id: int, task_id: int, request: Request):
+def retry_localization(video_id: int, task_id: int, request: Request, body: LocalizationRetry | None = None):
     with mutation_lock, get_sessionmaker()() as session:
         task = _task(session, video_id, task_id)
         if task.status not in ("failed", "canceled"):
             raise HTTPException(409, "Only failed or canceled localizations can be retried.")
         _ensure_idle(session, video_id)
-        _verify_options(_video(session, video_id), json.loads(task.options), [task.language])
+        options = json.loads(task.options)
+        if body and body.interpret_protocol is not None:
+            if options["mode"] != "interpret":
+                raise HTTPException(422, "Only speech translation accepts an interpretation protocol.")
+            options["interpret_protocol"] = body.interpret_protocol
+        _verify_options(_video(session, video_id), options, [task.language])
+        task.options = json.dumps(options)
         task.status = task.stage = "pending"
         task.progress = 0
         task.error = ""

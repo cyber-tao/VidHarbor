@@ -1,6 +1,8 @@
 """Prepare the source once, then produce each requested language independently."""
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import logging
@@ -146,6 +148,8 @@ class Pipeline:
         self.subtitles = subtitles
         self.options = options
         self.config = settings.localization.model_dump()
+        if options.get("mode") == "interpret" and "interpret_protocol" in options:
+            self.config["openai_interpret_protocol"] = options["interpret_protocol"]
         self.work = work
         self.duration = 0
         self.dialogue: Path | None = None
@@ -338,9 +342,11 @@ class Pipeline:
         return order_cues(results)
 
     def run(self, target: str, output: Path, cancel: Event, progress: Progress) -> bool:
+        mode = self.options["mode"]
+        if mode == "interpret":
+            providers.preflight_openai_interpret(self.config, cancel)
         self.prepare(cancel, progress)
         output.mkdir()
-        mode = self.options["mode"]
         estimated = mode == "interpret"
         if estimated:
             cues, clips = self._interpret(target, cancel, progress)
@@ -477,18 +483,44 @@ class Pipeline:
         clip = self.work / "interpret.wav"
         clips = []
         cues = []
-        pad = 250
+        previous_end = 0
         for index, (start, end) in enumerate(windows, 1):
             check_cancel(cancel)
-            media.cut_audio(self.dialogue, start, min(self.duration, end + pad), clip, providers.SAMPLE_RATE, cancel)
-            pcm, text = providers.openai_interpret(clip, target, self.config, cancel)
-            fitted = media.fit_voice(pcm, end - start, cancel) if pcm and text.strip() else None
+            next_start = windows[index][0] if index < len(windows) else self.duration
+            clip_end = min(end + 250, next_start)
+            pcm, text = self._interpreted_audio(clip, target, index, start, clip_end, cancel)
+            fitted = media.fit_dub_voice(pcm, start, end, previous_end, next_start, cancel) if pcm and text.strip() else None
             if fitted is None:
                 raise ValueError(f"Speech translation could not be aligned at {start / 1000:.2f}s.")
-            clips.append((start, fitted))
-            cues.extend(_approximate_captions(text.strip(), start, end))
+            fitted_start, previous_end, audio = fitted
+            clips.append((fitted_start, audio))
+            cues.extend(_approximate_captions(text.strip(), fitted_start, previous_end))
             progress("interpret", 0.40 + 0.52 * index / len(windows))
         return order_cues(cues), clips
+
+    def _interpreted_audio(
+        self, clip: Path, target: str, index: int, start: int, end: int, cancel: Event,
+    ) -> tuple[bytes, str]:
+        fields = ("openai_base_url", "openai_interpret_protocol", "openai_interpret_model", "openai_chat_audio_model")
+        signature = _fingerprint(
+            (self.source_signature, target, start, end, [self.config[key] for key in fields]),
+        )
+        checkpoint = self.work / f"interpreted-{target}-{index}.json"
+        record = _read_checkpoint(checkpoint, signature)
+        if record and isinstance(record.get("pcm"), str) and isinstance(record.get("text"), str):
+            try:
+                pcm = base64.b64decode(record["pcm"], validate=True)
+                if pcm and len(pcm) % 2 == 0 and record["text"].strip():
+                    return pcm, record["text"]
+            except (ValueError, binascii.Error):
+                pass
+        assert self.dialogue is not None
+        media.cut_audio(self.dialogue, start, end, clip, providers.SAMPLE_RATE, cancel)
+        pcm, text = providers.openai_interpret(clip, target, self.config, cancel)
+        check_cancel(cancel)
+        if pcm and len(pcm) % 2 == 0 and text.strip():
+            _write_checkpoint(checkpoint, signature, pcm=base64.b64encode(pcm).decode("ascii"), text=text)
+        return pcm, text
 
 
 def _interpret_windows(cues: list[dict]) -> list[tuple[int, int]]:
