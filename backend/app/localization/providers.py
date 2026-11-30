@@ -1,6 +1,7 @@
 """OpenAI and Volcengine Agent Plan language APIs for video localization."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
@@ -9,7 +10,7 @@ import re
 import time
 import unicodedata
 import wave
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
@@ -30,6 +31,9 @@ OPENAI_INTERPRET_LANGUAGES = frozenset({
 SAMPLE_RATE = 24_000
 TRANSLATION_FRAME_SAMPLES = SAMPLE_RATE // 5
 MAX_TRANSCRIPTION_BYTES = 25_000_000
+_VOLC_STREAM_IDLE_TIMEOUT = 120
+_VOLC_STREAM_TOTAL_TIMEOUT = 240
+_log = logging.getLogger("vidharbor.localization.providers")
 
 # The library's DEBUG messages include authorization headers and audio payloads.
 _WS_LOGGER = logging.Logger(f"{__name__}.websocket", level=logging.CRITICAL + 1)
@@ -120,6 +124,148 @@ def _json_object(data: str | bytes, error: str) -> dict:
     return result
 
 
+async def _sse_payloads(response: httpx.Response) -> AsyncIterator[str]:
+    parts: list[str] = []
+    async for line in response.aiter_lines():
+        if line.startswith("data:"):
+            parts.append(line[5:].removeprefix(" "))
+        elif not line and parts:
+            payload = "\n".join(parts)
+            parts.clear()
+            yield payload
+
+
+async def _volc_chat_text(payloads: AsyncIterator[str], label: str) -> str:
+    chunks = []
+    stopped = False
+    invalid = f"{label} returned an invalid Chat stream"
+    async for payload in payloads:
+        if payload.strip() == "[DONE]":
+            if stopped:
+                return "".join(chunks)
+            break
+        event = _json_object(payload, invalid)
+        if event.get("error"):
+            raise RuntimeError(f"{label} returned a stream error")
+        choices = event.get("choices")
+        if not isinstance(choices, list):
+            raise RuntimeError(invalid)
+        for choice in choices:
+            if not isinstance(choice, dict):
+                raise RuntimeError(invalid)
+            if choice.get("index", 0) != 0:
+                continue
+            delta = choice.get("delta") or {}
+            if not isinstance(delta, dict):
+                raise RuntimeError(invalid)
+            if delta.get("refusal"):
+                raise RuntimeError(f"{label} rejected the translation")
+            content = delta.get("content")
+            if content is not None and not isinstance(content, str):
+                raise RuntimeError(invalid)
+            finish = choice.get("finish_reason")
+            if (finish is not None and finish != "stop") or (stopped and content):
+                raise RuntimeError(f"{label} returned an incomplete translation")
+            if content:
+                chunks.append(content)
+            if finish == "stop":
+                stopped = True
+    raise RuntimeError(f"{label} stream ended before a complete translation was confirmed")
+
+
+async def _volc_responses_text(payloads: AsyncIterator[str], label: str) -> str:
+    chunks: dict[tuple[int, int], list[str]] = {}
+    invalid = f"{label} returned an invalid Responses stream"
+    async for payload in payloads:
+        if payload.strip() == "[DONE]":
+            break
+        event = _json_object(payload, invalid)
+        kind = event.get("type")
+        if kind in {"response.failed", "response.incomplete", "error"} or event.get("error"):
+            raise RuntimeError(f"{label} returned an incomplete or failed translation")
+        if kind in {"response.refusal.delta", "response.refusal.done"}:
+            raise RuntimeError(f"{label} rejected the translation")
+        if kind in {"response.content_part.added", "response.content_part.done"}:
+            part = event.get("part")
+            if isinstance(part, dict) and part.get("type") == "refusal":
+                raise RuntimeError(f"{label} rejected the translation")
+        if kind == "response.output_text.delta":
+            output_index = event.get("output_index", 0)
+            content_index = event.get("content_index", 0)
+            text = event.get("delta")
+            if type(output_index) is not int or type(content_index) is not int or not isinstance(text, str):
+                raise RuntimeError(invalid)
+            chunks.setdefault((output_index, content_index), []).append(text)
+        elif kind == "response.completed":
+            response = event.get("response")
+            if not isinstance(response, dict) or response.get("status") != "completed":
+                raise RuntimeError(f"{label} returned an incomplete translation")
+            output = response.get("output", [])
+            if not isinstance(output, list):
+                raise RuntimeError(invalid)
+            for item in output:
+                if isinstance(item, dict) and item.get("type") == "message":
+                    content = item.get("content", [])
+                    if not isinstance(content, list):
+                        raise RuntimeError(invalid)
+                    if any(isinstance(part, dict) and part.get("type") == "refusal" for part in content):
+                        raise RuntimeError(f"{label} rejected the translation")
+            return "".join(text for index in sorted(chunks) for text in chunks[index])
+    raise RuntimeError(f"{label} stream ended before a complete translation was confirmed")
+
+
+async def _read_volc_stream(
+    url: str, protocol: str, label: str, headers: dict[str, str], body: dict,
+) -> str:
+    phase = "opening"
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(_VOLC_STREAM_IDLE_TIMEOUT, connect=10), follow_redirects=False,
+        ) as client:
+            async with client.stream(
+                "POST", url, headers={**headers, "Accept": "text/event-stream"}, json={**body, "stream": True},
+            ) as response:
+                response.raise_for_status()
+                phase = "reading"
+                if response.headers.get("content-type", "").partition(";")[0].strip().lower() != "text/event-stream":
+                    raise RuntimeError(f"{label} did not return a server-sent event stream")
+                read_text = _volc_chat_text if protocol == "chat_completions" else _volc_responses_text
+                return await read_text(_sse_payloads(response), label)
+    except httpx.HTTPStatusError as exc:
+        raise RuntimeError(f"{label} request failed (HTTP {exc.response.status_code})") from None
+    except httpx.HTTPError as exc:
+        _log.warning("Volcengine translation stream failed while %s (%s)", phase, type(exc).__name__)
+        if isinstance(exc, httpx.ConnectTimeout):
+            detail = "connection timed out"
+        elif isinstance(exc, httpx.TimeoutException):
+            detail = f"timed out while {phase} the stream"
+        else:
+            detail = f"connection failed while {phase} the stream"
+        raise RuntimeError(f"{label} {detail}") from None
+
+
+async def _volc_stream_text(
+    url: str, protocol: str, label: str, headers: dict[str, str], body: dict, cancel: Event,
+) -> str:
+    _check_cancel(cancel)
+    request = asyncio.create_task(_read_volc_stream(url, protocol, label, headers, body))
+    try:
+        async with asyncio.timeout(_VOLC_STREAM_TOTAL_TIMEOUT):
+            while not request.done():
+                _check_cancel(cancel)
+                await asyncio.wait({request}, timeout=0.25)
+            text = request.result()
+            _check_cancel(cancel)
+            return text
+    except TimeoutError:
+        _log.warning("Volcengine translation stream exceeded its total response deadline")
+        raise RuntimeError(f"{label} timed out after {_VOLC_STREAM_TOTAL_TIMEOUT:g}s") from None
+    finally:
+        if not request.done():
+            request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+
+
 def translate(
     cues: list[dict], target: str, provider: str, cfg: Mapping[str, Any], cancel: Event,
 ) -> dict[str, str]:
@@ -158,21 +304,23 @@ def translate(
         parameters["temperature"] = cfg["volc_llm_temperature"]
     if protocol == "responses":
         body = {"model": model, "instructions": instructions, "input": request_text, **parameters}
-        if provider == "openai":
+        if provider == "volc":
+            raw = asyncio.run(_volc_stream_text(f"{api}/responses", protocol, label, headers, body, cancel))
+        else:
             body.update({
                 "store": False,
                 "text": {"format": {"type": "json_schema", **_SUBTITLE_SCHEMA}},
             })
-        response = _post_json(f"{api}/responses", label, headers, cancel, json=body)
-        try:
-            if response["status"] != "completed":
-                raise ValueError
-            parts = [part for item in response["output"] if item["type"] == "message" for part in item["content"]]
-            if any(part["type"] == "refusal" for part in parts):
-                raise ValueError
-            raw = "".join(part["text"] for part in parts if part["type"] == "output_text")
-        except (KeyError, TypeError, ValueError):
-            raise RuntimeError(f"{label} did not return a complete translation") from None
+            response = _post_json(f"{api}/responses", label, headers, cancel, json=body)
+            try:
+                if response["status"] != "completed":
+                    raise ValueError
+                parts = [part for item in response["output"] if item["type"] == "message" for part in item["content"]]
+                if any(part["type"] == "refusal" for part in parts):
+                    raise ValueError
+                raw = "".join(part["text"] for part in parts if part["type"] == "output_text")
+            except (KeyError, TypeError, ValueError):
+                raise RuntimeError(f"{label} did not return a complete translation") from None
     elif protocol == "chat_completions":
         body = {
             "model": model,
@@ -182,18 +330,20 @@ def translate(
             ],
             **parameters,
         }
-        if provider == "openai":
+        if provider == "volc":
+            raw = asyncio.run(_volc_stream_text(f"{api}/chat/completions", protocol, label, headers, body, cancel))
+        else:
             body["response_format"] = {"type": "json_schema", "json_schema": _SUBTITLE_SCHEMA}
-        response = _post_json(f"{api}/chat/completions", label, headers, cancel, json=body)
-        try:
-            choice = response["choices"][0]
-            if choice["finish_reason"] != "stop" or choice["message"].get("refusal"):
-                raise ValueError
-            raw = choice["message"]["content"]
-            if not isinstance(raw, str):
-                raise ValueError
-        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-            raise RuntimeError(f"{label} did not return a complete translation") from None
+            response = _post_json(f"{api}/chat/completions", label, headers, cancel, json=body)
+            try:
+                choice = response["choices"][0]
+                if choice["finish_reason"] != "stop" or choice["message"].get("refusal"):
+                    raise ValueError
+                raw = choice["message"]["content"]
+                if not isinstance(raw, str):
+                    raise ValueError
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                raise RuntimeError(f"{label} did not return a complete translation") from None
     else:
         raise RuntimeError(f"{label} uses an unsupported protocol")
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from threading import Event
 from typing import Callable
@@ -14,6 +15,8 @@ from .timeline import base_language, format_subtitles, language_tag, order_cues,
 
 _TEXT_SUBTITLES = {"ass", "mov_text", "srt", "ssa", "subrip", "text", "webvtt"}
 _TRANSLATION_BATCH = 40
+_VOLC_TRANSLATION_BATCH = 12
+_VOLC_TRANSLATION_CHARACTERS = 2400
 _TRANSLATION_KEYS = {"openai": "openai_api_key", "volc": "volc_plan_api_key"}
 _TRANSLATION_PROVIDERS = {"openai": "OpenAI translation", "volc": "Volcengine Agent Plan translation"}
 Progress = Callable[[str, float], None]
@@ -46,6 +49,25 @@ def require_key(config: dict, name: str, label: str) -> None:
 
 def require_translation_key(config: dict, provider: str) -> None:
     require_key(config, _TRANSLATION_KEYS[provider], _TRANSLATION_PROVIDERS[provider])
+
+
+def _translation_batches(cues: list[dict], provider: str) -> Iterator[list[dict]]:
+    if provider != "volc":
+        for start in range(0, len(cues), _TRANSLATION_BATCH):
+            yield cues[start:start + _TRANSLATION_BATCH]
+        return
+
+    batch: list[dict] = []
+    characters = 0
+    for cue in cues:
+        length = len(cue["text"])
+        if batch and (len(batch) == _VOLC_TRANSLATION_BATCH or characters + length > _VOLC_TRANSLATION_CHARACTERS):
+            yield batch
+            batch, characters = [], 0
+        batch.append(cue)
+        characters += length
+    if batch:
+        yield batch
 
 
 def validate_services(options: dict, languages: list[str], config: dict) -> None:
@@ -248,12 +270,13 @@ class Pipeline:
     def _translate(self, target: str, cancel: Event, progress: Progress) -> list[dict]:
         if self.source_language and same_language(self.source_language, target):
             return [dict(cue) for cue in self.source_cues]
-        require_translation_key(self.config, self.options["llm_provider"])
+        provider = self.options["llm_provider"]
+        require_translation_key(self.config, provider)
         translated = []
-        for index in range(0, len(self.source_cues), _TRANSLATION_BATCH):
+        progress("translate", 0.38)
+        for batch in _translation_batches(self.source_cues, provider):
             check_cancel(cancel)
-            batch = self.source_cues[index:index + _TRANSLATION_BATCH]
-            result = providers.translate(batch, target, self.options["llm_provider"], self.config, cancel)
+            result = providers.translate(batch, target, provider, self.config, cancel)
             translated.extend(dict(cue, text=result[cue["id"]]) for cue in batch)
             progress("translate", 0.38 + 0.17 * len(translated) / len(self.source_cues))
         return translated

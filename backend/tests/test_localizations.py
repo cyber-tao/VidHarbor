@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from app.downloader.postprocess import run_ffprobe
 from app.downloader.ytdlp import DownloadCancelled
 from app.localization import media, providers, volcengine
+from app.localization.pipeline import _translation_batches
 
 pytestmark = pytest.mark.skipif(
     not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
@@ -420,13 +421,17 @@ def test_agent_plan_key_routes_asr_translation_and_dubbing_by_default(
         assert request.headers["authorization"] == "Bearer test-volc"
         body = json.loads(request.content)
         assert body["model"] == "ark-code-latest" and body["temperature"] == 0.4
+        assert body["stream"] is True
         payload = json.loads(body["messages"][1]["content"])
         assert payload["target_language"] == "fr" and payload["cues"][0]["text"] == "Hello"
         calls.append("llm")
         output = json.dumps({"translations": [{"id": payload["cues"][0]["id"], "text": "Bonjour"}]})
-        return httpx.Response(200, json={
-            "choices": [{"finish_reason": "stop", "message": {"content": output}}],
-        })
+        chunks = [
+            {"choices": [{"index": 0, "finish_reason": None, "delta": {"content": output}}]},
+            {"choices": [{"index": 0, "finish_reason": "stop", "delta": {}}]},
+        ]
+        stream = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+        return httpx.Response(200, text=stream, headers={"content-type": "text/event-stream"})
 
     def synthesize(text, language, style, settings, cancel):
         assert settings["volc_plan_api_key"] == "test-volc"
@@ -436,16 +441,30 @@ def test_agent_plan_key_routes_asr_translation_and_dubbing_by_default(
 
     monkeypatch.setattr(volcengine, "volc_asr", recognize)
     monkeypatch.setattr(volcengine, "volc_tts", synthesize)
-    with httpx.Client(transport=httpx.MockTransport(translate)) as plan_http:
-        monkeypatch.setattr(providers.httpx, "post", plan_http.post)
-        submitted = client.post(url, json={"mode": "dub", "target_languages": ["fr"]})
-        assert submitted.status_code == 202, submitted.text
-        [task] = submitted.json()["tasks"]
-        result = _wait(client, url, [task], "completed")[task["id"]]
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: async_client(
+        **kwargs, transport=httpx.MockTransport(translate),
+    ))
+    submitted = client.post(url, json={"mode": "dub", "target_languages": ["fr"]})
+    assert submitted.status_code == 202, submitted.text
+    [task] = submitted.json()["tasks"]
+    result = _wait(client, url, [task], "completed")[task["id"]]
     assert calls == ["asr", "llm", "tts"]
     assert "Hello" in client.get(result["source_srt_url"]).text
     assert "Bonjour" in client.get(result["srt_url"]).text
     assert client.get(result["mp4_url"], headers={"Range": "bytes=0-31"}).status_code == 206
+
+
+@pytest.mark.parametrize(("provider", "lengths", "expected"), [
+    ("volc", [40] * 27, [12, 12, 3]),
+    ("volc", [900, 900, 800, 2600, 200], [2, 1, 1, 1]),
+    ("openai", [40] * 41, [40, 1]),
+])
+def test_translation_batches_keep_cue_order_and_limit_agent_plan_payloads(provider, lengths, expected):
+    cues = [{"id": str(index), "text": "x" * length} for index, length in enumerate(lengths)]
+    batches = list(_translation_batches(cues, provider))
+    assert [len(batch) for batch in batches] == expected
+    assert [cue for batch in batches for cue in batch] == cues
 
 
 def test_download_converts_vtt_into_an_ingestible_subtitle(tmp_path, monkeypatch):

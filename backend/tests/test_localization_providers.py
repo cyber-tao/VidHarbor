@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import wave
@@ -13,6 +14,7 @@ from app.downloader.ytdlp import DownloadCancelled
 from app.localization import providers
 
 CONFIG = {"openai_api_key": "openai-test-key"}
+VOLC_CONFIG = {"volc_plan_api_key": "plan-test-key"}
 CUSTOM_BASE = " https://gateway.example:9443/tenant/openai/v1/ "
 CUES = [{"id": "one", "start_ms": 400, "end_ms": 2200, "text": "Bonjour !"}]
 
@@ -24,6 +26,26 @@ def mock_post(monkeypatch):
         monkeypatch.setattr(providers.httpx, "post", client.post)
 
     return install
+
+
+@pytest.fixture
+def mock_volc_stream(monkeypatch):
+    async_client = httpx.AsyncClient
+
+    def install(handler):
+        monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **options: async_client(
+            transport=httpx.MockTransport(handler), **options,
+        ))
+
+    return install
+
+
+def _sse_response(*events):
+    body = ": heartbeat\n\n"
+    for event in events:
+        data = event if isinstance(event, str) else json.dumps(event, ensure_ascii=False)
+        body += f"data: {data}\n\n"
+    return httpx.Response(200, headers={"Content-Type": "text/event-stream; charset=utf-8"}, content=body)
 
 
 @pytest.mark.parametrize("protocol", ["responses", "chat_completions"])
@@ -55,10 +77,13 @@ def test_translation_sends_cue_timing_and_strict_schema(protocol, mock_post):
 
 
 @pytest.mark.parametrize("protocol,temperature", [("chat_completions", None), ("responses", 0.4)])
-def test_volc_translation_uses_agent_plan_key_and_endpoint(protocol, temperature, mock_post):
+def test_volc_translation_uses_agent_plan_key_and_endpoint(protocol, temperature, mock_volc_stream):
     def handle(request):
         body = json.loads(request.content)
         assert request.headers["authorization"] == "Bearer plan-test-key"
+        assert request.headers["accept"] == "text/event-stream"
+        assert body["stream"] is True
+        assert {k: request.extensions["timeout"][k] for k in ("connect", "read")} == {"connect": 10, "read": 120}
         assert "store" not in body and "response_format" not in body and "text" not in body
         assert body["model"] == "ark-code-latest"
         assert body.get("temperature") == temperature
@@ -67,39 +92,127 @@ def test_volc_translation_uses_agent_plan_key_and_endpoint(protocol, temperature
             assert request.url == "https://ark.cn-beijing.volces.com/api/plan/v3/responses"
             assert "JSON object" in body["instructions"]
             assert json.loads(body["input"]) == {"target_language": "en", "cues": CUES}
-            return httpx.Response(200, json={"status": "completed", "output": [
-                {"type": "message", "content": [{"type": "output_text", "text": output}]},
-            ]})
+            return _sse_response(
+                {"type": "response.reasoning_summary_text.delta", "delta": "ignored"},
+                {"type": "response.output_text.delta", "delta": output[:10], "output_index": 1, "content_index": 0},
+                {"type": "response.output_text.delta", "delta": output[10:], "output_index": 1, "content_index": 0},
+                {"type": "response.completed", "response": {"status": "completed"}},
+            )
         assert request.url == "https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions"
         assert "temperature" not in body
         assert "JSON object" in body["messages"][0]["content"]
         assert json.loads(body["messages"][1]["content"]) == {"target_language": "en", "cues": CUES}
-        return httpx.Response(200, json={"choices": [
-            {"finish_reason": "stop", "message": {"content": f"```json\n{output}\n```"}},
-        ]})
+        return _sse_response(
+            {"choices": [{"index": 0, "delta": {"reasoning_content": "ignored"}}]},
+            {"choices": [{"index": 0, "delta": {"content": "```json\n" + output[:10]}}]},
+            {"choices": [{"index": 0, "delta": {"content": output[10:] + "\n```"}}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"total_tokens": 100}},
+            "[DONE]",
+        )
 
-    mock_post(handle)
+    mock_volc_stream(handle)
     cfg = {
-        **CONFIG, "volc_plan_api_key": "plan-test-key", "openai_base_url": CUSTOM_BASE,
+        **CONFIG, **VOLC_CONFIG, "openai_base_url": CUSTOM_BASE,
         "volc_llm_protocol": protocol, "volc_llm_temperature": temperature,
     }
     assert providers.translate(CUES, "en", "volc", cfg, Event()) == {"one": "Hello!"}
 
 
-def test_volc_translation_rejects_extras_without_fallback(mock_post):
+def test_volc_translation_rejects_extras_without_fallback(mock_volc_stream):
     requests = []
 
     def handle(request):
         requests.append(request.url)
         output = json.dumps({"translations": [{"id": "unknown", "text": "Hello!"}]})
-        return httpx.Response(200, json={"choices": [
-            {"finish_reason": "stop", "message": {"content": output}},
-        ]})
+        return _sse_response(
+            {"choices": [{"index": 0, "delta": {"content": output}, "finish_reason": "stop"}]},
+            "[DONE]",
+        )
 
-    mock_post(handle)
+    mock_volc_stream(handle)
     with pytest.raises(RuntimeError, match="Agent Plan subtitle translation returned invalid subtitle translations"):
-        providers.translate(CUES, "en", "volc", {**CONFIG, "volc_plan_api_key": "plan-test-key"}, Event())
+        providers.translate(CUES, "en", "volc", {**CONFIG, **VOLC_CONFIG}, Event())
     assert requests == ["https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions"]
+
+
+@pytest.mark.parametrize("protocol,events,detail", [
+    ("chat_completions", [{"choices": [{"finish_reason": "length"}]}, "[DONE]"], "incomplete"),
+    ("chat_completions", [{"choices": [{"delta": {"refusal": "private"}}]}], "rejected"),
+    ("chat_completions", [{"choices": [{"finish_reason": "stop"}]}], "before a complete translation"),
+    ("chat_completions", ["[DONE]"], "before a complete translation"),
+    ("responses", [{"type": "response.incomplete"}], "incomplete"),
+    ("responses", [{"type": "response.completed", "response": {"status": "failed"}}], "incomplete"),
+    ("responses", [{"type": "response.refusal.delta", "delta": "private"}], "rejected"),
+    ("responses", [{"type": "response.output_text.delta", "delta": "valid-looking part"}, "[DONE]"],
+     "before a complete translation"),
+])
+def test_volc_rejects_partial_or_refused_streams(protocol, events, detail, mock_volc_stream):
+    mock_volc_stream(lambda _: _sse_response(*events))
+    with pytest.raises(RuntimeError, match=detail) as error:
+        providers.translate(CUES, "en", "volc", {**VOLC_CONFIG, "volc_llm_protocol": protocol}, Event())
+    assert "private" not in str(error.value)
+
+
+def test_volc_connection_errors_report_phase_without_retry_or_secrets(mock_volc_stream, caplog):
+    calls = []
+
+    def handle(request):
+        calls.append(request.url)
+        raise httpx.ConnectTimeout("private provider URL or payload")
+
+    mock_volc_stream(handle)
+    with pytest.raises(RuntimeError, match="connection timed out") as error:
+        providers.translate(CUES, "en", "volc", VOLC_CONFIG, Event())
+    assert len(calls) == 1
+    assert "opening (ConnectTimeout)" in caplog.text
+    assert "private" not in str(error.value) + caplog.text
+
+
+def test_volc_read_timeout_closes_stream_and_reports_reading_phase(mock_volc_stream, caplog):
+    class IdleStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b": heartbeat\n\n"
+            raise httpx.ReadTimeout("private provider payload")
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = IdleStream()
+    mock_volc_stream(lambda _: httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream))
+    with pytest.raises(RuntimeError, match="timed out while reading the stream"):
+        providers.translate(CUES, "en", "volc", VOLC_CONFIG, Event())
+    assert stream.closed
+    assert "reading (ReadTimeout)" in caplog.text and "private" not in caplog.text
+
+
+@pytest.mark.parametrize("canceled", [False, True])
+def test_volc_stalled_stream_obeys_total_deadline_or_task_cancellation(canceled, mock_volc_stream, monkeypatch):
+    cancel = Event()
+
+    class StalledStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b": heartbeat\n\n"
+            if canceled:
+                cancel.set()
+            await asyncio.sleep(2)
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = StalledStream()
+    if not canceled:
+        monkeypatch.setattr(providers, "_VOLC_STREAM_TOTAL_TIMEOUT", 0.05)
+    mock_volc_stream(lambda _: httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream))
+    with pytest.raises(DownloadCancelled if canceled else RuntimeError) as error:
+        providers.translate(CUES, "en", "volc", VOLC_CONFIG, cancel)
+    if not canceled:
+        assert "timed out after 0.05s" in str(error.value)
+    assert stream.closed
 
 
 @pytest.mark.parametrize("entries", [[], [{"id": "other", "text": "hello"}], [
