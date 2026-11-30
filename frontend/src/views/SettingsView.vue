@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import { api } from '../api.js'
+import LocalizationSettings from '../components/LocalizationSettings.vue'
 import { PLATFORM_OPTIONS, platformLabel } from '../format.js'
 import { locale, setLocale, setTheme, t, theme } from '../i18n.js'
 
@@ -11,6 +12,14 @@ const saving = ref(false)
 const dirty = ref(false)
 const showKeys = reactive({ evil0ctal: false, yt: false })
 const keys = reactive({ evil0ctal: { set: false, clear: false }, yt: { set: false, clear: false } })
+const localization = ref(null)
+const localizationKeys = ref({})
+const invalidVoiceOverrides = ref(false)
+const localizationFields = [
+  'llm_provider', 'asr_provider', 'tts_provider', 'openai_llm_model', 'openai_asr_model',
+  'openai_tts_model', 'openai_voice', 'ark_llm_model', 'volc_voice',
+]
+const localizationSecrets = ['openai_api_key', 'ark_api_key', 'volc_plan_api_key', 'volc_ast_api_key']
 let saved = null
 
 const form = reactive({
@@ -37,8 +46,23 @@ function splitList(text) {
   return text.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
 }
 
+function parseVoiceOverrides(text) {
+  const voices = new Map()
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    const entry = line.split('=')
+    const language = entry[0].trim().toLowerCase().replaceAll('_', '-')
+    const voice = entry[1]?.trim()
+    if (entry.length !== 2 || !/^[a-z]{2,8}(?:-[a-z0-9]{1,8})*$/.test(language) || !voice || voices.has(language)) {
+      return null
+    }
+    voices.set(language, voice)
+  }
+  return Object.fromEntries([...voices].sort(([left], [right]) => left.localeCompare(right)))
+}
+
 function toPayload() {
-  return {
+  const data = {
     download: {
       max_height: Number(form.max_height),
       concurrency: Number(form.concurrency),
@@ -53,6 +77,12 @@ function toPayload() {
     youtube: { region_code: (form.yt_region || 'US').trim().toUpperCase() },
     scheduler: { timezone: form.timezone.trim() },
   }
+  if (localization.value) {
+    const settings = localization.value
+    data.localization = Object.fromEntries(localizationFields.map((field) => [field, settings[field].trim()]))
+    data.localization.volc_voices = parseVoiceOverrides(settings.volc_voices_text)
+  }
+  return data
 }
 
 function changedFields(current, original) {
@@ -79,6 +109,33 @@ function clearKey(which) {
   dirty.value = true
 }
 
+function loadLocalization(settings) {
+  if (!settings) {
+    localization.value = null
+    return
+  }
+  localization.value = Object.fromEntries(localizationFields.map((field) => [field, settings[field] || '']))
+  localization.value.volc_voices_text = Object.entries(settings.volc_voices || {})
+    .map(([language, voice]) => `${language}=${voice}`).join('\n')
+  localizationKeys.value = Object.fromEntries(localizationSecrets.map((key) => {
+    localization.value[key] = ''
+    return [key, { set: settings[`${key}_set`] === true, clear: false }]
+  }))
+  invalidVoiceOverrides.value = false
+}
+
+function editLocalization(field) {
+  dirty.value = true
+  if (field === 'volc_voices_text') invalidVoiceOverrides.value = false
+  if (localizationKeys.value[field]) localizationKeys.value[field].clear = false
+}
+
+function toggleLocalizationKey(key) {
+  localization.value[key] = ''
+  localizationKeys.value[key].clear = !localizationKeys.value[key].clear
+  dirty.value = true
+}
+
 async function load() {
   try {
     const res = await api.getSettings()
@@ -102,6 +159,7 @@ async function load() {
     keys.yt = { set: d.youtube.api_key_set, clear: false }
     form.yt_region = d.youtube.region_code
     form.timezone = d.scheduler.timezone
+    loadLocalization(d.localization)
     saved = toPayload()
     dirty.value = false
   } catch (e) {
@@ -111,11 +169,23 @@ async function load() {
 onMounted(() => { load(); loadCookies() })
 
 async function save() {
-  const patch = changedFields(toPayload(), saved)
+  if (!saved || saving.value) return
+  const current = toPayload()
+  if (current.localization?.volc_voices === null) {
+    invalidVoiceOverrides.value = true
+    return
+  }
+  const patch = changedFields(current, saved)
   const evilKey = form.evil0ctal_api_key.trim()
   if (evilKey || keys.evil0ctal.clear) (patch.evil0ctal ??= {}).api_key = evilKey
   const ytKey = form.yt_api_key.trim()
   if (ytKey || keys.yt.clear) (patch.youtube ??= {}).api_key = ytKey
+  if (localization.value) {
+    for (const key of localizationSecrets) {
+      const replacement = localization.value[key].trim()
+      if (replacement || localizationKeys.value[key].clear) (patch.localization ??= {})[key] = replacement
+    }
+  }
   if (!Object.keys(patch).length) {
     dirty.value = false
     return
@@ -125,7 +195,7 @@ async function save() {
     await api.putSettings(patch)
     message.success(t('settings.savedMsg'))
     dirty.value = false
-    load()
+    await load()
   } catch (e) {
     message.error(e.message)
   } finally {
@@ -506,6 +576,10 @@ function closeQR() {
         </div>
       </div>
     </div>
+
+    <LocalizationSettings v-if="localization" v-model="localization"
+      :key-states="localizationKeys" :saving="saving" :voice-error="invalidVoiceOverrides"
+      @edit="editLocalization" @toggle-key="toggleLocalizationKey" />
 
     <!-- Bottom Save -->
     <div class="flex items-center justify-end gap-3">

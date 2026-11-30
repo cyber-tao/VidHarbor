@@ -1,10 +1,12 @@
 <script setup>
-import { computed, onMounted, ref, watch, nextTick } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch, nextTick } from 'vue'
 import { useMessage } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
-import { fmtCount, fmtDateTime, fmtDuration, fmtSize, fmtDate } from '../format.js'
+import { fmtCount, fmtDateTime, fmtDuration, fmtSize, fmtDate, languageLabel } from '../format.js'
 import { t } from '../i18n.js'
+import { useEvents } from '../stores.js'
+import LocalizationPanel from '../components/LocalizationPanel.vue'
 import PlatformTag from '../components/PlatformTag.vue'
 
 const route = useRoute()
@@ -16,21 +18,118 @@ const subTitle = ref('')
 const deleting = ref(false)
 const videoEl = ref(null)
 const activeSubId = ref(0)
+const subtitleDialog = ref(null)
+const activeVersion = ref('')
+const localizations = ref([])
+const events = useEvents()
+let pendingSeek = null
+let pollTimer
+let loadVersion = 0
 
 async function load() {
+  const version = ++loadVersion
+  const id = route.params.id
+  video.value = null
+  localizations.value = []
+  activeVersion.value = ''
+  activeSubId.value = 0
+  pendingSeek = null
   try {
-    video.value = await api.video(route.params.id)
-    activeSubId.value = 0
+    const entry = await api.video(id)
+    if (version !== loadVersion) return
+    video.value = entry
+    await refreshLocalizations()
     await nextTick()
     applySubtitles()
   } catch (e) {
-    message.error(e.message)
+    if (version === loadVersion) message.error(e.message)
   }
 }
-onMounted(load)
+onMounted(() => {
+  load()
+  pollTimer = window.setInterval(() => {
+    if (!events.connected) refreshLocalizations()
+  }, 4000)
+})
+onUnmounted(() => {
+  loadVersion++
+  window.clearInterval(pollTimer)
+})
 watch(() => route.params.id, load)
 
-const subList = computed(() => video.value?.subtitles ?? [])
+function mergeTask(task) {
+  if (task.video_id !== video.value?.id) return
+  const existing = localizations.value.find(row => row.id === task.id)
+  if (existing && existing.updated_at >= task.updated_at) return
+  localizations.value = [task, ...localizations.value.filter(row => row.id !== task.id)]
+    .sort((a, b) => b.id - a.id)
+}
+
+async function refreshLocalizations() {
+  const id = video.value?.id
+  if (!id) return
+  try {
+    const data = await api.localizations(id)
+    for (const task of data.tasks) mergeTask(task)
+  } catch { /* Retry in the SSE reconnect or polling path. */ }
+}
+watch(() => events.latestLocalization, task => { if (task) mergeTask(task) })
+watch(() => events.connected, connected => { if (connected) refreshLocalizations() })
+
+const versions = computed(() => localizations.value.filter(task => task.mp4_url))
+const playerSrc = computed(() => versions.value.find(task => String(task.id) === activeVersion.value)?.mp4_url
+  || '/api/videos/' + video.value?.id + '/file')
+const subList = computed(() => {
+  const original = (video.value?.subtitles ?? []).map(s => ({
+    ...s, label: languageLabel(s.lang) + (s.auto_generated ? t('videoDetail.autoTag') : ''),
+    vtt_url: '/api/videos/' + video.value.id + '/subtitles/' + s.id + '/vtt',
+    srt_url: '/api/videos/' + video.value.id + '/subtitles/' + s.id,
+  }))
+  const generated = []
+  const sourceBatches = new Set()
+  for (const task of localizations.value) {
+    if (!task.vtt_url) continue
+    generated.push({ id: 'generated-' + task.id, lang: task.language, label: versionLabel(task),
+      srt_url: task.srt_url, vtt_url: task.vtt_url })
+    if (task.source_vtt_url && !sourceBatches.has(task.batch_id)) {
+      sourceBatches.add(task.batch_id)
+      generated.push({ id: 'recognized-' + task.batch_id, lang: task.source_language || 'und',
+        label: languageLabel(task.source_language) + ' · ' + t('localization.originalSrt'),
+        srt_url: task.source_srt_url, vtt_url: task.source_vtt_url })
+    }
+  }
+  return [...original, ...generated]
+})
+watch(subList, applySubtitles, { flush: 'post' })
+
+function versionLabel(task) {
+  const label = languageLabel(task.language) + ' · ' + t('localization.modes.' + task.mode)
+  const alternatives = localizations.value.filter(other => other.vtt_url && other.mode === task.mode
+    && other.language === task.language)
+  return alternatives.length > 1 ? label + ' · ' + fmtDateTime(task.created_at) : label
+}
+
+function selectVersion(event) {
+  const el = videoEl.value
+  const option = event.target.value
+  const playback = pendingSeek || { time: el.currentTime, playing: !el.paused, rate: el.playbackRate }
+  activeVersion.value = option
+  pendingSeek = { ...playback, src: playerSrc.value }
+  if (option) activeSubId.value = 'generated-' + option
+  applySubtitles()
+}
+
+function restorePlayback() {
+  const el = videoEl.value
+  if (pendingSeek && new URL(pendingSeek.src, window.location.href).href === el.currentSrc) {
+    const { time, playing, rate } = pendingSeek
+    pendingSeek = null
+    el.currentTime = Math.min(time, el.duration || time)
+    el.playbackRate = rate
+    if (playing) el.play().catch(() => {})
+  }
+  applySubtitles()
+}
 
 function applySubtitles() {
   const el = videoEl.value
@@ -67,10 +166,12 @@ function gotoTag(tag) {
 }
 
 async function viewSubtitle(s) {
-  subTitle.value = `${s.lang}${s.auto_generated ? t('videoDetail.autoParen') : ''}`
+  subTitle.value = s.label
   subContent.value = t('videoDetail.loading')
+  if (!subtitleDialog.value.open) subtitleDialog.value.showModal()
   try {
-    const res = await fetch(`/api/videos/${video.value.id}/subtitles/${s.id}`)
+    const res = await fetch(s.srt_url)
+    if (!res.ok) throw new Error(String(res.status))
     subContent.value = await res.text()
   } catch (e) {
     subContent.value = t('videoDetail.loadFailed') + e.message
@@ -117,11 +218,11 @@ const codecLabel = computed(() => {
     <template v-else>
       <!-- Player -->
       <div class="overflow-hidden rounded-xl border border-zinc-800 bg-black">
-        <video v-if="video.file_exists" ref="videoEl" controls :poster="`/api/videos/${video.id}/thumbnail`" class="aspect-video w-full">
-          <source :src="`/api/videos/${video.id}/file`" type="video/mp4" />
+        <video v-if="video.file_exists" ref="videoEl" controls :src="playerSrc"
+          :poster="`/api/videos/${video.id}/thumbnail`" class="aspect-video w-full"
+          @loadedmetadata="restorePlayback">
           <track v-for="s in subList" :key="s.id"
-            :src="`/api/videos/${video.id}/subtitles/${s.id}/vtt`"
-            :srclang="s.lang" :label="s.lang + (s.auto_generated ? ' (auto)' : '')"
+            :src="s.vtt_url" :srclang="s.lang" :label="s.label"
             kind="subtitles" />
           {{ t('videoDetail.browserNoVideo') }}
         </video>
@@ -129,6 +230,17 @@ const codecLabel = computed(() => {
           {{ t('videoDetail.fileMissing') }}
         </div>
       </div>
+
+      <label v-if="video.file_exists && versions.length" class="flex flex-wrap items-center gap-3 text-sm text-zinc-400">
+        {{ t('localization.audioVersion') }}
+        <select :value="activeVersion" @change="selectVersion"
+          class="max-w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-200">
+          <option value="">{{ t('localization.originalAudio') }}</option>
+          <option v-for="task in versions" :key="task.id" :value="String(task.id)">
+            {{ versionLabel(task) }} · {{ t('localization.generatedAudio') }}
+          </option>
+        </select>
+      </label>
 
       <div class="grid gap-4 lg:grid-cols-3">
         <!-- Info -->
@@ -157,6 +269,7 @@ const codecLabel = computed(() => {
             <div class="mb-2 text-xs font-medium text-zinc-400">{{ t('videoDetail.description') }}</div>
             <div class="max-h-64 overflow-y-auto whitespace-pre-wrap text-[13px] leading-6 text-zinc-300">{{ video.description }}</div>
           </div>
+          <LocalizationPanel :key="video.id" :video="video" :tasks="localizations" @update-task="mergeTask" />
         </div>
 
         <!-- Metadata & Subtitles -->
@@ -200,32 +313,37 @@ const codecLabel = computed(() => {
                 <span>{{ t('videoDetail.disableSub') }}</span>
                 <span class="text-[10px] text-zinc-500">{{ activeSubId === 0 ? t('videoDetail.currentSub') : '' }}</span>
               </button>
-              <button v-for="s in subList" :key="s.id" @click="selectSub(s)"
-                class="flex w-full items-center justify-between rounded-lg border px-3 py-2 text-xs transition-colors"
-                :class="activeSubId === s.id
-                  ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-300'
-                  : 'border-zinc-800 text-zinc-300 hover:border-zinc-600'">
-                <span>{{ s.lang }}{{ s.auto_generated ? t('videoDetail.autoTag') : '' }}</span>
-                <span class="flex items-center gap-2">
-                  <span class="text-[10px] text-zinc-500">{{ activeSubId === s.id ? t('videoDetail.playingSub') : t('videoDetail.selectSub') }}</span>
-                  <span @click.stop="viewSubtitle(s)" class="text-[10px] text-indigo-400 hover:text-indigo-300">{{ t('videoDetail.viewSub') }}</span>
-                </span>
-              </button>
+              <div v-for="s in subList" :key="s.id" class="flex items-center gap-2">
+                <button type="button" @click="selectSub(s)" :aria-pressed="activeSubId === s.id"
+                  class="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors"
+                  :class="activeSubId === s.id
+                    ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-300'
+                    : 'border-zinc-800 text-zinc-300 hover:border-zinc-600'">
+                  <span class="text-left">{{ s.label }}</span>
+                  <span v-if="activeSubId === s.id" class="shrink-0 text-[10px] text-zinc-500">{{ t('videoDetail.playingSub') }}</span>
+                </button>
+                <button type="button" @click="viewSubtitle(s)" class="shrink-0 py-2 text-xs text-indigo-400 hover:text-indigo-300">
+                  {{ t('videoDetail.viewSub') }}
+                </button>
+              </div>
             </div>
           </div>
         </div>
       </div>
 
       <!-- Subtitle Modal -->
-      <div v-if="subContent" class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-8" @click.self="subContent = null">
-        <div class="flex max-h-[75vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900">
+      <dialog ref="subtitleDialog" aria-labelledby="subtitle-dialog-title"
+        class="w-[calc(100%-2rem)] max-w-3xl overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900 text-zinc-200 backdrop:bg-black/70">
+        <div class="flex max-h-[75vh] flex-col">
           <div class="flex items-center justify-between border-b border-zinc-800 px-4 py-2.5">
-            <span class="text-sm font-medium">{{ t('videoDetail.subModalPrefix') }}{{ subTitle }}</span>
-            <button class="text-zinc-500 hover:text-zinc-200" @click="subContent = null">✕</button>
+            <span id="subtitle-dialog-title" class="text-sm font-medium">{{ t('videoDetail.subModalPrefix') }}{{ subTitle }}</span>
+            <form method="dialog">
+              <button type="submit" class="px-2 py-1 text-zinc-400 hover:text-zinc-200">{{ t('localization.closeForm') }}</button>
+            </form>
           </div>
           <pre class="overflow-y-auto p-4 font-mono text-xs leading-5 text-zinc-300">{{ subContent }}</pre>
         </div>
-      </div>
+      </dialog>
     </template>
   </div>
 </template>

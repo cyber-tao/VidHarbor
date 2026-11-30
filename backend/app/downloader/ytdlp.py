@@ -102,7 +102,9 @@ def ytdlp_download(
         "writesubtitles": True,
         "writeautomaticsubs": True,
         "subtitleslangs": list(eff.sub_langs),
-        "convertsubs": "srt",
+        "postprocessors": [
+            {"key": "FFmpegSubtitlesConvertor", "format": "srt", "when": "before_dl"},
+        ],
         "progress_hooks": [hook],
         "postprocessor_hooks": [pp_hook],
         "noplaylist": True,

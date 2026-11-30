@@ -319,6 +319,20 @@ The Settings page saves only the fields you change; everything else keeps follow
 `config.toml` / env vars. API keys are write-only: once saved they are never sent back to the
 browser (the page only shows whether a key is set) and can be cleared from the page.
 
+### Subtitle Translation and Dubbing
+
+Configure providers under **Settings → Translation and dubbing**, then start a task from a library video's detail page. Choose one or more target languages and translate subtitles, dub from subtitles, or translate the original speech. VidHarbor uses existing source subtitles when available and transcribes audio when it needs them. You can switch between the original and dubbed audio in the player and download SRT, VTT, and dubbed MP4 files.
+
+- **OpenAI** supports subtitle translation, ASR, text-based dubbing, and speech translation.
+- **Volcengine Agent Plan** supports ASR 2.0 and TTS 2.0 with the plan's dedicated key. Use OpenAI or a separate standard Volcengine Ark API key for subtitle translation.
+- **Doubao simultaneous interpretation** uses a separate service key. Real-time voice cloning requires a supported language pair and permission from the speakers.
+
+VidHarbor separates dialogue, music, and effects locally. The first dubbing task downloads and verifies the 31 MB MRX ONNX model. For offline setup, place the [pinned weights](https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx) on the server and set `[localization].separator_model_path`. Dense soundtracks may retain some original dialogue. Captions produced by speech translation have estimated timing.
+
+Native dubbing on Intel Macs uses Python 3.11–3.13 with macOS 13 or later. Docker uses ONNX Runtime Linux wheels.
+
+[Volcengine Agent Plan speech examples](https://docs.volcengine.com/docs/ark/agent-plan-personal-voice-model?lang=zh) · [OpenAI speech translation examples](https://developers.openai.com/cookbook/examples/voice_solutions/realtime_translation_guide)
+
 ### Login Management (cookies)
 
 The web **Settings → Login Management** page maintains independent cookies per platform

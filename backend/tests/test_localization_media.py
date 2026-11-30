@@ -1,0 +1,170 @@
+import math
+import shutil
+import subprocess
+import threading
+import wave
+
+import numpy as np
+import pytest
+
+from app.downloader.postprocess import run_ffprobe
+from app.downloader.ytdlp import DownloadCancelled
+from app.localization import media
+
+_NEEDS_FFMPEG = pytest.mark.skipif(
+    not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
+    reason="FFmpeg and FFprobe are required",
+)
+
+
+def _tone(rate, duration, frequency, level=0.2):
+    phase = 2 * math.pi * frequency * np.arange(round(rate * duration)) / rate
+    return np.rint(np.sin(phase) * (level * 32768)).astype("<i2")
+
+
+def _write_wave(path, samples, rate):
+    with wave.open(str(path), "wb") as audio:
+        channels = 1 if samples.ndim == 1 else samples.shape[1]
+        audio.setparams((channels, 2, rate, len(samples), "NONE", "not compressed"))
+        audio.writeframes(samples.astype("<i2").tobytes())
+
+
+@_NEEDS_FFMPEG
+def test_speech_windows_keep_time_and_ignore_silence(tmp_path):
+    source = tmp_path / "speech.wav"
+    rate = media.SOURCE_RATE
+    samples = np.zeros(rate * 2, dtype="<i2")
+    speech = _tone(rate, 0.7, 230)
+    samples[rate // 2:rate // 2 + len(speech)] = speech
+    _write_wave(source, samples, rate)
+
+    windows = media.speech_windows(source, 2000, None, max_ms=300)
+    assert windows[0][0] == pytest.approx(400, abs=10)
+    assert windows[-1][1] == pytest.approx(1300, abs=10)
+    assert all(0 < end - start <= 300 for start, end in windows)
+    assert all(left[1] == right[0] for left, right in zip(windows, windows[1:]))
+
+    _write_wave(source, np.zeros_like(samples), rate)
+    assert media.speech_windows(source, 2000, None) == []
+
+
+@_NEEDS_FFMPEG
+def test_fit_voice_bounds_adjustment_and_pads_exactly():
+    rate = media.DUB_RATE
+    short = _tone(rate, 0.5, 440).tobytes()
+    slightly_long = _tone(rate, 1.1, 440).tobytes()
+    too_long = _tone(rate, 1.4, 440).tobytes()
+    padded = media.fit_voice(short, 1000, None)
+    assert padded == short + bytes(rate)
+    compressed = media.fit_voice(slightly_long, 1000, None)
+    assert compressed is not None and len(compressed) == rate * 2
+    assert np.max(np.abs(np.frombuffer(compressed, dtype="<i2"))) > 1000
+    assert media.fit_voice(too_long, 1000, None) is None
+    assert media.fit_voice(b"invalid", 1000, None) is None
+
+
+def test_cancel_before_processing_keeps_existing_output(tmp_path):
+    cancel = threading.Event()
+    cancel.set()
+    output = tmp_path / "out.mp4"
+    output.write_bytes(b"existing")
+    with pytest.raises(DownloadCancelled):
+        media.render_dub(tmp_path / "video.mp4", tmp_path / "background.wav", [], 1000, output, cancel)
+    assert output.read_bytes() == b"existing"
+
+
+def test_model_file_has_to_match_fixed_weights(tmp_path):
+    model = tmp_path / "model.onnx"
+    with pytest.raises(FileNotFoundError, match="configured MRX"):
+        media._ensure_model(model, None, download_model=False)
+    assert not model.exists()
+    model.write_bytes(b"not the fixed model")
+    with pytest.raises(ValueError, match="checksum"):
+        media._model_bytes(model)
+
+
+def test_mrx_resolution_reconstruction_routes_dialogue_and_background():
+    class FixedMasks:
+        def run(self, names, magnitudes):
+            masks = []
+            for name in names:
+                size = name.removeprefix("mask_")
+                _, frequency, frames = magnitudes[f"mag_{size}"].shape
+                mask = np.empty((1, 3, frequency, frames), dtype=np.float32)
+                mask[:, 0], mask[:, 1], mask[:, 2] = 0.25 / 3, 0.60 / 3, 0.15 / 3
+                masks.append(mask)
+            return masks
+
+    source = _tone(media.SOURCE_RATE, 0.2, 523).astype(np.float32) / 32768
+    dialogue, background = media._mrx_block(FixedMasks(), source, np)
+    np.testing.assert_allclose(dialogue, source * 0.6, atol=1e-6, rtol=0)
+    np.testing.assert_allclose(background, source * 0.4, atol=1e-6, rtol=0)
+
+
+def test_voice_style_detects_rising_delivery(tmp_path):
+    rate = media.SOURCE_RATE
+    frames = np.arange(rate) / rate
+    phase = 2 * math.pi * (140 * frames + 45 * frames ** 2)
+    voice = np.round(np.sin(phase) * 4000).astype("<i2")
+    path = tmp_path / "voice.wav"
+    _write_wave(path, voice, rate)
+
+    style = media.voice_style(path, 0, 1000, "Look at this!", None)
+    assert 1.0 < style["speed"] <= 1.25
+    assert style["pitch"] >= 2
+    assert "rising" in style["instructions"]
+
+
+@_NEEDS_FFMPEG
+def test_dubbing_retains_video_music_and_effects_at_original_timestamps(tmp_path):
+    original, output = tmp_path / "original.mp4", tmp_path / "dub.mp4"
+    subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+        "color=c=blue:s=160x96:r=10:d=2", "-f", "lavfi", "-i",
+        "sine=frequency=220:duration=2", "-c:v", "libx264", "-c:a", "aac",
+        "-metadata:s:a:0", "language=eng", str(original),
+    ], check=True)
+    before = original.read_bytes()
+    duration, tracks = media.probe_source(original)
+    assert duration == 2000
+    assert tracks[0]["lang"] == "eng"
+    assert tracks[0]["default"] is True
+
+    extracted, cut = tmp_path / "audio.wav", tmp_path / "cut.wav"
+    media.extract_audio(original, tracks[0]["index"], extracted, None)
+    media.cut_audio(extracted, 500, 750, cut, 16_000, None)
+    with wave.open(str(extracted), "rb") as source:
+        assert (source.getframerate(), source.getnframes(), source.getnchannels()) == (44_100, 88_200, 2)
+    with wave.open(str(cut), "rb") as source:
+        assert (source.getframerate(), source.getnframes(), source.getnchannels()) == (16_000, 4000, 1)
+
+    background = tmp_path / "background.wav"
+    rate = media.SOURCE_RATE
+    # Distinct source dialogue, new dialogue, music and effects are easy to verify in the output.
+    music = _tone(rate, 2, 110)
+    effects = _tone(rate, 2, 330, level=0.08)
+    _write_wave(background, np.column_stack((music, effects)), rate)
+    new_voice = _tone(media.DUB_RATE, 0.5, 440).tobytes()
+    media.render_dub(original, background, [(750, new_voice)], duration, output, None)
+    assert original.read_bytes() == before
+    streams = run_ffprobe(output)["streams"]
+    assert [(stream["codec_type"], stream["codec_name"]) for stream in streams] == [
+        ("video", "h264"), ("audio", "aac"),
+    ]
+    assert abs(float(streams[1]["duration"]) - 2.0) < 0.05
+
+    decoded = subprocess.check_output([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(output), "-vn",
+        "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
+    ])
+    stereo = np.frombuffer(decoded, dtype="<i2").reshape(-1, 2)
+
+    def amplitude(channel, start, frequency):
+        sample = stereo[start:start + 9600, channel].astype(np.float32)
+        return abs(np.fft.rfft(sample * np.hanning(len(sample)))[frequency // 5])
+
+    left_voice = amplitude(0, 43_200, 440)
+    assert amplitude(0, 43_200, 110) > left_voice / 2
+    assert amplitude(1, 43_200, 330) > left_voice / 5
+    assert left_voice > 100 * amplitude(0, 43_200, 220)
+    assert left_voice > 100 * amplitude(0, 0, 440)

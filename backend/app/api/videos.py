@@ -5,7 +5,7 @@ import logging
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 from sqlalchemy import func, or_
 from sqlalchemy.orm import defer, selectinload
@@ -14,7 +14,8 @@ from ..config import get_settings
 from ..db import get_sessionmaker
 from ..downloader.postprocess import srt_to_vtt
 from ..events import bus
-from ..models import DownloadTask, Subtitle, Tag, Video, iso_utc
+from ..localization.worker import artifact_dir, mutation_lock
+from ..models import DownloadTask, LocalizationTask, Subtitle, Tag, Video, iso_utc
 
 log = logging.getLogger("vidharbor.api.videos")
 router = APIRouter()
@@ -199,14 +200,26 @@ def subtitle_vtt(video_id: int, sub_id: int):
 
 
 @router.delete("/api/videos/{video_id}")
-def delete_video(video_id: int, delete_files: bool = True):
+def delete_video(video_id: int, request: Request, delete_files: bool = True):
     settings = get_settings()
     sm = get_sessionmaker()
-    with sm() as session:
+    with mutation_lock, sm() as session:
         v = session.get(Video, video_id)
         if v is None:
             raise HTTPException(status_code=404, detail="视频不存在")
         rel_files = [v.video_path, v.thumbnail_path] + [s.file_path for s in v.subtitles]
+        jobs = session.query(LocalizationTask).filter_by(video_id=video_id).all()
+        worker = getattr(request.app.state, "localization_worker", None)
+        for job in jobs:
+            if worker is not None and job.status == "running":
+                worker.cancel(job.id)
+            if delete_files:
+                generated = artifact_dir(settings, job)
+                rel_files += [
+                    str(path.relative_to(settings.library_root))
+                    for path in generated.glob("*")
+                    if path.is_file() and path.resolve().is_relative_to(settings.library_root)
+                ]
         title = v.title
         session.query(DownloadTask).filter(DownloadTask.video_id == v.id).update(
             {"video_id": None}
@@ -228,7 +241,14 @@ def delete_video(video_id: int, delete_files: bool = True):
                 failed.append(str(p))
                 log.warning("删除文件失败（可能仍被占用）: %s", p)
         # 清理空目录
-        for rel in {str(Path(r).parent) for r in rel_files if r}:
+        directories = {str(Path(r).parent) for r in rel_files if r}
+        for job in jobs:
+            generated = artifact_dir(settings, job)
+            directories.update(
+                str(p.relative_to(settings.library_root))
+                for p in (generated, generated.parent, generated.parent.parent)
+            )
+        for rel in sorted(directories, key=lambda value: -len(Path(value).parts)):
             d = settings.library_root / rel
             try:
                 if d.is_dir() and not any(d.iterdir()):

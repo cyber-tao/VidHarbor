@@ -54,6 +54,12 @@ export const api = {
   getSettings: () => api.get('/api/settings'),
   putSettings: (patch) => api.put('/api/settings', patch),
 
+  localizations: (videoId) => api.get(`/api/videos/${videoId}/localizations`),
+  localizationSource: (videoId) => api.get(`/api/videos/${videoId}/localizations/source`),
+  createLocalization: (videoId, data) => api.post(`/api/videos/${videoId}/localizations`, data),
+  cancelLocalization: (videoId, id) => api.del(`/api/videos/${videoId}/localizations/${id}`),
+  retryLocalization: (videoId, id) => api.post(`/api/videos/${videoId}/localizations/${id}/retry`),
+
   // auth / cookies
   cookiesStatus: () => api.get('/api/auth/cookies'),
   createBiliQR: () => api.post('/api/auth/bilibili/qr'),

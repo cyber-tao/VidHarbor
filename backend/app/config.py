@@ -9,7 +9,9 @@ import tomllib
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
 
 log = logging.getLogger("vidharbor.config")
 
@@ -101,6 +103,35 @@ class SchedulerCfg(BaseModel):
     timezone: str = DEFAULT_TIMEZONE
 
 
+class LocalizationCfg(BaseModel):
+    model_config = {"hide_input_in_errors": True, "str_strip_whitespace": True}
+
+    llm_provider: Literal["openai", "ark"] = "openai"
+    asr_provider: Literal["openai", "volc"] = "openai"
+    tts_provider: Literal["openai", "volc"] = "openai"
+    openai_api_key: str = ""
+    openai_llm_model: str = "gpt-6-luna"
+    openai_asr_model: str = "gpt-transcribe"
+    openai_tts_model: str = "gpt-realtime-2.1-mini"
+    openai_voice: str = "marin"
+    ark_api_key: str = ""
+    ark_llm_model: str = "doubao-seed-2-1-pro-260915"
+    volc_plan_api_key: str = ""
+    volc_voice: str = "zh_female_vv_uranus_bigtts"
+    volc_voices: dict[str, str] = Field(default_factory=dict)
+    volc_ast_api_key: str = ""
+    separator_model_path: str = ""
+
+    @field_validator("volc_voices")
+    @classmethod
+    def normalize_voice_languages(cls, voices: dict[str, str]) -> dict[str, str]:
+        return {
+            lang.lower().replace("_", "-"): voice
+            for lang, voice in voices.items()
+            if lang and voice
+        }
+
+
 class Settings(BaseModel):
     library: LibraryCfg = Field(default_factory=LibraryCfg)
     download: DownloadCfg = Field(default_factory=DownloadCfg)
@@ -108,6 +139,7 @@ class Settings(BaseModel):
     youtube: YoutubeCfg = Field(default_factory=YoutubeCfg)
     server: ServerCfg = Field(default_factory=ServerCfg)
     scheduler: SchedulerCfg = Field(default_factory=SchedulerCfg)
+    localization: LocalizationCfg = Field(default_factory=LocalizationCfg)
 
     @property
     def library_root(self) -> Path:
@@ -173,7 +205,7 @@ def _load_file() -> dict:
     return {}
 
 
-SECTION_NAMES = ("library", "download", "evil0ctal", "youtube", "server", "scheduler")
+SECTION_NAMES = ("library", "download", "evil0ctal", "youtube", "server", "scheduler", "localization")
 
 # Web 设置页可修改的字段白名单（两级路径）。cookies_file 是服务器上的文件路径，
 # 不允许远程客户端改写（只在 config.toml / 环境变量里配置）
@@ -195,11 +227,19 @@ EDITABLE_FIELDS: set[tuple[str, str]] = {
     ("youtube", "region_code"),
     ("scheduler", "timezone"),
 }
+EDITABLE_FIELDS.update(
+    ("localization", field) for field in LocalizationCfg.model_fields
+    if field != "separator_model_path"
+)
 
 # 只写字段：GET /api/settings 只返回"是否已设置"，不回显明文
 SECRET_FIELDS: set[tuple[str, str]] = {
     ("evil0ctal", "api_key"),
     ("youtube", "api_key"),
+    ("localization", "openai_api_key"),
+    ("localization", "ark_api_key"),
+    ("localization", "volc_plan_api_key"),
+    ("localization", "volc_ast_api_key"),
 }
 
 

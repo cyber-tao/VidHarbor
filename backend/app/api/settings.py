@@ -63,6 +63,7 @@ class SettingsUpdate(BaseModel):
     evil0ctal: dict = Field(default_factory=dict)
     youtube: dict = Field(default_factory=dict)
     scheduler: dict = Field(default_factory=dict)
+    localization: dict = Field(default_factory=dict)
 
 
 def _apply_patch(current: dict, patch: dict) -> dict:

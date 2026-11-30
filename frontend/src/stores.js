@@ -11,6 +11,7 @@ export const useEvents = defineStore('events', {
     logPaused: false,
     logExpanded: false,
     statsVersion: 0,      // 收到 stats_dirty 时自增，视图 watch 触发刷新
+    latestLocalization: null,
   }),
   getters: {
     taskList: (s) => Object.values(s.tasks).sort((a, b) => b.id - a.id),
@@ -40,6 +41,9 @@ export const useEvents = defineStore('events', {
         this.logs.push(JSON.parse(e.data))
       })
       es.addEventListener('stats_dirty', () => { this.statsVersion++ })
+      es.addEventListener('localization', (e) => {
+        this.latestLocalization = JSON.parse(e.data)
+      })
     },
     async loadTasks() {
       try {

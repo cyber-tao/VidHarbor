@@ -57,3 +57,26 @@ port = 8666
 [scheduler]
 # [Web] 定时任务时区（IANA 名称，如 Asia/Shanghai、UTC）
 timezone = "Asia/Shanghai"
+
+[localization]
+# [Web] 字幕翻译可选 openai 或 ark，识别和语音合成可选 openai 或 volc。
+llm_provider = "openai"
+asr_provider = "openai"
+tts_provider = "openai"
+openai_api_key = ""
+openai_llm_model = "gpt-6-luna"
+openai_asr_model = "gpt-transcribe"
+openai_tts_model = "gpt-realtime-2.1-mini"
+openai_voice = "marin"
+# [Web] 普通方舟 API 密钥，只用于字幕翻译。
+ark_api_key = ""
+ark_llm_model = "doubao-seed-2-1-pro-260915"
+# [Web] Agent Plan 专属密钥，用于套餐内 ASR 和 TTS 2.0。
+volc_plan_api_key = ""
+volc_voice = "zh_female_vv_uranus_bigtts"
+# [Web] 某一语种优先使用指定的 TTS 2.0 音色 ID。
+volc_voices = {}
+# [Web] 独立豆包同声传译服务的密钥，用于获得授权的音色复刻。
+volc_ast_api_key = ""
+# 预置官方 MRX ONNX 权重的服务器绝对路径。留空时自动下载到 data/models。
+separator_model_path = ""

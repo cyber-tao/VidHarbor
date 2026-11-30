@@ -38,6 +38,19 @@ When `VIDHARBOR_TOKEN` (`TOKEN` in `.env`) is set, every `/api/*` endpoint excep
 | `DELETE /api/videos/{video_id}` | `?delete_files=true` | Deletes the database record and removes video/thumbnail/subtitle files from disk (with Windows file-lock retry) |
 | `GET /api/tags` | `?platform=` | Returns aggregated tag counts `{"tags": [{"name": "...", "count": int}]}` |
 
+### Subtitle translation and dubbing {#localizations-api}
+
+| Method & Path | Response & Behavior |
+| --- | --- |
+| `GET /api/videos/{video_id}/localizations/source` | Returns audio and embedded text subtitle streams, configured provider flags, and provider language capabilities |
+| `GET /api/videos/{video_id}/localizations` | Returns `{"tasks": [...]}` with one result per language and URLs for completed artifacts |
+| `POST /api/videos/{video_id}/localizations` | Queues the selected `target_languages` with `mode` set to `subtitle`, `dub`, or `interpret`. Optional source selections are `audio_stream`, `source_language`, and either `subtitle_id` or `subtitle_stream`. Provider fields are `llm_provider`, `asr_provider`, `tts_provider`, and `interpret_provider`. Voice cloning requires `clone_authorized: true` |
+| `DELETE /api/videos/{video_id}/localizations/{task_id}` | Cancels a queued or running task |
+| `POST /api/videos/{video_id}/localizations/{task_id}/retry` | Requeues a failed or canceled task |
+| `GET /api/videos/{video_id}/localizations/{task_id}/{filename}` | Serves completed MP4, SRT, or VTT artifacts with Range support. Add `?download=true` for an attachment |
+
+The `localization` SSE event carries the latest per-language task state.
+
 ## 4. Trending Charts & Schedules (`charts.py`, `schedules.py`) {#charts-schedules-api}
 
 | Method & Path | Parameters / Body | Response & Behavior |

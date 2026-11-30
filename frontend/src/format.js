@@ -43,6 +43,15 @@ export function fmtTime(ts) {
   return d.toLocaleTimeString(isZh.value ? 'zh-CN' : 'en-US', { hour12: false })
 }
 
+export function languageLabel(code) {
+  if (!code || code === 'und') return t('localization.unknownLanguage')
+  try {
+    return new Intl.DisplayNames([isZh.value ? 'zh-CN' : 'en'], { type: 'language' }).of(code)
+  } catch {
+    return code
+  }
+}
+
 export function fmtDateTime(iso) {
   if (!iso) return '—'
   const d = new Date(iso)

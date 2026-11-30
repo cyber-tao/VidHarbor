@@ -38,6 +38,19 @@
 | `DELETE /api/videos/{video_id}` | `?delete_files=true` | 删除数据库记录并清理磁盘上的视频、缩略图与字幕文件（含 Windows 文件句柄占用重试机制） |
 | `GET /api/tags` | `?platform=` | 返回按视频数量降序排列的标签聚合列表 `{"tags": [{"name": "...", "count": int}]}` |
 
+### 字幕翻译与配音 {#localizations-api}
+
+| 方法与路径 | 响应与行为 |
+| --- | --- |
+| `GET /api/videos/{video_id}/localizations/source` | 返回源音轨、内嵌文本字幕、服务配置状态和语种能力 |
+| `GET /api/videos/{video_id}/localizations` | 返回 `{"tasks": [...]}`，每个目标语种一条记录，已完成记录含产物地址 |
+| `POST /api/videos/{video_id}/localizations` | 按 `target_languages` 排队，`mode` 可选 `subtitle`、`dub`、`interpret`。源轨可指定 `audio_stream`、`source_language` 以及 `subtitle_id` 或 `subtitle_stream`。可选择 `llm_provider`、`asr_provider`、`tts_provider`、`interpret_provider`。音色复刻需要 `clone_authorized: true` |
+| `DELETE /api/videos/{video_id}/localizations/{task_id}` | 取消排队中或运行中的任务 |
+| `POST /api/videos/{video_id}/localizations/{task_id}/retry` | 将失败或取消的任务重新排队 |
+| `GET /api/videos/{video_id}/localizations/{task_id}/{filename}` | 提供已完成的 MP4、SRT、VTT，支持 Range。加 `?download=true` 按附件下载 |
+
+`localization` SSE 事件推送每种语言的最新任务状态。
+
 ## 4. 热门榜单与定时任务 (`charts.py`, `schedules.py`) {#charts-schedules-api}
 
 | 方法与路径 | 参数 / 请求体 | 响应与行为说明 |

@@ -124,6 +124,26 @@ class DownloadTask(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class LocalizationTask(Base):
+    __tablename__ = "localization_tasks"
+    __table_args__ = (UniqueConstraint("batch_id", "language", name="uq_localization_batch_language"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    video_id: Mapped[int] = mapped_column(ForeignKey("videos.id", ondelete="CASCADE"), index=True)
+    batch_id: Mapped[str] = mapped_column(String(32), index=True)
+    language: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    stage: Mapped[str] = mapped_column(String(32), default="pending")
+    progress: Mapped[float] = mapped_column(Float, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    options: Mapped[str] = mapped_column(Text)
+    source_language: Mapped[str] = mapped_column(String(32), default="")
+    source_subtitle: Mapped[bool] = mapped_column(default=False)
+    estimated_subtitle_timing: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class ChartCache(Base):
     __tablename__ = "charts_cache"
     __table_args__ = (

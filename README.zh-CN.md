@@ -284,6 +284,20 @@ WantedBy=default.target
 设置页只保存你改动过的字段，其余字段继续跟随 `config.toml` / 环境变量。API Key 只写不读：
 保存后不会再回传到浏览器（页面只显示是否已设置），可在设置页清除。
 
+### 字幕翻译与配音
+
+在「设置 → 翻译与配音」配置服务，再到视频详情页手动新建任务。可一次选择多个目标语种，生成翻译字幕、按字幕配音或原声传译。已有字幕优先用于翻译，缺少可用源字幕时调用 ASR。详情页可切换原声和 AI 配音，并下载 SRT、VTT 和配音 MP4。
+
+- **OpenAI** 支持翻译、ASR、按字幕配音和原声传译。
+- **火山 Agent Plan** 使用套餐专属密钥调用 ASR 2.0 和 TTS 2.0。字幕翻译可以用 OpenAI 或另行配置普通火山方舟 API 密钥。
+- **豆包同声传译** 使用独立服务密钥。实时音色复刻适用于平台支持的语种组合，启动时需确认已获得说话人授权。
+
+配音在本机分离对白、音乐和环境音，只把任务所需的原声对白或文本发送到选择的服务。首次配音下载并校验约 31 MB 的 MRX ONNX 模型。离线部署可预先放置[固定版本权重](https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx)，并在服务器配置 `[localization].separator_model_path`。复杂混音可能残留少量原对白，原声传译的字幕时间为估算值。
+
+Intel Mac 上的本地配音使用 Python 3.11–3.13，需 macOS 13 或以上。Docker 使用 ONNX Runtime 的 Linux 包。
+
+[火山 Agent Plan 语音接口及示例](https://docs.volcengine.com/docs/ark/agent-plan-personal-voice-model?lang=zh) · [OpenAI 原声传译示例](https://developers.openai.com/cookbook/examples/voice_solutions/realtime_translation_guide)
+
 ### 登录管理（cookies）
 
 Web「设置 → 登录管理」为每个平台维护独立 cookies（`data/cookies/{platform}.txt`，优先于全局 `cookies_file`）：

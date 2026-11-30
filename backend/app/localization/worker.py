@@ -1,0 +1,218 @@
+"""Single background worker with durable per-language results."""
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+import threading
+from pathlib import Path
+
+from sqlalchemy import select
+
+from ..config import Settings, get_settings
+from ..db import get_sessionmaker
+from ..downloader.ytdlp import DownloadCancelled
+from ..events import bus
+from ..models import LocalizationTask, Video, iso_utc
+from .pipeline import Pipeline, check_cancel, safe_media_path, validate_services
+
+log = logging.getLogger("vidharbor.localization")
+ACTIVE = ("pending", "running")
+mutation_lock = threading.RLock()
+
+
+def artifact_dir(settings: Settings, task: LocalizationTask) -> Path:
+    return settings.library_root / "localizations" / str(task.video_id) / task.batch_id / str(task.id)
+
+
+def _work_dir(settings: Settings, batch: str) -> Path:
+    return settings.tmp_dir / "localizations" / batch
+
+
+def task_snapshot(task: LocalizationTask) -> dict:
+    options = json.loads(task.options)
+    base = f"/api/videos/{task.video_id}/localizations/{task.id}"
+    finished = task.status == "completed"
+    return {
+        "id": task.id, "video_id": task.video_id, "batch_id": task.batch_id,
+        "mode": options["mode"], "language": task.language,
+        "status": task.status, "stage": task.stage, "progress": task.progress, "error": task.error,
+        "source_language": task.source_language, "estimated_subtitle_timing": task.estimated_subtitle_timing,
+        "mp4_url": f"{base}/dub.mp4" if finished and options["mode"] != "subtitle" else None,
+        "srt_url": f"{base}/subtitles.srt" if finished else None,
+        "vtt_url": f"{base}/subtitles.vtt" if finished else None,
+        "source_srt_url": f"{base}/source.srt" if finished and task.source_subtitle else None,
+        "source_vtt_url": f"{base}/source.vtt" if finished and task.source_subtitle else None,
+        "created_at": iso_utc(task.created_at), "updated_at": iso_utc(task.updated_at),
+    }
+
+
+def publish(task: LocalizationTask) -> None:
+    bus.publish("localization", task_snapshot(task))
+
+
+class LocalizationWorker:
+    def __init__(self) -> None:
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._current: tuple[int, threading.Event] | None = None
+        self._thread = threading.Thread(target=self._loop, name="localization-worker", daemon=True)
+
+    def start(self) -> None:
+        settings = get_settings()
+        sm = get_sessionmaker()
+        with sm() as session:
+            interrupted = session.scalars(select(LocalizationTask).where(LocalizationTask.status == "running")).all()
+            for task in interrupted:
+                shutil.rmtree(artifact_dir(settings, task), ignore_errors=True)
+                task.status = "failed"
+                task.stage = "failed"
+                task.error = "Interrupted by a server restart. Retry to continue."
+            session.commit()
+        shutil.rmtree(settings.tmp_dir / "localizations", ignore_errors=True)
+        self._thread.start()
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def cancel(self, task_id: int) -> None:
+        with mutation_lock:
+            if self._current is not None and self._current[0] == task_id:
+                self._current[1].set()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with mutation_lock:
+            if self._current is not None:
+                self._current[1].set()
+        self.wake()
+        self._thread.join(timeout=10)
+
+    def _loop(self) -> None:
+        sm = get_sessionmaker()
+        while not self._stop.is_set():
+            self._wake.clear()
+            try:
+                with sm() as session:
+                    next_batch = session.scalar(
+                        select(LocalizationTask.batch_id)
+                        .where(LocalizationTask.status == "pending").order_by(LocalizationTask.id).limit(1)
+                    )
+                if next_batch:
+                    self._run_batch(next_batch)
+                    continue
+            except Exception:  # noqa: BLE001
+                log.exception("Could not dispatch localization tasks")
+            self._wake.wait(timeout=2)
+
+    def _run_batch(self, batch: str) -> None:
+        settings = get_settings()
+        sm = get_sessionmaker()
+        work_dir = _work_dir(settings, batch)
+        with sm() as session:
+            ids = list(session.scalars(
+                select(LocalizationTask.id).where(LocalizationTask.batch_id == batch,
+                                                 LocalizationTask.status == "pending")
+                .order_by(LocalizationTask.id)
+            ))
+        pipeline = None
+        try:
+            for task_id in ids:
+                if self._stop.is_set():
+                    break
+                cancel = threading.Event()
+                with mutation_lock, sm() as session:
+                    task = session.get(LocalizationTask, task_id)
+                    if task is None or task.status != "pending":
+                        continue
+                    task.status, task.stage = "running", "source"
+                    session.commit()
+                    self._current = (task_id, cancel)
+                    publish(task)
+                    options = json.loads(task.options)
+                output = work_dir / f"output-{task_id}"
+                try:
+                    if pipeline is None:
+                        pipeline = self._pipeline(settings, task.video_id, options, work_dir)
+                    validate_services(options, [task.language], pipeline.config)
+                    estimated = pipeline.run(task.language, output, cancel,
+                                             lambda stage, value: self._progress(task_id, stage, value, cancel))
+                    self._finish(settings, task_id, output, pipeline, estimated, cancel)
+                except DownloadCancelled:
+                    stopped = self._stop.is_set()
+                    self._fail(task_id, "failed" if stopped else "canceled",
+                               "Interrupted by server shutdown. Retry to continue." if stopped else "")
+                except (ValueError, RuntimeError, OSError) as exc:
+                    if isinstance(exc, OSError):
+                        self._fail(task_id, "failed", "The localization files could not be read or written.")
+                    else:
+                        self._fail(task_id, "failed", str(exc)[:500])
+                except Exception:  # noqa: BLE001
+                    log.exception("Unexpected localization error for task %s", task_id)
+                    self._fail(task_id, "failed", "Unexpected localization error. See server logs.")
+                finally:
+                    shutil.rmtree(output, ignore_errors=True)
+                    with mutation_lock:
+                        self._current = None
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    @staticmethod
+    def _pipeline(settings: Settings, video_id: int, options: dict, work: Path) -> Pipeline:
+        with get_sessionmaker()() as session:
+            video = session.get(Video, video_id)
+            if video is None:
+                raise ValueError("The source video was removed.")
+            path = safe_media_path(settings.library_root, video.video_path)
+            subtitles = [
+                {"id": sub.id, "lang": sub.lang, "auto_generated": sub.auto_generated, "content": sub.content}
+                for sub in video.subtitles
+            ]
+        return Pipeline(settings, path, subtitles, options, work)
+
+    @staticmethod
+    def _progress(task_id: int, stage: str, progress: float, cancel: threading.Event) -> None:
+        check_cancel(cancel)
+        with mutation_lock, get_sessionmaker()() as session:
+            task = session.get(LocalizationTask, task_id)
+            if task is None:
+                raise DownloadCancelled()
+            if task.stage != stage or progress - task.progress >= 0.01:
+                task.stage, task.progress = stage, progress
+                session.commit()
+                publish(task)
+
+    @staticmethod
+    def _finish(
+        settings: Settings, task_id: int, output: Path, pipeline: Pipeline, estimated: bool, cancel: threading.Event,
+    ) -> None:
+        with mutation_lock, get_sessionmaker()() as session:
+            check_cancel(cancel)
+            task = session.get(LocalizationTask, task_id)
+            if task is None or task.status != "running":
+                raise DownloadCancelled()
+            destination = artifact_dir(settings, task)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            output.replace(destination)
+            try:
+                task.status, task.stage, task.progress = "completed", "completed", 1.0
+                task.source_language = pipeline.source_language
+                task.source_subtitle = pipeline.recognized
+                task.estimated_subtitle_timing = estimated
+                session.commit()
+            except Exception:
+                shutil.rmtree(destination, ignore_errors=True)
+                raise
+            publish(task)
+
+    @staticmethod
+    def _fail(task_id: int, status: str, error: str) -> None:
+        with mutation_lock, get_sessionmaker()() as session:
+            task = session.get(LocalizationTask, task_id)
+            if task is not None:
+                task.status = task.stage = status
+                task.error = error
+                session.commit()
+                if error:
+                    log.warning("Localization task %s failed: %s", task_id, error)
+                publish(task)
