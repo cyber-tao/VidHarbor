@@ -1,24 +1,18 @@
-"""Volcengine Agent Plan speech APIs and the separate Doubao AST service."""
+"""Volcengine Agent Plan speech APIs."""
 
 import base64
 import gzip
 import json
-import math
 import struct
-import sys
 import time
 import uuid
 import wave
 import zlib
-from array import array
 from collections.abc import Callable, Iterable, Iterator
-from functools import lru_cache
 from pathlib import Path
 from threading import Event
 
 import httpx
-from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
-from google.protobuf.message import DecodeError
 from websockets.exceptions import WebSocketException
 from websockets.sync.client import ClientConnection, connect
 
@@ -27,7 +21,6 @@ from app.downloader.ytdlp import DownloadCancelled
 
 _PLAN_TTS_URL = "https://openspeech.bytedance.com/api/v3/plan/tts/unidirectional"
 _PLAN_ASR_URL = "wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_nostream"
-_AST_URL = "wss://openspeech.bytedance.com/api/v4/ast/v2/translate"
 _ASR_RATE = 16000
 _SPEECH_RATE = 24000
 _DEFAULT_VOICE = "zh_female_vv_uranus_bigtts"
@@ -36,6 +29,8 @@ _FINISH_TIMEOUT = 45
 _POLL_INTERVAL = 0.2
 _SUCCESS = 20000000
 
+VOLC_ASR_MODEL = "doubao-seed-asr-2.0"
+VOLC_TTS_MODEL = "doubao-seed-tts-2.0"
 VOLC_ASR_LANGUAGES = {
     "zh": "zh-CN", "en": "en-US", "ja": "ja-JP", "id": "id-ID", "es": "es-MX",
     "pt": "pt-BR", "de": "de-DE", "fr": "fr-FR", "ko": "ko-KR", "fil": "fil-PH",
@@ -51,14 +46,6 @@ VOLC_TTS_LANGUAGES = {
     "uk": "uk", "fi": "fi", "da": "da", "cs": "cs", "hu": "hu", "el": "el",
     "ro": "ro", "hi": "hi",
 }
-VOLC_AST_TARGETS = frozenset("zh en es pt de fr id ja ru it ko ar ms th vi fil".split())
-VOLC_AST_SOURCES = frozenset(
-    "zh en ja ko fr de es pt ru ar id th vi it nl ro pl cs sk bg uk lt lv el ga ca is da sv "
-    "no fi et hu ms fil tr fa hi ur bn pa kk uz az my km jv sw yue-CN sh-CN nan lany hak "
-    "shaanxi jilu jlua sc".split()
-)
-_AST_LANGUAGE_CODES = {code.lower(): code for code in VOLC_AST_SOURCES}
-_AST_LANGUAGE_CODES.update({"auto": "auto", "yue": "yue-CN"})
 
 
 def _language_code(language: str, codes: dict[str, str]) -> str:
@@ -71,10 +58,10 @@ def _check_cancel(cancel: Event) -> None:
         raise DownloadCancelled()
 
 
-def _api_key(cfg: dict, name: str, label: str) -> str:
-    key = str(cfg.get(name) or "").strip()
+def _api_key(cfg: dict) -> str:
+    key = str(cfg.get("volc_plan_api_key") or "").strip()
     if not key:
-        raise RuntimeError(f"{label} API key is missing.")
+        raise RuntimeError("Volcengine Agent Plan API key is missing.")
     return key
 
 
@@ -171,7 +158,9 @@ def _asr_reply(frame: bytes) -> tuple[dict, bool]:
 def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[dict], str]:
     """Transcribe one normalized WAV using the Agent Plan offline-oriented stream."""
     _check_cancel(cancel)
-    key = _api_key(cfg, "volc_plan_api_key", "Volcengine Agent Plan")
+    if cfg.get("volc_asr_model", VOLC_ASR_MODEL) != VOLC_ASR_MODEL:
+        raise RuntimeError("The selected ASR model is unavailable for Volcengine Agent Plan.")
+    key = _api_key(cfg)
     locale = _language_code(language, VOLC_ASR_LANGUAGES)
     auto_language = not language.strip() or language.strip().lower() == "auto"
     if not locale and not auto_language:
@@ -191,8 +180,9 @@ def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[d
         "audio": audio_format,
         "request": {
             "model_name": "bigmodel",
-            "enable_punc": True,
-            "enable_ddc": False,
+            "enable_punc": cfg.get("volc_asr_punctuation", True),
+            "enable_itn": cfg.get("volc_asr_normalize_numbers", True),
+            "enable_ddc": cfg.get("volc_asr_smooth", False),
             "enable_auto_lang": auto_language,
             "show_utterances": True,
             "show_speech_rate": True,
@@ -271,7 +261,9 @@ def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[d
 def volc_tts(text: str, language: str, style: dict, cfg: dict, cancel: Event) -> bytes:
     """Synthesize one cue with Agent Plan TTS 2.0 as 24 kHz mono PCM16."""
     _check_cancel(cancel)
-    key = _api_key(cfg, "volc_plan_api_key", "Volcengine Agent Plan")
+    if cfg.get("volc_tts_model", VOLC_TTS_MODEL) != VOLC_TTS_MODEL:
+        raise RuntimeError("The selected TTS model is unavailable for Volcengine Agent Plan.")
+    key = _api_key(cfg)
     locale = _language_code(language, VOLC_TTS_LANGUAGES)
     if not locale:
         raise RuntimeError("The target language is unavailable for Volcengine Agent Plan TTS.")
@@ -281,9 +273,9 @@ def volc_tts(text: str, language: str, style: dict, cfg: dict, cancel: Event) ->
         "X-Api-Resource-Id": "seed-tts-2.0",
         "X-Api-Request-Id": str(uuid.uuid4()),
     }
-    speed = round((float(style.get("speed", 1.0)) - 1.0) * 100)
-    volume = round((float(style.get("volume", 1.0)) - 1.0) * 100)
-    pitch = int(style.get("pitch", 0))
+    speed = float(style.get("speed", 1.0)) * float(cfg.get("volc_tts_speed", 1.0))
+    volume = float(style.get("volume", 1.0)) * float(cfg.get("volc_tts_volume", 1.0))
+    pitch = int(style.get("pitch", 0)) + int(cfg.get("volc_tts_pitch", 0))
     additions: dict = {"explicit_language": locale, "post_process": {"pitch": min(12, max(-12, pitch))}}
     if style.get("instructions"):
         additions["context_texts"] = [str(style["instructions"])]
@@ -293,8 +285,8 @@ def volc_tts(text: str, language: str, style: dict, cfg: dict, cancel: Event) ->
         "audio_params": {
             "format": "pcm",
             "sample_rate": _SPEECH_RATE,
-            "speech_rate": min(100, max(-50, speed)),
-            "loudness_rate": min(100, max(-50, volume)),
+            "speech_rate": min(100, max(-50, round((speed - 1.0) * 100))),
+            "loudness_rate": min(100, max(-50, round((volume - 1.0) * 100))),
         },
         "additions": json.dumps(additions, ensure_ascii=False),
     }}
@@ -329,146 +321,3 @@ def volc_tts(text: str, language: str, style: dict, cfg: dict, cancel: Event) ->
         _check_cancel(cancel)
         raise RuntimeError("Could not complete the Volcengine Agent Plan TTS connection.") from None
     raise RuntimeError("Volcengine Agent Plan TTS did not confirm that synthesis finished.")
-
-
-@lru_cache(maxsize=1)
-def _ast_messages() -> tuple[type, type]:
-    """Build just the wire fields used by the public AST 2.0 Protobuf protocol."""
-    field_type = descriptor_pb2.FieldDescriptorProto
-    integer, string, binary, message = (
-        field_type.TYPE_INT32, field_type.TYPE_STRING, field_type.TYPE_BYTES, field_type.TYPE_MESSAGE,
-    )
-    schema = descriptor_pb2.FileDescriptorProto(name="volc_ast.proto", package="vidharbor.ast", syntax="proto3")
-    definitions = {
-        "RequestMeta": [("session_id", 6, string)],
-        "ResponseMeta": [("session_id", 1, string), ("status_code", 3, integer)],
-        "Audio": [
-            ("format", 4, string), ("codec", 5, string), ("rate", 7, integer),
-            ("bits", 8, integer), ("channel", 9, integer), ("binary_data", 14, binary),
-        ],
-        "Parameters": [("mode", 1, string), ("source_language", 2, string), ("target_language", 3, string)],
-        "TranslateRequest": [
-            ("request_meta", 1, "RequestMeta"), ("event", 2, integer), ("source_audio", 4, "Audio"),
-            ("target_audio", 5, "Audio"), ("request", 6, "Parameters"),
-        ],
-        "TranslateResponse": [
-            ("response_meta", 1, "ResponseMeta"), ("event", 2, integer),
-            ("data", 3, binary), ("text", 4, string),
-        ],
-    }
-    for name, fields in definitions.items():
-        definition = schema.message_type.add(name=name)
-        for field_name, number, kind in fields:
-            field = definition.field.add(name=field_name, number=number, label=field_type.LABEL_OPTIONAL)
-            if isinstance(kind, str):
-                field.type = message
-                field.type_name = f".vidharbor.ast.{kind}"
-            else:
-                field.type = kind
-    pool = descriptor_pool.DescriptorPool()
-    pool.Add(schema)
-    return (
-        message_factory.GetMessageClass(pool.FindMessageTypeByName("vidharbor.ast.TranslateRequest")),
-        message_factory.GetMessageClass(pool.FindMessageTypeByName("vidharbor.ast.TranslateResponse")),
-    )
-
-
-def _float_pcm_to_pcm16(audio: bytes | bytearray) -> bytes:
-    if not audio or len(audio) % 4:
-        raise RuntimeError("Volcengine AST returned no usable audio.")
-    floats = array("f")
-    floats.frombytes(audio)
-    if sys.byteorder == "big":
-        floats.byteswap()
-    pcm = array("h")
-    for sample in floats:
-        if not math.isfinite(sample):
-            raise RuntimeError("Volcengine AST returned invalid audio samples.")
-        pcm.append(min(32767, max(-32768, round(sample * 32768))))
-    if sys.byteorder == "big":
-        pcm.byteswap()
-    return pcm.tobytes()
-
-
-def volc_interpret(wav: Path, source: str, target: str, cfg: dict, cancel: Event) -> tuple[bytes, str]:
-    """Translate one authorized speech segment with independent AST 2.0 access."""
-    _check_cancel(cancel)
-    key = _api_key(cfg, "volc_ast_api_key", "Volcengine AST")
-    source_code = _language_code(source, _AST_LANGUAGE_CODES)
-    target_code = _language_code(target, _AST_LANGUAGE_CODES)
-    if (not source_code or target_code not in VOLC_AST_TARGETS or source_code == target_code
-            or not ({source_code, target_code} & {"zh", "en"})):
-        raise RuntimeError("This language pair is unavailable for Volcengine original-voice translation.")
-    request_type, response_type = _ast_messages()
-    session_id = str(uuid.uuid4())
-    headers = {"X-Api-Key": key, "X-Api-Resource-Id": "volc.service_type.10053"}
-    wave_format = {"format": "wav", "codec": "raw", "rate": _ASR_RATE, "bits": 16, "channel": 1}
-    start = request_type(
-        request_meta={"session_id": session_id}, event=100, source_audio=wave_format,
-        target_audio={"format": "pcm", "rate": _SPEECH_RATE, "channel": 1},
-        request={"mode": "s2s", "source_language": source_code, "target_language": target_code},
-    )
-    audio = bytearray()
-    translations: list[str] = []
-    pending_text = ""
-
-    def response(frame: bytes):
-        try:
-            reply = response_type.FromString(frame)
-        except DecodeError:
-            raise RuntimeError("Volcengine AST returned an invalid response.") from None
-        status = reply.response_meta.status_code
-        reply_session = reply.response_meta.session_id
-        if reply_session and reply_session != session_id:
-            raise RuntimeError("Volcengine AST returned a different session ID.")
-        if reply.event in (151, 153) or status not in (0, _SUCCESS):
-            raise RuntimeError(f"Volcengine AST could not complete the session (code {status or reply.event}).")
-        return reply
-
-    def consume(frame: bytes) -> bool:
-        nonlocal pending_text
-        reply = response(frame)
-        if reply.event in (350, 351, 352):
-            audio.extend(reply.data)
-        elif reply.event == 653:
-            pending_text = ""
-        elif reply.event == 654 and reply.text:
-            # Some responses include the whole partial rather than just the new characters.
-            pending_text = reply.text if reply.text.startswith(pending_text) else pending_text + reply.text
-        elif reply.event == 655:
-            text = (reply.text or pending_text).strip()
-            if text:
-                translations.append(text)
-            pending_text = ""
-        return reply.event == 152
-
-    def packets() -> Iterator[tuple[bytes, float, bool]]:
-        chunk_size = _ASR_RATE * 2 * 80 // 1000
-        with wav.open("rb") as audio_file:
-            while chunk := audio_file.read(chunk_size):
-                request = request_type(
-                    request_meta={"session_id": session_id}, event=200,
-                    source_audio={**wave_format, "binary_data": chunk},
-                )
-                yield request.SerializeToString(), 0.08, False
-        finish = request_type(request_meta={"session_id": session_id}, event=102)
-        yield finish.SerializeToString(), 0, True
-
-    with _open_wave(wav):
-        pass
-    try:
-        with connect(_AST_URL, additional_headers=headers, open_timeout=_CONNECT_TIMEOUT,
-                     close_timeout=1, compression=None) as socket:
-            _check_cancel(cancel)
-            socket.send(start.SerializeToString())
-            started = next(_replies_until(socket, time.monotonic() + _CONNECT_TIMEOUT, cancel), None)
-            if started is None or response(started).event != 150:
-                raise RuntimeError("Volcengine AST did not start.")
-            _exchange_audio(socket, packets(), consume, cancel)
-    except (OSError, WebSocketException):
-        _check_cancel(cancel)
-        raise RuntimeError("Could not complete the Volcengine AST connection.") from None
-    if not translations:
-        raise RuntimeError("Volcengine AST did not return a translated subtitle.")
-    separator = "" if target_code in {"zh", "ja"} else " "
-    return _float_pcm_to_pcm16(audio), separator.join(translations)

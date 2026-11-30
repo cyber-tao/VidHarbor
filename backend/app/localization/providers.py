@@ -1,10 +1,11 @@
-"""OpenAI and Volcengine Ark APIs for video localization."""
+"""OpenAI and Volcengine Agent Plan language APIs for video localization."""
 from __future__ import annotations
 
 import base64
 import binascii
 import json
 import logging
+import re
 import time
 import unicodedata
 import wave
@@ -13,17 +14,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 from websockets.exceptions import InvalidStatus, WebSocketException
 from websockets.sync.client import ClientConnection, connect
 
+from ..config import OPENAI_DEFAULT_BASE_URL, normalize_openai_base_url
 from ..downloader.ytdlp import DownloadCancelled
 
-OPENAI_API = "https://api.openai.com/v1"
-ARK_API = "https://ark.cn-beijing.volces.com/api/v3"
-OPENAI_REALTIME = "wss://api.openai.com/v1/realtime"
+VOLC_AGENT_PLAN_API = "https://ark.cn-beijing.volces.com/api/plan/v3"
 OPENAI_INTERPRET_LANGUAGES = frozenset({
     "de", "en", "es", "fr", "hi", "id", "it", "ja", "ko", "pt", "ru", "vi", "zh",
 })
@@ -41,6 +41,11 @@ _TRANSLATION_INSTRUCTIONS = (
     "rewrite the supplied text substantially more briefly in the target language for dubbing. "
     "Keep the key meaning. Do not add explanations."
 )
+_PLAN_JSON_INSTRUCTIONS = (
+    ' Return a JSON object shaped like {"translations":[{"id":"cue-id","text":"translated text"}]}. '
+    "Use each input cue ID exactly once. Output only the JSON object without commentary."
+)
+_FENCED_JSON = re.compile(r"```(?:json)?[ \t]*\r?\n(.*)\r?\n```", re.IGNORECASE | re.DOTALL)
 _SUBTITLE_SCHEMA = {
     "name": "subtitle_translations",
     "strict": True,
@@ -72,6 +77,16 @@ def _setting(cfg: Mapping[str, Any], key: str, default: str = "") -> str:
     return str(cfg.get(key) or "").strip() or default
 
 
+def _openai_base(cfg: Mapping[str, Any]) -> str:
+    return normalize_openai_base_url(_setting(cfg, "openai_base_url", OPENAI_DEFAULT_BASE_URL))
+
+
+def _realtime_endpoint(cfg: Mapping[str, Any], path: str, model: str) -> str:
+    endpoint = urlsplit(f"{_openai_base(cfg)}/{path}")
+    scheme = "wss" if endpoint.scheme == "https" else "ws"
+    return endpoint._replace(scheme=scheme, query=urlencode({"model": model})).geturl()
+
+
 def _auth(cfg: Mapping[str, Any], key: str, provider: str) -> dict[str, str]:
     token = _setting(cfg, key)
     if not token:
@@ -82,7 +97,9 @@ def _auth(cfg: Mapping[str, Any], key: str, provider: str) -> dict[str, str]:
 def _post_json(url: str, provider: str, headers: dict[str, str], cancel: Event, **kwargs: Any) -> dict:
     _check_cancel(cancel)
     try:
-        response = httpx.post(url, headers=headers, timeout=httpx.Timeout(60, connect=10), **kwargs)
+        response = httpx.post(
+            url, headers=headers, timeout=httpx.Timeout(60, connect=10), follow_redirects=False, **kwargs,
+        )
         _check_cancel(cancel)
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
@@ -107,6 +124,8 @@ def translate(
     cues: list[dict], target: str, provider: str, cfg: Mapping[str, Any], cancel: Event,
 ) -> dict[str, str]:
     _check_cancel(cancel)
+    if provider not in {"openai", "volc"}:
+        raise RuntimeError("Unsupported subtitle translation provider")
     if not cues:
         return {}
     source = [
@@ -122,16 +141,29 @@ def translate(
     request_text = json.dumps({"target_language": target, "cues": source}, ensure_ascii=False)
     if provider == "openai":
         label = "OpenAI subtitle translation"
-        response = _post_json(
-            f"{OPENAI_API}/responses", label, _auth(cfg, "openai_api_key", "OpenAI"), cancel,
-            json={
-                "model": _setting(cfg, "openai_llm_model", "gpt-6-luna"),
-                "instructions": _TRANSLATION_INSTRUCTIONS,
-                "input": request_text,
+        headers = _auth(cfg, "openai_api_key", "OpenAI")
+        api = _openai_base(cfg)
+        model = _setting(cfg, "openai_llm_model", "gpt-6-luna")
+        protocol = _setting(cfg, "openai_llm_protocol", "responses")
+        instructions = _TRANSLATION_INSTRUCTIONS
+    else:
+        label = "Volcengine Agent Plan subtitle translation"
+        headers = _auth(cfg, "volc_plan_api_key", "Volcengine Agent Plan")
+        api = VOLC_AGENT_PLAN_API
+        model = _setting(cfg, "volc_llm_model", "ark-code-latest")
+        protocol = _setting(cfg, "volc_llm_protocol", "chat_completions")
+        instructions = _TRANSLATION_INSTRUCTIONS + _PLAN_JSON_INSTRUCTIONS
+    parameters = {}
+    if provider == "volc" and cfg.get("volc_llm_temperature") is not None:
+        parameters["temperature"] = cfg["volc_llm_temperature"]
+    if protocol == "responses":
+        body = {"model": model, "instructions": instructions, "input": request_text, **parameters}
+        if provider == "openai":
+            body.update({
                 "store": False,
                 "text": {"format": {"type": "json_schema", **_SUBTITLE_SCHEMA}},
-            },
-        )
+            })
+        response = _post_json(f"{api}/responses", label, headers, cancel, json=body)
         try:
             if response["status"] != "completed":
                 raise ValueError
@@ -141,39 +173,42 @@ def translate(
             raw = "".join(part["text"] for part in parts if part["type"] == "output_text")
         except (KeyError, TypeError, ValueError):
             raise RuntimeError(f"{label} did not return a complete translation") from None
-    elif provider in {"volcengine", "ark"}:
-        label = "Volcengine Ark subtitle translation"
-        response = _post_json(
-            f"{ARK_API}/chat/completions", label, _auth(cfg, "ark_api_key", "Volcengine Ark"), cancel,
-            json={
-                "model": _setting(cfg, "ark_llm_model", "doubao-seed-2-1-pro-260915"),
-                "messages": [
-                    {"role": "system", "content": _TRANSLATION_INSTRUCTIONS},
-                    {"role": "user", "content": request_text},
-                ],
-                "thinking": {"type": "disabled"},
-                "response_format": {"type": "json_schema", "json_schema": _SUBTITLE_SCHEMA},
-            },
-        )
+    elif protocol == "chat_completions":
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": request_text},
+            ],
+            **parameters,
+        }
+        if provider == "openai":
+            body["response_format"] = {"type": "json_schema", "json_schema": _SUBTITLE_SCHEMA}
+        response = _post_json(f"{api}/chat/completions", label, headers, cancel, json=body)
         try:
             choice = response["choices"][0]
-            if choice["finish_reason"] != "stop":
+            if choice["finish_reason"] != "stop" or choice["message"].get("refusal"):
                 raise ValueError
             raw = choice["message"]["content"]
             if not isinstance(raw, str):
                 raise ValueError
-        except (IndexError, KeyError, TypeError, ValueError):
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
             raise RuntimeError(f"{label} did not return a complete translation") from None
     else:
-        raise RuntimeError("Unknown subtitle translation provider")
+        raise RuntimeError(f"{label} uses an unsupported protocol")
 
     invalid = f"{label} returned invalid subtitle translations"
-    translations = _json_object(raw, invalid).get("translations")
-    if not isinstance(translations, list):
+    if provider == "volc":
+        fenced = _FENCED_JSON.fullmatch(raw.strip())
+        if fenced:
+            raw = fenced[1]
+    payload = _json_object(raw, invalid)
+    translations = payload.get("translations")
+    if set(payload) != {"translations"} or not isinstance(translations, list):
         raise RuntimeError(invalid)
     result = {}
     for entry in translations:
-        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+        if not isinstance(entry, dict) or set(entry) != {"id", "text"} or not isinstance(entry.get("id"), str):
             raise RuntimeError(invalid)
         cue_id, text = entry["id"], entry.get("text")
         if cue_id not in cue_ids or cue_id in result or not isinstance(text, str) or not text.strip():
@@ -200,7 +235,7 @@ def openai_asr(wav: Path, language: str, cfg: Mapping[str, Any], cancel: Event) 
         raise RuntimeError("OpenAI transcription audio exceeds 25 MB")
     with wav.open("rb") as file:
         result = _post_json(
-            f"{OPENAI_API}/audio/transcriptions", "OpenAI transcription", headers, cancel,
+            f"{_openai_base(cfg)}/audio/transcriptions", "OpenAI transcription", headers, cancel,
             data=data, files={"file": ("segment.wav", file, "audio/wav")},
         )
     text = result.get("text")
@@ -214,12 +249,27 @@ def openai_asr(wav: Path, language: str, cfg: Mapping[str, Any], cancel: Event) 
     return text.strip(), "" if hint in {"auto", "und"} else hint
 
 
+class _NoRedirectConnection(ClientConnection):
+    def handshake(self, *args: Any, **kwargs: Any) -> None:
+        try:
+            super().handshake(*args, **kwargs)
+        except InvalidStatus as exc:
+            status = exc.response.status_code
+            if 300 <= status < 400:
+                # The library would otherwise follow this response and could forward scene audio.
+                raise RuntimeError(f"OpenAI Realtime connection failed (HTTP {status})") from None
+            raise
+
+
 @contextmanager
 def _openai_socket(url: str, cfg: Mapping[str, Any], cancel: Event) -> Iterator[ClientConnection]:
     _check_cancel(cancel)
     headers = _auth(cfg, "openai_api_key", "OpenAI")
     try:
-        with connect(url, additional_headers=headers, close_timeout=2, logger=_WS_LOGGER) as socket:
+        with connect(
+            url, additional_headers=headers, close_timeout=2, logger=_WS_LOGGER,
+            create_connection=_NoRedirectConnection,
+        ) as socket:
             yield socket
     except InvalidStatus as exc:
         _check_cancel(cancel)
@@ -291,7 +341,7 @@ def openai_tts(
     volume = style.get("volume", 1)
     if volume != 1:
         instructions += f" Speak slightly {'louder' if volume > 1 else 'more softly'}."
-    url = f"{OPENAI_REALTIME}?{urlencode({'model': model})}"
+    url = _realtime_endpoint(cfg, "realtime", model)
     audio = bytearray()
     spoken = ""
     with _openai_socket(url, cfg, cancel) as socket:
@@ -339,7 +389,7 @@ def openai_interpret(
         raise RuntimeError("OpenAI speech translation does not support the target language")
     audio = bytearray()
     transcript = []
-    url = f"{OPENAI_REALTIME}/translations?model=gpt-realtime-translate"
+    url = _realtime_endpoint(cfg, "realtime/translations", "gpt-realtime-translate")
     with wave.open(str(wav), "rb") as source:
         if (source.getframerate(), source.getnchannels(), source.getsampwidth()) != (SAMPLE_RATE, 1, 2):
             raise RuntimeError("OpenAI speech translation requires 24 kHz mono PCM16 audio")

@@ -25,6 +25,7 @@ from ..scheduler import register_all
 
 log = logging.getLogger("vidharbor.api.settings")
 router = APIRouter()
+_LEGACY_LOCALIZATION_FIELDS = {"ark_api_key", "ark_llm_model", "volc_ast_api_key"}
 
 
 def _effective_dict() -> dict:
@@ -100,6 +101,12 @@ def update_settings(req: SettingsUpdate, request: Request):
             build_settings(overlay)  # 先确认合并后能构造出合法配置，再落库
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=f"配置校验失败: {e}") from e
+        # Previous credentials remain dormant in storage and are ignored by the active settings schema.
+        retired = current.get("localization", {})
+        if isinstance(retired, dict):
+            retired = {name: retired[name] for name in _LEGACY_LOCALIZATION_FIELDS if name in retired}
+            if retired:
+                overlay.setdefault("localization", {}).update(retired)
         data = json.dumps(overlay, ensure_ascii=False)
         if row is None:
             session.add(AppSetting(id=1, data=data))

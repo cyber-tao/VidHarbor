@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import time
@@ -7,6 +8,7 @@ import wave
 from threading import Event
 from uuid import uuid4
 
+import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -28,7 +30,6 @@ def client(monkeypatch):
 
     monkeypatch.setenv("VIDHARBOR_LOCALIZATION__OPENAI_API_KEY", "test-openai")
     monkeypatch.setenv("VIDHARBOR_LOCALIZATION__VOLC_PLAN_API_KEY", "test-volc")
-    monkeypatch.setenv("VIDHARBOR_LOCALIZATION__VOLC_AST_API_KEY", "test-volc-ast")
     monkeypatch.setenv("VIDHARBOR_EVIL0CTAL__ENABLED", "false")
     monkeypatch.setattr(access, "_AUTH_TOKEN", "test-localization-auth")
     config.invalidate_settings_cache()
@@ -117,6 +118,8 @@ def test_prefers_manual_subtitles_and_authenticates_range_requests(client, sourc
     source = client.get(f"{url}/source").json()
     assert source["audio_tracks"][0]["lang"] == "eng"
     assert source["configured"]["openai"] is True
+    assert set(source["configured"]) == {"openai", "volc", "openai_custom_voice"}
+    assert set(source["capabilities"]) == {"openai_interpret", "volc_asr", "volc_tts"}
     assert "test-openai" not in str(source)
 
     [queued] = _submit(client, url, ["fr"])
@@ -292,43 +295,35 @@ def test_dub_pipeline_uses_translated_cue_for_speech_and_captions(
     _verify_dub(client, result, source_url, source_bytes, tmp_path / "dub.mp4")
 
 
-def test_doubao_speech_translation_requires_authorization_and_supports_cantonese_to_english(
+def test_openai_speech_translation_saves_aligned_subtitles_and_video(
     client, source_video, monkeypatch, dubbing_audio, tmp_path,
 ):
-    url = source_video([("原本的對白", False)], language="yue")
+    url = source_video([("Original speech", False)])
     source_url = f"{url.removesuffix('/localizations')}/file"
     source_bytes = client.get(source_url).content
     separation, pcm = dubbing_audio
     calls = []
 
-    def interpret(path, source, target, settings, cancel):
-        calls.append((source, target))
-        assert settings["volc_ast_api_key"] == "test-volc-ast"
+    def interpret(path, target, settings, cancel):
+        calls.append(target)
+        assert settings["openai_api_key"] == "test-openai"
         with wave.open(str(path), "rb") as audio:
-            assert (audio.getframerate(), audio.getnchannels(), audio.getnframes()) == (16_000, 1, 23_200)
+            assert (audio.getframerate(), audio.getnchannels(), audio.getnframes()) == (24_000, 1, 34_800)
         return pcm, "Interpreted speech"
 
     def unexpected_translate(*args, **kwargs):
         raise AssertionError("Speech translation should not invoke text translation")
 
-    monkeypatch.setattr(volcengine, "volc_interpret", interpret)
+    monkeypatch.setattr(providers, "openai_interpret", interpret)
     monkeypatch.setattr(providers, "openai_asr", _unexpected_asr)
     monkeypatch.setattr(providers, "translate", unexpected_translate)
     request = {
-        "mode": "interpret", "interpret_provider": "volc",
-        "source_language": "yue-CN", "target_languages": ["en"],
+        "mode": "interpret", "interpret_provider": "openai",
+        "source_language": "en", "target_languages": ["fr"],
     }
-    unauthorized = client.post(url, json=request)
-    assert unauthorized.status_code == 422
-    assert "permission" in unauthorized.json()["detail"]
-    request["clone_authorized"] = True
-    for override, error in (
-        ({"source_language": "quz"}, "source language"),
-        ({"target_languages": ["fr"]}, "supported language pair"),
-    ):
-        unsupported = client.post(url, json=request | override)
-        assert unsupported.status_code == 422
-        assert error in unsupported.json()["detail"]
+    assert client.post(url, json=request | {"interpret_provider": "volc"}).status_code == 422
+    assert client.post(url, json=request | {"target_languages": ["az"]}).status_code == 422
+    assert client.post(url, json=request | {"target_languages": ["en"]}).status_code == 422
     assert not separation and not calls
 
     queued = client.post(url, json=request)
@@ -336,13 +331,121 @@ def test_doubao_speech_translation_requires_authorization_and_supports_cantonese
     [task] = queued.json()["tasks"]
     result = _wait(client, url, [task], "completed")[task["id"]]
     assert len(separation) == 1
-    assert calls == [("yue-cn", "en")]
+    assert calls == ["fr"]
     assert result["estimated_subtitle_timing"] is True
     assert client.get(result["srt_url"]).text.splitlines()[1:3] == [
         "00:00:00,400 --> 00:00:01,600", "Interpreted speech",
     ]
     assert "Interpreted speech" in client.get(result["vtt_url"]).text
     _verify_dub(client, result, source_url, source_bytes, tmp_path / "interpreted.mp4")
+
+
+@pytest.mark.parametrize("mode,oversize", [("subtitle", False), ("dub", False), ("dub", True)])
+def test_agent_plan_alone_transcribes_and_dubs_the_source_language(
+    client, source_video, monkeypatch, dubbing_audio, restore_settings_overlay, mode, oversize,
+):
+    url = source_video(language="und")
+    response = client.put("/api/settings", json={
+        "localization": {
+            "openai_api_key": "", "asr_provider": "volc", "tts_provider": "volc",
+            "volc_tts_speed": 1.3, "volc_asr_smooth": True,
+        },
+    })
+    assert response.status_code == 200, response.text
+    cfg = response.json()["settings"]["localization"]
+    assert not cfg["openai_api_key_set"]
+    assert cfg["volc_plan_api_key_set"]
+    assert cfg["volc_asr_model"] == "doubao-seed-asr-2.0"
+    assert cfg["volc_tts_model"] == "doubao-seed-tts-2.0"
+    _, pcm = dubbing_audio
+
+    def recognize(path, language, settings, cancel):
+        assert settings["volc_plan_api_key"] == "test-volc"
+        assert settings["volc_asr_smooth"] and language == "auto"
+        return [{"start_ms": 400, "end_ms": 1600, "text": "Same language"}], "en"
+
+    def synthesize(text, language, style, settings, cancel):
+        assert text == "Same language" and language == "en"
+        assert settings["volc_plan_api_key"] == "test-volc"
+        assert settings["volc_tts_speed"] == 1.3
+        return pcm * (4 if oversize else 1)
+
+    def unexpected_translate(*args, **kwargs):
+        raise AssertionError("This same-language job has no OpenAI access")
+
+    monkeypatch.setattr(volcengine, "volc_asr", recognize)
+    monkeypatch.setattr(volcengine, "volc_tts", synthesize)
+    monkeypatch.setattr(providers, "translate", unexpected_translate)
+
+    missing_llm = client.post(url, json={
+        "mode": mode, "source_language": "en", "target_languages": ["fr"], "llm_provider": "openai",
+    })
+    assert missing_llm.status_code == 422 and "OpenAI translation" in missing_llm.json()["detail"]
+    [queued] = _submit(client, url, ["en"], mode=mode)
+    status = "failed" if oversize else "completed"
+    result = _wait(client, url, [queued], status)[queued["id"]]
+    if oversize:
+        assert "Cue 1 at 0.40s exceeds its available time" in result["error"]
+        assert result["mp4_url"] is None
+        return
+    assert result["source_language"] == "en"
+    assert "Same language" in client.get(result["srt_url"]).text
+    assert "Same language" in client.get(result["source_srt_url"]).text
+    assert bool(result["mp4_url"]) == (mode == "dub")
+
+
+def test_agent_plan_key_routes_asr_translation_and_dubbing_by_default(
+    client, source_video, monkeypatch, dubbing_audio, restore_settings_overlay,
+):
+    url = source_video(language="und")
+    updated = client.put("/api/settings", json={
+        "localization": {
+            "openai_api_key": "", "llm_provider": "auto", "asr_provider": "auto", "tts_provider": "auto",
+            "volc_llm_model": "ark-code-latest", "volc_llm_protocol": "chat_completions",
+            "volc_llm_temperature": 0.4,
+        },
+    })
+    assert updated.status_code == 200
+    assert client.get(f"{url}/source").json()["defaults"] == {"llm": "volc", "asr": "volc", "tts": "volc"}
+    _, pcm = dubbing_audio
+    calls = []
+
+    def recognize(path, language, settings, cancel):
+        assert settings["volc_plan_api_key"] == "test-volc"
+        calls.append("asr")
+        return [{"start_ms": 400, "end_ms": 1600, "text": "Hello"}], "en"
+
+    def translate(request):
+        assert request.url == "https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions"
+        assert request.headers["authorization"] == "Bearer test-volc"
+        body = json.loads(request.content)
+        assert body["model"] == "ark-code-latest" and body["temperature"] == 0.4
+        payload = json.loads(body["messages"][1]["content"])
+        assert payload["target_language"] == "fr" and payload["cues"][0]["text"] == "Hello"
+        calls.append("llm")
+        output = json.dumps({"translations": [{"id": payload["cues"][0]["id"], "text": "Bonjour"}]})
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": output}}],
+        })
+
+    def synthesize(text, language, style, settings, cancel):
+        assert settings["volc_plan_api_key"] == "test-volc"
+        assert (text, language) == ("Bonjour", "fr")
+        calls.append("tts")
+        return pcm
+
+    monkeypatch.setattr(volcengine, "volc_asr", recognize)
+    monkeypatch.setattr(volcengine, "volc_tts", synthesize)
+    with httpx.Client(transport=httpx.MockTransport(translate)) as plan_http:
+        monkeypatch.setattr(providers.httpx, "post", plan_http.post)
+        submitted = client.post(url, json={"mode": "dub", "target_languages": ["fr"]})
+        assert submitted.status_code == 202, submitted.text
+        [task] = submitted.json()["tasks"]
+        result = _wait(client, url, [task], "completed")[task["id"]]
+    assert calls == ["asr", "llm", "tts"]
+    assert "Hello" in client.get(result["source_srt_url"]).text
+    assert "Bonjour" in client.get(result["srt_url"]).text
+    assert client.get(result["mp4_url"], headers={"Range": "bytes=0-31"}).status_code == 206
 
 
 def test_download_converts_vtt_into_an_ingestible_subtitle(tmp_path, monkeypatch):

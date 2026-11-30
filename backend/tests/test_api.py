@@ -135,6 +135,59 @@ class TestSettingsWritePath:
         assert youtube["api_key_set"] is True and "api_key" not in youtube
         assert get_settings().youtube.api_key == "AIzaSECRET123"  # 生效但不回显
 
+    def test_localization_settings_use_one_plan_key_and_keep_legacy_values_dormant(
+        self, client, restore_settings_overlay,
+    ):
+        import json
+
+        from app.config import invalidate_settings_cache
+        from app.db import get_sessionmaker
+        from app.models import AppSetting
+
+        earlier = self._overlay()
+        retired = {"ark_api_key": "retired-ark-secret", "volc_ast_api_key": "retired-ast-secret"}
+        earlier["localization"] = {"llm_provider": "ark", **retired}
+        with get_sessionmaker()() as session:
+            row = session.get(AppSetting, 1)
+            if row is None:
+                row = AppSetting(id=1)
+                session.add(row)
+            row.data = json.dumps(earlier)
+            session.commit()
+        invalidate_settings_cache()
+
+        loaded = client.get("/api/settings")
+        assert loaded.json()["settings"]["localization"]["llm_provider"] == "auto"
+        assert "ark_api_key" not in loaded.text and "volc_ast_api_key" not in loaded.text
+        assert "retired-ark-secret" not in loaded.text and "retired-ast-secret" not in loaded.text
+        updated = client.put("/api/settings", json={"localization": {
+            "volc_plan_api_key": "plan-test-secret",
+            "volc_llm_temperature": 0.5,
+            "openai_llm_protocol": "chat_completions",
+            "openai_base_url": " http://[::1]:8087/gateway/v1/// ",
+        }})
+        assert updated.status_code == 200, updated.text
+        effective = updated.json()["settings"]["localization"]
+        assert effective["volc_plan_api_key_set"] and "volc_plan_api_key" not in effective
+        assert "plan-test-secret" not in updated.text
+        assert effective["openai_llm_protocol"] == "chat_completions"
+        assert effective["openai_base_url"] == "http://[::1]:8087/gateway/v1"
+        assert effective["volc_llm_temperature"] == 0.5
+        assert {key: self._overlay()["localization"][key] for key in retired} == retired
+        assert client.put("/api/settings", json={"localization": {"ark_api_key": "forbidden"}}).status_code == 400
+
+    @pytest.mark.parametrize("url", [
+        "ftp://host/api", "http:///v1", "https://user:private-url-password@host/v1",
+        "https://host/v1?private-query", "https://host/v1#private-fragment",
+        "http://host:invalid-port/v1", "https://host:90000/v1",
+    ])
+    def test_invalid_openai_base_url_is_rejected_without_reflecting_input(self, client, url):
+        invalid = client.put("/api/settings", json={"localization": {"openai_base_url": url}})
+        assert invalid.status_code == 400
+        assert url not in invalid.text
+        for secret in ("private-url-password", "private-query", "private-fragment"):
+            assert secret not in invalid.text
+
     def test_cookies_file_not_editable(self, client):
         r = client.put("/api/settings", json={"download": {"cookies_file": "/etc/passwd"}})
         assert r.status_code == 400

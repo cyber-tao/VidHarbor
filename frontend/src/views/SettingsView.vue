@@ -14,12 +14,19 @@ const showKeys = reactive({ evil0ctal: false, yt: false })
 const keys = reactive({ evil0ctal: { set: false, clear: false }, yt: { set: false, clear: false } })
 const localization = ref(null)
 const localizationKeys = ref({})
-const invalidVoiceOverrides = ref(false)
-const localizationFields = [
-  'llm_provider', 'asr_provider', 'tts_provider', 'openai_llm_model', 'openai_asr_model',
-  'openai_tts_model', 'openai_voice', 'ark_llm_model', 'volc_voice',
-]
-const localizationSecrets = ['openai_api_key', 'ark_api_key', 'volc_plan_api_key', 'volc_ast_api_key']
+const invalidLocalizationField = ref('')
+const localizationDefaults = {
+  llm_provider: 'auto', asr_provider: 'auto', tts_provider: 'auto',
+  openai_base_url: 'https://api.openai.com/v1',
+  openai_llm_protocol: 'responses', openai_llm_model: '', openai_asr_model: '',
+  openai_tts_model: '', openai_voice: '',
+  volc_llm_model: 'ark-code-latest', volc_llm_protocol: 'chat_completions', volc_llm_temperature: null,
+  volc_asr_model: 'doubao-seed-asr-2.0', volc_asr_punctuation: true,
+  volc_asr_normalize_numbers: true, volc_asr_smooth: false,
+  volc_tts_model: 'doubao-seed-tts-2.0', volc_voice: '',
+  volc_tts_speed: 1, volc_tts_pitch: 0, volc_tts_volume: 1,
+}
+const localizationSecrets = ['openai_api_key', 'volc_plan_api_key']
 let saved = null
 
 const form = reactive({
@@ -79,7 +86,10 @@ function toPayload() {
   }
   if (localization.value) {
     const settings = localization.value
-    data.localization = Object.fromEntries(localizationFields.map((field) => [field, settings[field].trim()]))
+    data.localization = Object.fromEntries(Object.keys(localizationDefaults).map((field) => {
+      const value = settings[field]
+      return [field, typeof value === 'string' ? value.trim() : value]
+    }))
     data.localization.volc_voices = parseVoiceOverrides(settings.volc_voices_text)
   }
   return data
@@ -114,19 +124,20 @@ function loadLocalization(settings) {
     localization.value = null
     return
   }
-  localization.value = Object.fromEntries(localizationFields.map((field) => [field, settings[field] || '']))
+  localization.value = Object.fromEntries(Object.entries(localizationDefaults).map(([field, fallback]) =>
+    [field, settings[field] ?? fallback]))
   localization.value.volc_voices_text = Object.entries(settings.volc_voices || {})
     .map(([language, voice]) => `${language}=${voice}`).join('\n')
   localizationKeys.value = Object.fromEntries(localizationSecrets.map((key) => {
     localization.value[key] = ''
     return [key, { set: settings[`${key}_set`] === true, clear: false }]
   }))
-  invalidVoiceOverrides.value = false
+  invalidLocalizationField.value = ''
 }
 
 function editLocalization(field) {
   dirty.value = true
-  if (field === 'volc_voices_text') invalidVoiceOverrides.value = false
+  if (invalidLocalizationField.value === field) invalidLocalizationField.value = ''
   if (localizationKeys.value[field]) localizationKeys.value[field].clear = false
 }
 
@@ -171,8 +182,13 @@ onMounted(() => { load(); loadCookies() })
 async function save() {
   if (!saved || saving.value) return
   const current = toPayload()
+  const temperature = current.localization?.volc_llm_temperature
+  if (temperature != null && !(temperature >= 0 && temperature <= 2)) {
+    invalidLocalizationField.value = 'volc_llm_temperature'
+    return
+  }
   if (current.localization?.volc_voices === null) {
-    invalidVoiceOverrides.value = true
+    invalidLocalizationField.value = 'volc_voices_text'
     return
   }
   const patch = changedFields(current, saved)
@@ -578,7 +594,7 @@ function closeQR() {
     </div>
 
     <LocalizationSettings v-if="localization" v-model="localization"
-      :key-states="localizationKeys" :saving="saving" :voice-error="invalidVoiceOverrides"
+      :key-states="localizationKeys" :saving="saving" :invalid-field="invalidLocalizationField"
       @edit="editLocalization" @toggle-key="toggleLocalizationKey" />
 
     <!-- Bottom Save -->

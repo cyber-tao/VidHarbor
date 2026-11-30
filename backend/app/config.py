@@ -10,6 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -42,6 +43,7 @@ def _resolve_db_filename(data_dir: Path) -> str:
     return DB_FILENAME
 
 DEFAULT_TIMEZONE = "Asia/Shanghai"
+OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 VIDEO_CODECS = ("h265", "h264")
 ENCODERS = ("auto", "libx265", "hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_videotoolbox")
 PLATFORM_NAMES = {"bilibili": "哔哩哔哩", "youtube": "YouTube", "tiktok": "TikTok", "douyin": "抖音"}
@@ -103,24 +105,62 @@ class SchedulerCfg(BaseModel):
     timezone: str = DEFAULT_TIMEZONE
 
 
+def normalize_openai_base_url(value: str) -> str:
+    url = value.strip().rstrip("/")
+    error = "Use an HTTP or HTTPS base URL with a valid host and no credentials, query, or fragment."
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise ValueError(error) from None
+    if (
+        parts.scheme not in {"http", "https"} or not parts.hostname
+        or parts.username is not None or parts.password is not None
+        or any(character in url for character in "?#\\") or parts.netloc.endswith(":")
+        or port == 0 or any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in url)
+    ):
+        raise ValueError(error)
+    return url
+
+
 class LocalizationCfg(BaseModel):
     model_config = {"hide_input_in_errors": True, "str_strip_whitespace": True}
 
-    llm_provider: Literal["openai", "ark"] = "openai"
-    asr_provider: Literal["openai", "volc"] = "openai"
-    tts_provider: Literal["openai", "volc"] = "openai"
+    llm_provider: Literal["auto", "openai", "volc"] = "auto"
+    asr_provider: Literal["auto", "openai", "volc"] = "auto"
+    tts_provider: Literal["auto", "openai", "volc"] = "auto"
     openai_api_key: str = ""
+    openai_base_url: str = OPENAI_DEFAULT_BASE_URL
+    openai_llm_protocol: Literal["responses", "chat_completions"] = "responses"
     openai_llm_model: str = "gpt-6-luna"
     openai_asr_model: str = "gpt-transcribe"
     openai_tts_model: str = "gpt-realtime-2.1-mini"
     openai_voice: str = "marin"
-    ark_api_key: str = ""
-    ark_llm_model: str = "doubao-seed-2-1-pro-260915"
     volc_plan_api_key: str = ""
+    volc_llm_model: str = "ark-code-latest"
+    volc_llm_protocol: Literal["responses", "chat_completions"] = "chat_completions"
+    volc_llm_temperature: float | None = Field(default=None, ge=0, le=2)
+    volc_asr_model: Literal["doubao-seed-asr-2.0"] = "doubao-seed-asr-2.0"
+    volc_asr_punctuation: bool = True
+    volc_asr_normalize_numbers: bool = True
+    volc_asr_smooth: bool = False
+    volc_tts_model: Literal["doubao-seed-tts-2.0"] = "doubao-seed-tts-2.0"
     volc_voice: str = "zh_female_vv_uranus_bigtts"
     volc_voices: dict[str, str] = Field(default_factory=dict)
-    volc_ast_api_key: str = ""
+    volc_tts_speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    volc_tts_pitch: int = Field(default=0, ge=-12, le=12)
+    volc_tts_volume: float = Field(default=1.0, ge=0.5, le=2.0)
     separator_model_path: str = ""
+
+    @field_validator("llm_provider", mode="before")
+    @classmethod
+    def normalize_legacy_llm_provider(cls, provider):
+        return "auto" if provider == "ark" else provider
+
+    @field_validator("openai_base_url")
+    @classmethod
+    def normalize_openai_endpoint(cls, value: str) -> str:
+        return normalize_openai_base_url(value)
 
     @field_validator("volc_voices")
     @classmethod
@@ -131,8 +171,19 @@ class LocalizationCfg(BaseModel):
             if lang and voice
         }
 
+    @property
+    def provider_defaults(self) -> dict[str, Literal["openai", "volc"]]:
+        available = "volc" if self.volc_plan_api_key and not self.openai_api_key else "openai"
+        return {
+            "llm": available if self.llm_provider == "auto" else self.llm_provider,
+            "asr": available if self.asr_provider == "auto" else self.asr_provider,
+            "tts": available if self.tts_provider == "auto" else self.tts_provider,
+        }
+
 
 class Settings(BaseModel):
+    model_config = {"hide_input_in_errors": True}
+
     library: LibraryCfg = Field(default_factory=LibraryCfg)
     download: DownloadCfg = Field(default_factory=DownloadCfg)
     evil0ctal: Evil0ctalCfg = Field(default_factory=Evil0ctalCfg)
@@ -237,9 +288,7 @@ SECRET_FIELDS: set[tuple[str, str]] = {
     ("evil0ctal", "api_key"),
     ("youtube", "api_key"),
     ("localization", "openai_api_key"),
-    ("localization", "ark_api_key"),
     ("localization", "volc_plan_api_key"),
-    ("localization", "volc_ast_api_key"),
 }
 
 

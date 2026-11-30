@@ -24,66 +24,43 @@ const originalLanguage = ref('auto')
 const llm = ref('openai')
 const asr = ref('openai')
 const tts = ref('openai')
-const interpret = ref('openai')
 const authorized = ref(false)
 const control = 'w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-200'
 
 const modes = ['subtitle', 'dub', 'interpret']
 const active = computed(() => props.tasks.some(isActive))
-const requiresSourceLanguage = computed(() => mode.value === 'interpret' && interpret.value === 'volc')
 const languageOptions = computed(() => {
   if (!source.value) return []
   const { languages, capabilities } = source.value
   if (mode.value === 'interpret') {
     const input = originalLanguage.value.split('-')[0]
-    if (interpret.value === 'openai') return capabilities.openai_interpret.filter(language => language !== input)
-    if (!input || input === 'auto') return []
-    return capabilities.volc_ast_targets.filter(language =>
-      language !== input && (['zh', 'en'].includes(input) || ['zh', 'en'].includes(language)))
+    return capabilities.openai_interpret.filter(language => language !== input)
   }
   return mode.value === 'dub' && tts.value === 'volc' ? capabilities.volc_tts : languages
 })
-const inputLanguages = computed(() => {
-  if (!source.value) return []
-  const values = requiresSourceLanguage.value
-    ? source.value.capabilities.volc_ast_sources : source.value.languages
-  return [...new Set(values)]
-})
 const needsAuthorization = computed(() =>
-  (mode.value === 'interpret' && interpret.value === 'volc')
-  || (mode.value === 'dub' && tts.value === 'openai' && source.value?.configured.openai_custom_voice),
+  mode.value === 'dub' && tts.value === 'openai' && source.value?.configured.openai_custom_voice,
 )
 const targetOptions = computed(() => languageOptions.value.map(value => ({ value, label: languageLabel(value) })))
 const disclosure = computed(() => {
   if (mode.value === 'interpret') {
-    return t('localization.interpretDisclosure', { provider: providerLabel(interpret.value === 'volc' ? 'ast' : 'openai'),
-      asr: providerLabel(asr.value) })
+    return t('localization.interpretDisclosure', { asr: providerLabel(asr.value) })
   }
-  const text = t('localization.translationDisclosure', { llm: providerLabel(llm.value), asr: providerLabel(asr.value) })
+  const text = t('localization.translationDisclosure', {
+    llm: providerLabel(llm.value), asr: providerLabel(asr.value),
+  })
   return mode.value === 'dub' ? text + ' ' + t('localization.dubDisclosure', { tts: providerLabel(tts.value) }) : text
 })
 
 watch(languageOptions, values => { targets.value = targets.value.filter(value => values.includes(value)) })
-watch([mode, interpret, tts], () => { authorized.value = false })
-watch(requiresSourceLanguage, required => {
-  if (required && !inputLanguages.value.includes(originalLanguage.value)) {
-    const track = source.value?.audio_tracks.find(item => item.index === audio.value || (audio.value === '' && item.default))
-    const tag = track?.lang?.toLowerCase()
-    const detected = inputLanguages.value.find(value => value.toLowerCase() === tag)
-    originalLanguage.value = detected || ''
-  } else if (!required && !inputLanguages.value.includes(originalLanguage.value)) {
-    originalLanguage.value = inputLanguages.value.includes(originalLanguage.value.split('-')[0])
-      ? originalLanguage.value.split('-')[0] : 'auto'
-  }
-})
+watch([mode, tts], () => { authorized.value = false })
 
 function providerLabel(provider) {
   return t('localization.providers.' + provider)
 }
 
 function providerOption(provider) {
-  const key = provider === 'ast' ? 'volc_ast' : provider
-  return providerLabel(provider) + (source.value.configured[key] ? '' : ' · ' + t('localization.unconfigured'))
+  return providerLabel(provider) + (source.value.configured[provider] ? '' : ' · ' + t('localization.unconfigured'))
 }
 
 function isActive(task) {
@@ -103,10 +80,9 @@ async function toggleForm() {
     const data = await api.localizationSource(props.video.id)
     source.value = data
     const { defaults, configured } = data
-    llm.value = defaultProvider(defaults.llm, ['openai', 'ark'], configured)
+    llm.value = defaultProvider(defaults.llm, ['openai', 'volc'], configured)
     asr.value = defaultProvider(defaults.asr, ['openai', 'volc'], configured)
     tts.value = defaultProvider(defaults.tts, ['openai', 'volc'], configured)
-    interpret.value = configured.openai || !configured.volc_ast ? 'openai' : 'volc'
     if (!data.audio_tracks.length) mode.value = 'subtitle'
   } catch (e) {
     await showError(e.message)
@@ -138,7 +114,6 @@ async function submit() {
       llm_provider: llm.value,
       asr_provider: asr.value,
       tts_provider: tts.value,
-      interpret_provider: interpret.value,
       clone_authorized: authorized.value,
     })
     for (const task of result.tasks) emit('update-task', task)
@@ -207,10 +182,9 @@ function retry(task) {
           </label>
           <label class="space-y-1 text-xs text-zinc-400">
             <span>{{ t('localization.originalLanguage') }}</span>
-            <select v-model="originalLanguage" name="source_language" :required="requiresSourceLanguage" :class="control">
-              <option v-if="requiresSourceLanguage" value="" disabled>{{ t('localization.pickSourceLanguage') }}</option>
-              <option v-else value="auto">{{ t('localization.automatic') }}</option>
-              <option v-for="language in inputLanguages" :key="language" :value="language">{{ languageLabel(language) }}</option>
+            <select v-model="originalLanguage" name="source_language" :class="control">
+              <option value="auto">{{ t('localization.automatic') }}</option>
+              <option v-for="language in source.languages" :key="language" :value="language">{{ languageLabel(language) }}</option>
             </select>
           </label>
           <label class="space-y-1 text-xs text-zinc-400">
@@ -237,7 +211,6 @@ function retry(task) {
                   <span>{{ label }}</span>
                 </label>
               </div>
-              <p v-else class="px-3 py-2 text-xs text-zinc-400">{{ t('localization.pickSourceLanguage') }}</p>
             </details>
           </fieldset>
         </div>
@@ -245,7 +218,7 @@ function retry(task) {
           <label v-if="mode !== 'interpret'" class="space-y-1 text-xs text-zinc-400">
             <span>{{ t('localization.llm') }}</span>
             <select v-model="llm" name="llm_provider" :class="control">
-              <option v-for="value in ['openai', 'ark']" :key="value" :value="value">{{ providerOption(value) }}</option>
+              <option v-for="value in ['openai', 'volc']" :key="value" :value="value">{{ providerOption(value) }}</option>
             </select>
           </label>
           <label class="space-y-1 text-xs text-zinc-400">
@@ -260,19 +233,15 @@ function retry(task) {
               <option v-for="value in ['openai', 'volc']" :key="value" :value="value">{{ providerOption(value) }}</option>
             </select>
           </label>
-          <label v-if="mode === 'interpret'" class="space-y-1 text-xs text-zinc-400">
-            <span>{{ t('localization.interpret') }}</span>
-            <select v-model="interpret" name="interpret_provider" :class="control">
-              <option value="openai">{{ providerOption('openai') }}</option>
-              <option value="volc">{{ providerOption('ast') }}</option>
-            </select>
-          </label>
         </div>
         <label v-if="needsAuthorization" class="flex items-center gap-2 text-sm text-zinc-200">
           <input v-model="authorized" name="clone_authorized" type="checkbox" required class="accent-indigo-500" />
           <span>{{ t('localization.authorization') }}</span>
         </label>
         <p class="text-xs leading-5 text-zinc-400">{{ disclosure }}</p>
+        <p v-if="mode === 'interpret' && !source.configured.openai" class="text-xs leading-5 text-zinc-400">
+          {{ t('localization.openaiRequired') }}
+        </p>
         <div class="flex flex-wrap items-center gap-3">
           <button type="submit" :disabled="busy || active"
             class="rounded-lg bg-indigo-600 px-4 py-2 text-sm text-white hover:bg-indigo-500 disabled:opacity-50">

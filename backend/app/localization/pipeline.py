@@ -14,8 +14,9 @@ from .timeline import base_language, format_subtitles, language_tag, order_cues,
 
 _TEXT_SUBTITLES = {"ass", "mov_text", "srt", "ssa", "subrip", "text", "webvtt"}
 _TRANSLATION_BATCH = 40
+_TRANSLATION_KEYS = {"openai": "openai_api_key", "volc": "volc_plan_api_key"}
+_TRANSLATION_PROVIDERS = {"openai": "OpenAI translation", "volc": "Volcengine Agent Plan translation"}
 Progress = Callable[[str, float], None]
-_AST_SOURCES = {code.lower(): code for code in volcengine.VOLC_AST_SOURCES} | {"yue": "yue-CN"}
 
 
 def safe_media_path(root: Path, relative_path: str) -> Path:
@@ -43,37 +44,39 @@ def require_key(config: dict, name: str, label: str) -> None:
         raise ValueError(f"Configure the {label} API key in Settings.")
 
 
+def require_translation_key(config: dict, provider: str) -> None:
+    require_key(config, _TRANSLATION_KEYS[provider], _TRANSLATION_PROVIDERS[provider])
+
+
 def validate_services(options: dict, languages: list[str], config: dict) -> None:
     mode = options["mode"]
     if mode == "interpret":
-        if options["interpret_provider"] == "openai":
-            require_key(config, "openai_api_key", "OpenAI")
-            if any(lang not in providers.OPENAI_INTERPRET_LANGUAGES for lang in languages):
-                raise ValueError("OpenAI speech translation does not support one of these target languages.")
-        else:
-            require_key(config, "volc_ast_api_key", "Doubao simultaneous interpretation")
-            source_tag = options["source_language"]
-            source = _AST_SOURCES.get(source_tag) or _AST_SOURCES.get(base_language(source_tag))
-            if not options["clone_authorized"]:
-                raise ValueError("Confirm permission from the speakers before using voice cloning.")
-            if source is None:
-                raise ValueError("Select a source language supported by Doubao simultaneous interpretation.")
-            if any(lang not in volcengine.VOLC_AST_TARGETS or lang == source
-                   or not {"zh", "en"}.intersection({source, lang}) for lang in languages):
-                raise ValueError("Doubao voice cloning requires a supported language pair with Chinese or English.")
+        if options["interpret_provider"] != "openai":
+            raise ValueError("This job used Volcengine simultaneous interpretation. Create a new job with OpenAI.")
+        require_key(config, "openai_api_key", "OpenAI")
+        if any(lang not in providers.OPENAI_INTERPRET_LANGUAGES for lang in languages):
+            raise ValueError("OpenAI speech translation does not support one of these target languages.")
         return
 
-    llm = options["llm_provider"]
-    require_key(config, f"{llm}_api_key", "OpenAI" if llm == "openai" else "standard Volcengine Ark")
+    llm_provider = options["llm_provider"]
+    if llm_provider not in _TRANSLATION_KEYS:
+        raise ValueError("This job used a standard Volcengine Ark key. Create a new job with an available provider.")
+    source = options["source_language"]
+    if base_language(source) not in {"", "auto", "und", "mul", "zxx"} and any(
+        not same_language(source, target) for target in languages
+    ):
+        require_translation_key(config, llm_provider)
     if mode == "dub":
         if options["tts_provider"] == "openai":
             require_key(config, "openai_api_key", "OpenAI")
             if config["openai_voice"].startswith("voice_") and not options["clone_authorized"]:
                 raise ValueError("Confirm permission from the speakers before using a custom voice.")
-        else:
+        elif options["tts_provider"] == "volc":
             require_key(config, "volc_plan_api_key", "Volcengine Agent Plan")
             if any(lang not in volcengine.VOLC_TTS_LANGUAGES for lang in languages):
                 raise ValueError("Doubao TTS 2.0 does not support one of these target languages.")
+        else:
+            raise ValueError("This job used an unsupported speech synthesis provider.")
 
 
 class Pipeline:
@@ -188,6 +191,8 @@ class Pipeline:
     def _recognize(self, cancel: Event, progress: Progress) -> list[dict]:
         assert self.dialogue is not None
         service = self.options["asr_provider"]
+        if service not in {"openai", "volc"}:
+            raise ValueError("This job used an unsupported transcription provider.")
         require_key(self.config, "openai_api_key" if service == "openai" else "volc_plan_api_key",
                     "OpenAI" if service == "openai" else "Volcengine Agent Plan")
         windows = media.speech_windows(self.dialogue, self.duration, cancel,
@@ -243,6 +248,7 @@ class Pipeline:
     def _translate(self, target: str, cancel: Event, progress: Progress) -> list[dict]:
         if self.source_language and same_language(self.source_language, target):
             return [dict(cue) for cue in self.source_cues]
+        require_translation_key(self.config, self.options["llm_provider"])
         translated = []
         for index in range(0, len(self.source_cues), _TRANSLATION_BATCH):
             check_cancel(cancel)
@@ -268,6 +274,11 @@ class Pipeline:
             pcm = generate(cue["text"], target, style, config, cancel)
             fitted = media.fit_voice(pcm, end - start, cancel)
             if fitted is None:
+                if not config[_TRANSLATION_KEYS[self.options["llm_provider"]]]:
+                    raise ValueError(
+                        f"Cue {cue['id']} at {start / 1000:.2f}s exceeds its available time. "
+                        "Configure the selected translation provider to shorten it automatically.",
+                    )
                 shorter = dict(cue, text=cue["text"], shorten=True)
                 new_text = providers.translate([shorter], target, self.options["llm_provider"], config, cancel)
                 cue["text"] = new_text[cue["id"]]
@@ -283,7 +294,6 @@ class Pipeline:
         assert self.dialogue is not None
         if self.source_language and base_language(self.source_language) == base_language(target):
             raise ValueError("Select a different target language for speech translation.")
-        service = self.options["interpret_provider"]
         windows = _interpret_windows(self.source_cues)
         clip = self.work / "interpret.wav"
         clips = []
@@ -291,13 +301,8 @@ class Pipeline:
         pad = 250
         for index, (start, end) in enumerate(windows, 1):
             check_cancel(cancel)
-            rate = 24000 if service == "openai" else 16000
-            media.cut_audio(self.dialogue, start, min(self.duration, end + pad), clip, rate, cancel)
-            if service == "openai":
-                pcm, text = providers.openai_interpret(clip, target, self.config, cancel)
-            else:
-                pcm, text = volcengine.volc_interpret(clip, self.source_language, target,
-                                                        self.config, cancel)
+            media.cut_audio(self.dialogue, start, min(self.duration, end + pad), clip, providers.SAMPLE_RATE, cancel)
+            pcm, text = providers.openai_interpret(clip, target, self.config, cancel)
             fitted = media.fit_voice(pcm, end - start, cancel) if pcm and text.strip() else None
             if fitted is None:
                 raise ValueError(f"Speech translation could not be aligned at {start / 1000:.2f}s.")

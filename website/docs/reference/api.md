@@ -44,7 +44,7 @@ When `VIDHARBOR_TOKEN` (`TOKEN` in `.env`) is set, every `/api/*` endpoint excep
 | --- | --- |
 | `GET /api/videos/{video_id}/localizations/source` | Returns audio and embedded text subtitle streams, configured provider flags, and provider language capabilities |
 | `GET /api/videos/{video_id}/localizations` | Returns `{"tasks": [...]}` with one result per language and URLs for completed artifacts |
-| `POST /api/videos/{video_id}/localizations` | Queues the selected `target_languages` with `mode` set to `subtitle`, `dub`, or `interpret`. Optional source selections are `audio_stream`, `source_language`, and either `subtitle_id` or `subtitle_stream`. Provider fields are `llm_provider`, `asr_provider`, `tts_provider`, and `interpret_provider`. Voice cloning requires `clone_authorized: true` |
+| `POST /api/videos/{video_id}/localizations` | Queues the selected `target_languages` with `mode` set to `subtitle`, `dub`, or `interpret`. Optional source selections are `audio_stream`, `source_language`, and either `subtitle_id` or `subtitle_stream`. `llm_provider`, `asr_provider`, and `tts_provider` select `openai` or `volc`. `interpret` uses OpenAI Realtime. An authorized OpenAI custom voice requires `clone_authorized: true` |
 | `DELETE /api/videos/{video_id}/localizations/{task_id}` | Cancels a queued or running task |
 | `POST /api/videos/{video_id}/localizations/{task_id}/retry` | Requeues a failed or canceled task |
 | `GET /api/videos/{video_id}/localizations/{task_id}/{filename}` | Serves completed MP4, SRT, or VTT artifacts with Range support. Add `?download=true` for an attachment |

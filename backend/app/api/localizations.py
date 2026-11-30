@@ -39,10 +39,10 @@ class LocalizeRequest(BaseModel):
     audio_stream: int | None = Field(default=None, ge=0)
     subtitle_id: int | None = Field(default=None, gt=0)
     subtitle_stream: int | None = Field(default=None, ge=0)
-    llm_provider: Literal["openai", "ark"] | None = None
+    llm_provider: Literal["openai", "volc"] | None = None
     asr_provider: Literal["openai", "volc"] | None = None
     tts_provider: Literal["openai", "volc"] | None = None
-    interpret_provider: Literal["openai", "volc"] = "openai"
+    interpret_provider: Literal["openai"] = "openai"
     clone_authorized: bool = False
 
 
@@ -109,18 +109,15 @@ def localization_source(video_id: int):
         raise HTTPException(422, "Could not read the audio and subtitle tracks.") from exc
     return {
         "audio_tracks": audios, "subtitle_streams": subtitles, "languages": list(LANGUAGES),
-        "defaults": {"llm": cfg.llm_provider, "asr": cfg.asr_provider, "tts": cfg.tts_provider},
+        "defaults": cfg.provider_defaults,
         "configured": {
-            "openai": bool(cfg.openai_api_key), "ark": bool(cfg.ark_api_key),
-            "volc": bool(cfg.volc_plan_api_key), "volc_ast": bool(cfg.volc_ast_api_key),
+            "openai": bool(cfg.openai_api_key), "volc": bool(cfg.volc_plan_api_key),
             "openai_custom_voice": cfg.openai_voice.startswith("voice_"),
         },
         "capabilities": {
             "openai_interpret": sorted(providers.OPENAI_INTERPRET_LANGUAGES),
             "volc_asr": sorted(volcengine.VOLC_ASR_LANGUAGES),
             "volc_tts": sorted(volcengine.VOLC_TTS_LANGUAGES),
-            "volc_ast_targets": sorted(volcengine.VOLC_AST_TARGETS),
-            "volc_ast_sources": sorted(volcengine.VOLC_AST_SOURCES),
         },
     }
 
@@ -134,12 +131,13 @@ def create_localization(video_id: int, body: LocalizeRequest, request: Request):
     ):
         raise HTTPException(422, "Use valid language tags.")
     cfg = get_settings().localization
+    defaults = cfg.provider_defaults
     options = body.model_dump(exclude={"target_languages"})
     options.update(
         source_language=source,
-        llm_provider=body.llm_provider or cfg.llm_provider,
-        asr_provider=body.asr_provider or cfg.asr_provider,
-        tts_provider=body.tts_provider or cfg.tts_provider,
+        llm_provider=body.llm_provider or defaults["llm"],
+        asr_provider=body.asr_provider or defaults["asr"],
+        tts_provider=body.tts_provider or defaults["tts"],
     )
     if body.mode == "interpret" and any(tag.split("-")[0] == source.split("-")[0] for tag in languages):
         raise HTTPException(422, "Select a different language for speech translation.")

@@ -288,9 +288,8 @@ WantedBy=default.target
 
 在「设置 → 翻译与配音」配置服务，再到视频详情页手动新建任务。可一次选择多个目标语种，生成翻译字幕、按字幕配音或原声传译。已有字幕优先用于翻译，缺少可用源字幕时调用 ASR。详情页可切换原声和 AI 配音，并下载 SRT、VTT 和配音 MP4。
 
-- **OpenAI** 支持翻译、ASR、按字幕配音和原声传译。
-- **火山 Agent Plan** 使用套餐专属密钥调用 ASR 2.0 和 TTS 2.0。字幕翻译可以用 OpenAI 或另行配置普通火山方舟 API 密钥。
-- **豆包同声传译** 使用独立服务密钥。实时音色复刻适用于平台支持的语种组合，启动时需确认已获得说话人授权。
+- **OpenAI** 支持字幕翻译、ASR、按字幕配音和原声传译。Base URL 默认为 `https://api.openai.com/v1`，可填写兼容服务的完整 API 前缀。字幕翻译可选 Responses API 或 Chat Completions API，语音功能取决于该地址是否提供转录和对应 Realtime 接口。
+- **火山 Agent Plan** 的字幕翻译、ASR 和 TTS 共用一个套餐专属密钥。字幕翻译走 `/api/plan/v3`，默认使用控制台管理的 `ark-code-latest`，可指定套餐模型、协议和采样温度。识别和合成使用豆包 ASR 2.0、TTS 2.0，可配置标点、数字规范化、语义顺滑和音色、语速、音高、音量。直接从原声生成译声的模式使用 OpenAI Realtime。 [套餐模型与使用范围](https://docs.volcengine.com/docs/ark/agent-plan-personal-plan-overview?lang=zh) · [Agent Plan 专属接口](https://docs.volcengine.com/docs/ark/agent-plan-personal-opencode?lang=zh)
 
 配音在本机分离对白、音乐和环境音，只把任务所需的原声对白或文本发送到选择的服务。首次配音下载并校验约 31 MB 的 MRX ONNX 模型。离线部署可预先放置[固定版本权重](https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx)，并在服务器配置 `[localization].separator_model_path`。复杂混音可能残留少量原对白，原声传译的字幕时间为估算值。
 
