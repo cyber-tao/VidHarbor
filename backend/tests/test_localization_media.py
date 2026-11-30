@@ -63,6 +63,46 @@ def test_fit_voice_bounds_adjustment_and_pads_exactly():
     assert media.fit_voice(b"invalid", 1000, None) is None
 
 
+def test_fit_dub_voice_keeps_an_available_source_slot():
+    pcm = _tone(media.DUB_RATE, 0.5, 440).tobytes()
+    fitted = media.fit_dub_voice(pcm, 1000, 2000, 800, 2400, None)
+    assert fitted == (1000, 2000, pcm + bytes(media.DUB_RATE))
+
+
+def test_fit_dub_voice_prefers_the_following_gap():
+    pcm = _tone(media.DUB_RATE, 1.3, 440).tobytes()
+    fitted = media.fit_dub_voice(pcm, 1000, 2000, 700, 2350, None)
+    assert fitted is not None
+    start, end, audio = fitted
+    assert start == 1000 and 2000 < end < 2350
+    assert len(audio) == (end - start) * media.DUB_RATE * 2 // 1000
+
+
+def test_fit_dub_voice_uses_the_preceding_gap_when_the_next_cue_is_near():
+    pcm = _tone(media.DUB_RATE, 1.4, 440).tobytes()
+    fitted = media.fit_dub_voice(pcm, 1000, 2000, 850, 2040, None)
+    assert fitted is not None
+    start, end, audio = fitted
+    assert 850 <= start < 1000 and end == 2040
+    assert len(audio) == (end - start) * media.DUB_RATE * 2 // 1000
+
+
+def test_fit_dub_voice_preserves_existing_overlaps_without_expanding_them():
+    pcm = _tone(media.DUB_RATE, 0.5, 440).tobytes()
+    unchanged = media.fit_dub_voice(pcm, 1000, 2000, 1120, 1780, None)
+    assert unchanged is not None and unchanged[:2] == (1000, 2000)
+    longer = _tone(media.DUB_RATE, 1.3, 440).tobytes()
+    borrowed = media.fit_dub_voice(longer, 1000, 2000, 700, 1780, None)
+    assert borrowed is not None
+    assert 700 <= borrowed[0] < 1000 and borrowed[1] == 2000
+    assert media.fit_dub_voice(longer, 1000, 2000, 1120, 1780, None) is None
+
+
+def test_fit_dub_voice_keeps_oversized_audio_infeasible():
+    oversized = _tone(media.DUB_RATE, 3, 440).tobytes()
+    assert media.fit_dub_voice(oversized, 400, 1600, 0, 3000, None) is None
+
+
 def test_cancel_before_processing_keeps_existing_output(tmp_path):
     cancel = threading.Event()
     cancel.set()

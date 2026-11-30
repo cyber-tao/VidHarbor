@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import threading
 from pathlib import Path
@@ -18,6 +19,8 @@ from .pipeline import Pipeline, check_cancel, safe_media_path, validate_services
 
 log = logging.getLogger("vidharbor.localization")
 ACTIVE = ("pending", "running")
+_KEEP_WORK = (*ACTIVE, "failed")
+_BATCH_ID = re.compile(r"[a-f0-9]{32}")
 mutation_lock = threading.RLock()
 
 
@@ -27,6 +30,41 @@ def artifact_dir(settings: Settings, task: LocalizationTask) -> Path:
 
 def _work_dir(settings: Settings, batch: str) -> Path:
     return settings.tmp_dir / "localizations" / batch
+
+
+def _regular_path(path: Path) -> bool:
+    """Keep scratch reads and recursive cleanup inside the actual work tree."""
+    try:
+        return path.resolve() == path.absolute()
+    except (OSError, RuntimeError):
+        return False
+
+
+def _remove_tree(path: Path) -> None:
+    if _regular_path(path):
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _prune_work(settings: Settings, batch: str | None = None) -> None:
+    root = settings.tmp_dir / "localizations"
+    if not root.is_dir() or not _regular_path(root):
+        return
+    try:
+        paths = [root / batch] if batch is not None else list(root.iterdir())
+    except OSError:
+        log.warning("Could not inspect localization work directories")
+        return
+    candidates = [path for path in paths if _BATCH_ID.fullmatch(path.name) and path.is_dir()]
+    if not candidates:
+        return
+    with mutation_lock, get_sessionmaker()() as session:
+        query = select(LocalizationTask.batch_id).where(LocalizationTask.status.in_(_KEEP_WORK)).distinct()
+        if batch is not None:
+            query = query.where(LocalizationTask.batch_id == batch)
+        retained = set(session.scalars(query))
+        for path in candidates:
+            if path.name not in retained:
+                _remove_tree(path)
 
 
 def task_snapshot(task: LocalizationTask) -> dict:
@@ -64,12 +102,13 @@ class LocalizationWorker:
         with sm() as session:
             interrupted = session.scalars(select(LocalizationTask).where(LocalizationTask.status == "running")).all()
             for task in interrupted:
-                shutil.rmtree(artifact_dir(settings, task), ignore_errors=True)
+                if _BATCH_ID.fullmatch(task.batch_id):
+                    _remove_tree(artifact_dir(settings, task))
                 task.status = "failed"
                 task.stage = "failed"
                 task.error = "Interrupted by a server restart. Retry to continue."
             session.commit()
-        shutil.rmtree(settings.tmp_dir / "localizations", ignore_errors=True)
+        _prune_work(settings)
         self._thread.start()
 
     def wake(self) -> None:
@@ -101,6 +140,7 @@ class LocalizationWorker:
                 if next_batch:
                     self._run_batch(next_batch)
                     continue
+                _prune_work(get_settings())
             except Exception:  # noqa: BLE001
                 log.exception("Could not dispatch localization tasks")
             self._wake.wait(timeout=2)
@@ -115,6 +155,10 @@ class LocalizationWorker:
                                                  LocalizationTask.status == "pending")
                 .order_by(LocalizationTask.id)
             ))
+        if not _BATCH_ID.fullmatch(batch) or not _regular_path(work_dir):
+            for task_id in ids:
+                self._fail(task_id, "failed", "The localization work directory is invalid.")
+            return
         pipeline = None
         try:
             for task_id in ids:
@@ -132,6 +176,9 @@ class LocalizationWorker:
                     options = json.loads(task.options)
                 output = work_dir / f"output-{task_id}"
                 try:
+                    if not _regular_path(output):
+                        raise ValueError("The localization output directory is invalid.")
+                    _remove_tree(output)
                     if pipeline is None:
                         pipeline = self._pipeline(settings, task.video_id, options, work_dir)
                     validate_services(options, [task.language], pipeline.config)
@@ -151,11 +198,11 @@ class LocalizationWorker:
                     log.exception("Unexpected localization error for task %s", task_id)
                     self._fail(task_id, "failed", "Unexpected localization error. See server logs.")
                 finally:
-                    shutil.rmtree(output, ignore_errors=True)
+                    _remove_tree(output)
                     with mutation_lock:
                         self._current = None
         finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
+            _prune_work(settings, batch)
 
     @staticmethod
     def _pipeline(settings: Settings, video_id: int, options: dict, work: Path) -> Pipeline:
@@ -209,7 +256,7 @@ class LocalizationWorker:
     def _fail(task_id: int, status: str, error: str) -> None:
         with mutation_lock, get_sessionmaker()() as session:
             task = session.get(LocalizationTask, task_id)
-            if task is not None:
+            if task is not None and task.status in ACTIVE:
                 task.status = task.stage = status
                 task.error = error
                 session.commit()

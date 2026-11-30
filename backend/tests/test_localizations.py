@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from app.downloader.postprocess import run_ffprobe
 from app.downloader.ytdlp import DownloadCancelled
 from app.localization import media, providers, volcengine
-from app.localization.pipeline import _translation_batches
+from app.localization.pipeline import Pipeline, _translation_batches
 
 pytestmark = pytest.mark.skipif(
     not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
@@ -465,6 +465,69 @@ def test_translation_batches_keep_cue_order_and_limit_agent_plan_payloads(provid
     batches = list(_translation_batches(cues, provider))
     assert [len(batch) for batch in batches] == expected
     assert [cue for batch in batches for cue in batch] == cues
+
+
+def test_dubbing_joins_a_short_cue_with_its_neighbor_without_cutting_speech(monkeypatch, tmp_path):
+    from app.config import Settings
+
+    options = {"tts_provider": "openai", "llm_provider": "openai"}
+    pipeline = Pipeline(Settings(), tmp_path / "in.mp4", [], options, tmp_path)
+    pipeline.dialogue, pipeline.duration = tmp_path / "dialogue.wav", 1250
+    cues = [
+        {"id": "1", "start_ms": 0, "end_ms": 150, "text": "Short cue"},
+        {"id": "2", "start_ms": 150, "end_ms": 1210, "text": "Next cue"},
+    ]
+    pipeline.source_cues = [dict(cue) for cue in cues]
+    sample = b"\x01\x00" * (media.DUB_RATE // 2)
+    synthesized = []
+    monkeypatch.setattr(media, "voice_style", lambda *args: {})
+
+    def tts(text, *args):
+        synthesized.append(text)
+        return sample
+
+    monkeypatch.setattr(providers, "openai_tts", tts)
+    clips = pipeline._synthesize(cues, "fr", Event(), lambda *args: None)
+    assert synthesized == ["Short cue", "Next cue"]
+    assert cues == [{"id": "1", "start_ms": 0, "end_ms": 1210, "text": "Short cue\nNext cue"}]
+    assert len(clips) == 1 and clips[0][0] == 0
+    assert clips[0][1].startswith(sample + sample)
+    assert len(pipeline.source_cues) == 2
+
+
+def test_retry_after_synthesis_failure_reuses_recognition_and_translation(
+    client, source_video, monkeypatch, dubbing_audio,
+):
+    url = source_video()
+    separation, pcm = dubbing_audio
+    calls = []
+    monkeypatch.setattr(media, "speech_windows", lambda *args, **kwargs: [(400, 1600)])
+
+    def recognize(*args):
+        calls.append("asr")
+        return "Hello", "en"
+
+    def translate(cues, target, provider, config, cancel):
+        calls.append("llm")
+        return _translate(cues, target, provider, config, cancel)
+
+    def synthesize(*args):
+        calls.append("tts")
+        if calls.count("tts") == 1:
+            raise RuntimeError("Synthesis temporarily unavailable.")
+        return pcm
+
+    monkeypatch.setattr(providers, "openai_asr", recognize)
+    monkeypatch.setattr(providers, "translate", translate)
+    monkeypatch.setattr(providers, "openai_tts", synthesize)
+    [task] = _submit(client, url, ["fr"], mode="dub", asr_provider="openai", tts_provider="openai")
+    _wait(client, url, [task], "failed")
+    retry = client.post(f"{url}/{task['id']}/retry")
+    assert retry.status_code == 202, retry.text
+    result = _wait(client, url, [task], "completed")[task["id"]]
+    assert calls == ["asr", "llm", "tts", "tts"]
+    assert len(separation) == 1
+    assert "fr: Hello" in client.get(result["srt_url"]).text
 
 
 def test_download_converts_vtt_into_an_ingestible_subtitle(tmp_path, monkeypatch):

@@ -1,6 +1,9 @@
 """Prepare the source once, then produce each requested language independently."""
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -20,6 +23,7 @@ _VOLC_TRANSLATION_CHARACTERS = 2400
 _TRANSLATION_KEYS = {"openai": "openai_api_key", "volc": "volc_plan_api_key"}
 _TRANSLATION_PROVIDERS = {"openai": "OpenAI translation", "volc": "Volcengine Agent Plan translation"}
 Progress = Callable[[str, float], None]
+log = logging.getLogger("vidharbor.localization")
 
 
 def safe_media_path(root: Path, relative_path: str) -> Path:
@@ -70,6 +74,38 @@ def _translation_batches(cues: list[dict], provider: str) -> Iterator[list[dict]
         yield batch
 
 
+def _fingerprint(data: object) -> str:
+    encoded = json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _read_checkpoint(path: Path, signature: str) -> dict | None:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) and record.get("signature") == signature else None
+
+
+def _write_checkpoint(path: Path, signature: str, **values) -> None:
+    temporary = path.with_suffix(".tmp")
+    try:
+        temporary.write_text(json.dumps({"signature": signature, **values}, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(path)
+    except OSError:
+        log.warning("Could not save a localization checkpoint.")
+
+
+def _valid_cues(cues: object, duration: int) -> bool:
+    return isinstance(cues, list) and bool(cues) and all(
+        isinstance(cue, dict) and isinstance(cue.get("id"), str)
+        and type(cue.get("start_ms")) is int and type(cue.get("end_ms")) is int
+        and 0 <= cue["start_ms"] < cue["end_ms"] <= duration
+        and isinstance(cue.get("text"), str) and bool(cue["text"].strip())
+        for cue in cues
+    )
+
+
 def validate_services(options: dict, languages: list[str], config: dict) -> None:
     mode = options["mode"]
     if mode == "interpret":
@@ -118,11 +154,60 @@ class Pipeline:
         self.source_language = ""
         self.recognized = False
         self.prepared = False
+        self.source_signature = ""
+
+    def _source_signature(self) -> str:
+        info = self.path.stat()
+        settings_fields = (
+            "separator_model_path", "openai_base_url", "openai_asr_model",
+            "volc_asr_model", "volc_asr_punctuation", "volc_asr_normalize_numbers", "volc_asr_smooth",
+        )
+        options_fields = ("mode", "audio_stream", "subtitle_id", "subtitle_stream", "source_language", "asr_provider")
+        return _fingerprint({
+            "schema": 1,
+            "media": (str(self.path), info.st_size, info.st_mtime_ns),
+            "subtitles": self.subtitles,
+            "options": {key: self.options[key] for key in options_fields},
+            "settings": {key: self.config[key] for key in settings_fields},
+        })
+
+    def _restore_prepared(self, record: dict) -> bool:
+        duration, cues = record.get("duration"), record.get("cues")
+        language, recognized = record.get("language"), record.get("recognized")
+        if type(duration) is not int or not _valid_cues(cues, duration) or (
+            not isinstance(language, str) or type(recognized) is not bool
+        ):
+            return False
+        audio_required = self.options["mode"] != "subtitle"
+        files = {}
+        for field in ("dialogue", "background"):
+            name = record.get(field)
+            if name is None:
+                if audio_required:
+                    return False
+                continue
+            if not isinstance(name, str) or Path(name).name != name:
+                return False
+            path = (self.work / name).resolve()
+            if path.parent != self.work.resolve() or not path.is_file():
+                return False
+            files[field] = path
+        self.dialogue, self.background = files.get("dialogue"), files.get("background")
+        self.duration, self.source_cues = duration, cues
+        self.source_language, self.recognized = language, recognized
+        return True
 
     def prepare(self, cancel: Event, progress: Progress) -> None:
         if self.prepared:
             return
         self.work.mkdir(parents=True, exist_ok=True)
+        self.source_signature = self._source_signature()
+        checkpoint = self.work / "prepared.json"
+        if (record := _read_checkpoint(checkpoint, self.source_signature)) and self._restore_prepared(record):
+            self.prepared = True
+            progress("source", 0.36)
+            return
+        checkpoint.unlink(missing_ok=True)
         self.duration, tracks = media.probe_source(self.path)
         stream = self.options["audio_stream"]
         track = next((item for item in tracks if item["index"] == stream), None)
@@ -156,6 +241,13 @@ class Pipeline:
             progress("recognize", 0.22)
             self.source_cues = self._recognize(cancel, progress)
             self.recognized = True
+        check_cancel(cancel)
+        _write_checkpoint(
+            checkpoint, self.source_signature, cues=self.source_cues, duration=self.duration,
+            language=self.source_language, recognized=self.recognized,
+            dialogue=self.dialogue.name if self.dialogue else None,
+            background=self.background.name if self.background else None,
+        )
         self.prepared = True
 
     def _find_source_cues(self, cancel: Event) -> list[dict]:
@@ -271,6 +363,14 @@ class Pipeline:
         if self.source_language and same_language(self.source_language, target):
             return [dict(cue) for cue in self.source_cues]
         provider = self.options["llm_provider"]
+        settings_fields = ("openai_base_url", "openai_llm_model", "openai_llm_protocol") if provider == "openai" else (
+            "volc_llm_model", "volc_llm_protocol", "volc_llm_temperature",
+        )
+        signature = _fingerprint((self.source_signature, target, provider, [self.config[key] for key in settings_fields]))
+        checkpoint = self.work / f"translated-{target}.json"
+        if (record := _read_checkpoint(checkpoint, signature)) and _valid_cues(record.get("cues"), self.duration):
+            progress("translate", 0.55)
+            return record["cues"]
         require_translation_key(self.config, provider)
         translated = []
         progress("translate", 0.38)
@@ -279,6 +379,8 @@ class Pipeline:
             result = providers.translate(batch, target, provider, self.config, cancel)
             translated.extend(dict(cue, text=result[cue["id"]]) for cue in batch)
             progress("translate", 0.38 + 0.17 * len(translated) / len(self.source_cues))
+        check_cancel(cancel)
+        _write_checkpoint(checkpoint, signature, cues=translated)
         return translated
 
     def _synthesize(self, cues: list[dict], target: str, cancel: Event, progress: Progress) -> list[tuple[int, bytes]]:
@@ -290,27 +392,81 @@ class Pipeline:
             voices = config["volc_voices"]
             config["volc_voice"] = voices.get(target, voices.get(base_language(target), config["volc_voice"]))
         clips = []
-        for index, (source, cue) in enumerate(zip(self.source_cues, cues, strict=True), 1):
+        rendered = []
+        pending_audio: dict[int, tuple[bytes, dict]] = {}
+
+        def get_audio(index: int) -> tuple[bytes, dict]:
+            if index in pending_audio:
+                return pending_audio[index]
+            source, cue = self.source_cues[index], cues[index]
+            style = media.voice_style(self.dialogue, source["start_ms"], source["end_ms"], source["text"], cancel)
+            pending_audio[index] = generate(cue["text"], target, style, config, cancel), style
+            return pending_audio[index]
+
+        def fit(pcm: bytes, first: int, last: int) -> tuple[int, int, bytes] | None:
+            previous_end = rendered[-1]["end_ms"] if rendered else 0
+            next_start = cues[last + 1]["start_ms"] if last + 1 < len(cues) else self.duration
+            end = max(cues[position]["end_ms"] for position in range(first, last + 1))
+            return media.fit_dub_voice(pcm, cues[first]["start_ms"], end, previous_end, next_start, cancel)
+
+        index = 0
+        while index < len(cues):
             check_cancel(cancel)
-            start, end = cue["start_ms"], cue["end_ms"]
-            style = media.voice_style(self.dialogue, start, end, source["text"], cancel)
-            pcm = generate(cue["text"], target, style, config, cancel)
-            fitted = media.fit_voice(pcm, end - start, cancel)
+            cue = cues[index]
+            pcm, style = get_audio(index)
+            fitted = fit(pcm, index, index)
+            text = cue["text"]
+            last = index
+            llm = self.options["llm_provider"]
+            if fitted is None and config[_TRANSLATION_KEYS[llm]]:
+                shorter = providers.translate([dict(cue, shorten=True)], target, llm, config, cancel)[cue["id"]]
+                shortened_pcm = generate(shorter, target, style, config, cancel)
+                if len(shortened_pcm) < len(pcm):
+                    pcm, text = shortened_pcm, shorter
+                fitted = fit(pcm, index, index)
+
+            # Tight adjacent cues can share a playback slot rather than cutting a syllable.
+            joined = pcm
+            texts = [text]
+            group_last = index
+            for neighbor in range(index + 1, min(index + 3, len(cues))):
+                if fitted is not None:
+                    break
+                gap = cues[neighbor]["start_ms"] - cues[neighbor - 1]["end_ms"]
+                if gap > 900 or cues[neighbor]["end_ms"] - cue["start_ms"] > 10000:
+                    break
+                following, _ = get_audio(neighbor)
+                pause = max(0, min(gap, 100))
+                joined += bytes(pause * media.DUB_RATE * 2 // 1000) + following
+                texts.append(cues[neighbor]["text"])
+                group_last = neighbor
+                fitted = fit(joined, index, neighbor)
+                if fitted is not None:
+                    text = "\n".join(texts)
+                    last = neighbor
+            if fitted is None and group_last > index and config[_TRANSLATION_KEYS[llm]]:
+                group_end = max(cues[position]["end_ms"] for position in range(index, group_last + 1))
+                group = dict(cue, text="\n".join(texts), end_ms=group_end, shorten=True)
+                compact = providers.translate([group], target, llm, config, cancel)[cue["id"]]
+                compact_pcm = generate(compact, target, style, config, cancel)
+                fitted = fit(compact_pcm, index, group_last)
+                if fitted is not None:
+                    text, last = compact, group_last
             if fitted is None:
-                if not config[_TRANSLATION_KEYS[self.options["llm_provider"]]]:
-                    raise ValueError(
-                        f"Cue {cue['id']} at {start / 1000:.2f}s exceeds its available time. "
-                        "Configure the selected translation provider to shorten it automatically.",
-                    )
-                shorter = dict(cue, text=cue["text"], shorten=True)
-                new_text = providers.translate([shorter], target, self.options["llm_provider"], config, cancel)
-                cue["text"] = new_text[cue["id"]]
-                pcm = generate(cue["text"], target, style, config, cancel)
-                fitted = media.fit_voice(pcm, end - start, cancel)
-            if fitted is None:
-                raise ValueError(f"Cue {cue['id']} at {start / 1000:.2f}s exceeds its available time.")
-            clips.append((start, fitted))
+                start, end = cue["start_ms"], cue["end_ms"]
+                speech_ms = len(pcm) * 1000 // (2 * media.DUB_RATE)
+                raise ValueError(
+                    f"Cue {cue['id']} at {start / 1000:.2f}s exceeds its available time "
+                    f"({end - start} ms for {speech_ms} ms of speech)."
+                )
+            start, end, aligned_pcm = fitted
+            rendered.append(dict(cue, start_ms=start, end_ms=end, text=text))
+            clips.append((start, aligned_pcm))
+            for position in range(index, last + 1):
+                pending_audio.pop(position, None)
+            index = last + 1
             progress("synthesize", 0.56 + 0.36 * index / len(cues))
+        cues[:] = rendered
         return clips
 
     def _interpret(self, target: str, cancel: Event, progress: Progress) -> tuple[list[dict], list[tuple[int, bytes]]]:

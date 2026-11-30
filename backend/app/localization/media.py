@@ -424,6 +424,42 @@ def fit_voice(
     return pcm + bytes(target_bytes - len(pcm))
 
 
+def fit_dub_voice(
+    pcm: bytes, start_ms: int, end_ms: int, previous_end_ms: int, next_start_ms: int,
+    cancel: threading.Event | None,
+) -> tuple[int, int, bytes] | None:
+    """Fit a dub cue while preserving existing overlaps without extending them."""
+    _check_cancel(cancel)
+    if not pcm or len(pcm) % 2 or start_ms < 0 or end_ms <= start_ms:
+        return None
+
+    def fit(start: int, end: int) -> tuple[int, int, bytes] | None:
+        fitted = fit_voice(pcm, end - start, cancel)
+        return (start, end, fitted) if fitted is not None else None
+
+    if (fitted := fit(start_ms, end_ms)) is not None:
+        return fitted
+
+    borrow_ms = 500
+    earliest = min(start_ms, max(0, previous_end_ms, start_ms - borrow_ms))
+    latest = max(end_ms, min(next_start_ms, end_ms + borrow_ms))
+    natural_ms = math.ceil(len(pcm) * 1000 / (2 * DUB_RATE))
+    # Allow for atempo's frame-level rounding without borrowing the entire gap.
+    needed_ms = min(natural_ms, math.ceil(natural_ms / _MAX_TEMPO) + 20)
+    right = min(latest, max(end_ms + 1, start_ms + needed_ms))
+    if right > end_ms and (fitted := fit(start_ms, right)) is not None:
+        return fitted
+    if latest > right and (fitted := fit(start_ms, latest)) is not None:
+        return fitted
+
+    left = max(earliest, min(start_ms - 1, latest - needed_ms))
+    if left < start_ms and (fitted := fit(left, latest)) is not None:
+        return fitted
+    if earliest < left:
+        return fit(earliest, latest)
+    return None
+
+
 def _write_dub(
     path: Path, segments: list[tuple[int, bytes]], duration_ms: int,
     cancel: threading.Event | None,
