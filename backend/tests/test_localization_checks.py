@@ -117,6 +117,42 @@ def test_volc_synthesis_checks_saved_model_and_audible_pcm(client, monkeypatch):
     assert not failure["ok"] and "audible" in failure["detail"]
 
 
+def test_volc_voice_catalog_lists_official_presets_without_provider_credentials(client):
+    _save(client, volc_plan_api_key="")
+    response = client.get("/api/settings/localization/volc-voices")
+    assert response.status_code == 200, response.text
+    catalog = response.json()
+    assert catalog["resource_id"] == "seed-tts-2.0"
+    assert catalog["source_url"].startswith("https://docs.volcengine.com/")
+    voices = catalog["voices"]
+    assert len(voices) == len({voice["id"] for voice in voices}) == 266
+    assert all(
+        voice["name"] and voice["id"].endswith("_uranus_bigtts") and voice["languages"]
+        and set(voice.get("primary_languages", [])) <= set(voice["languages"])
+        for voice in voices
+    )
+    documented = {tag for voice in voices for tag in voice["languages"]}
+    assert {"zh" if tag == "zh-cn" else tag for tag in volcengine.VOLC_TTS_LANGUAGES.values()} == documented
+
+
+@pytest.mark.parametrize(("voice", "expected_language", "word"), [
+    ("ja_female_bv520_uranus_bigtts", "ja", "テスト"),
+    ("es_female_romina_uranus_bigtts", "es-es", "Hola"),
+    ("zh_female_vv_uranus_bigtts", "zh", "测试"),
+])
+def test_volc_synthesis_checks_the_saved_presets_native_language(client, monkeypatch, voice, expected_language, word):
+    _save(client, volc_plan_api_key="saved-plan-key", volc_voice=voice)
+
+    def synthesize(text, language, style, cfg, cancel):
+        assert language == expected_language and word in text and cfg["volc_voice"] == voice
+        return _AUDIBLE_PCM
+
+    monkeypatch.setattr(volcengine, "volc_tts", synthesize)
+    response = client.post(_ENDPOINT, json={"provider": "volc", "capability": "tts"})
+    assert response.json()["ok"] is True
+    assert f"in {expected_language}" in response.json()["detail"]
+
+
 def test_openai_custom_voice_check_uses_existing_consent_boundary(client, monkeypatch):
     _save(client, openai_api_key="saved-openai-key", openai_voice="voice_approved")
     calls = []

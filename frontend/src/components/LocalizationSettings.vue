@@ -2,6 +2,7 @@
 import { computed, nextTick, reactive, ref, useId, watch } from 'vue'
 import { api } from '../api.js'
 import { isZh as zh, t } from '../i18n.js'
+import VolcVoiceCatalog from './VolcVoiceCatalog.vue'
 
 const draft = defineModel({ type: Object, required: true })
 const props = defineProps({
@@ -17,6 +18,8 @@ const revealed = ref({})
 const testResults = reactive({})
 const customVoiceAuthorized = ref(false)
 const voiceError = computed(() => props.invalidField === 'volc_voices_text')
+const hasVolcVoiceCatalog = computed(() => ['seed-tts-2.0', 'doubao-seed-tts-2.0']
+  .includes(draft.value.volc_tts_model.trim().toLowerCase()))
 const temperatureError = computed(() => props.invalidField === 'volc_llm_temperature')
 const translationProtocols = [
   { value: 'chat_completions', label: 'Chat Completions API' },
@@ -142,6 +145,25 @@ function edit(field, value) {
   invalidateTestResults(field)
   draft.value = { ...draft.value, [field]: value }
   emit('edit', field)
+}
+
+function selectVolcVoice(voice, language) {
+  if (!language) {
+    if (draft.value.volc_voice !== voice) edit('volc_voice', voice)
+    return
+  }
+
+  const current = draft.value.volc_voices_text
+  const lines = current ? current.split(/\r?\n/) : []
+  const index = lines.findIndex(line => {
+    const separator = line.indexOf('=')
+    return separator >= 0 && line.slice(0, separator).trim().toLowerCase().replaceAll('_', '-') === language
+  })
+  const entry = `${language}=${voice}`
+  if (index >= 0) lines[index] = entry
+  else lines.push(entry)
+  const next = lines.join('\n')
+  if (next !== current) edit('volc_voices_text', next)
 }
 
 function editTemperature(input) {
@@ -367,13 +389,14 @@ watch(() => props.invalidField, async (field) => {
 
           <fieldset v-if="provider.key === 'volc'" class="min-w-0 space-y-3 border-t border-zinc-800 pt-2 sm:col-span-2">
             <legend class="pr-2 text-xs font-medium text-zinc-300">{{ zh ? '语音合成' : 'Speech synthesis' }}</legend>
-            <div class="min-w-0 space-y-1.5 sm:max-w-xs">
+            <div class="min-w-0 space-y-1.5 sm:max-w-md">
               <label :for="`${id}-volc-voice`" class="block text-xs text-zinc-400">{{ zh ? '默认合成音色 ID' : 'Default synthesis voice ID' }}</label>
               <input :id="`${id}-volc-voice`" name="volc_voice" type="text" :value="draft.volc_voice"
                 autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
                 @input="edit('volc_voice', $event.target.value)"
                 class="min-h-9 w-full min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 font-mono text-sm text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400" />
             </div>
+            <VolcVoiceCatalog v-if="hasVolcVoiceCatalog" :dirty="dirty" @select="selectVolcVoice" />
             <div class="grid gap-3 sm:grid-cols-3">
               <div v-for="scale in synthesisScales" :key="scale.key" class="min-w-0">
                 <div class="flex items-baseline justify-between gap-2 text-xs">

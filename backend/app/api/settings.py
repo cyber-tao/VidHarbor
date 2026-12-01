@@ -20,6 +20,7 @@ from ..config import (
 )
 from ..db import get_sessionmaker
 from ..localization.checks import Capability, Provider, check_model
+from ..localization.volcengine import volc_voice_catalog
 from ..models import AppSetting
 from ..downloader.encoders import detect_hevc_encoder
 from ..scheduler import register_all
@@ -72,6 +73,11 @@ class LocalizationCheck(BaseModel):
     provider: Provider
     capability: Capability
     clone_authorized: bool = False
+
+
+@router.get("/api/settings/localization/volc-voices")
+def read_volc_voices():
+    return volc_voice_catalog()
 
 
 @router.post("/api/settings/localization/test")

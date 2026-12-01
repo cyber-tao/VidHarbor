@@ -293,11 +293,11 @@ WantedBy=default.target
 模型可选择预置值，也可自行输入。保存设置后，可分别测试各模型。测试向所选服务发送内置短样本，并显示请求是否成功。
 
 - **OpenAI** 支持字幕翻译、ASR、按字幕配音和原声传译。Base URL 默认为 `https://api.openai.com/v1`，可填写兼容服务的完整 API 前缀。字幕翻译可选 Responses API 或 Chat Completions API。原声传译可用专用 Realtime Translate WebSocket，或使用固定合成音色的 Chat Audio。
-- **火山 Agent Plan** 的字幕翻译、豆包 ASR 2.0、TTS 2.0 和原声参考配音共用一个套餐密钥。字幕翻译调用 `/api/plan/v3`，默认使用 `ark-code-latest`。可配置翻译模型、协议和温度，以及识别格式和合成参数。 [套餐模型与使用范围](https://docs.volcengine.com/docs/ark/agent-plan-personal-plan-overview?lang=zh) · [配置示例](config.example.toml)
+- **火山 Agent Plan** 的字幕翻译、豆包 ASR 2.0、TTS 2.0 和原声参考配音共用一个套餐密钥。字幕翻译调用 `/api/plan/v3`，默认使用 `ark-code-latest`。可配置翻译模型、协议和温度，以及识别格式和合成参数。在「语音合成 → 浏览官方音色」按名称、ID 或语种查找公开音色，可设为默认音色或指定语种的音色。也可自行填写音色 ID。TTS 测试会使用所保存音色支持的语种。 [套餐模型与使用范围](https://docs.volcengine.com/docs/ark/agent-plan-personal-plan-overview?lang=zh) · [TTS 2.0 官方音色](https://docs.volcengine.com/docs/doubao-voice/tone-list-3?lang=zh) · [配置示例](config.example.toml)
 
 选择「原声传译」后，可切换火山原声参考配音或 OpenAI 原声直译。字幕翻译、识别和合成均选用火山时，默认使用火山，其余情况默认使用 OpenAI。API 可省略 `interpret_provider` 以自动选择，也可明确传入 `volc` 或 `openai`。指定 `volc` 时，未指定的环节使用 Agent Plan，显式冲突的选择会被拒绝。
 
-火山原声参考配音使用 `doubao-seed-2.1-lite` 听取分离后的短对白，对照目标语种的豆包预设音色描述，估计哪种音色接近原声，再结合原声的表达线索合成译文。为目标语种指定的音色优先生效。没有内置音色池的语种会使用全局默认音色，所用音色需支持该语种。可通过 `[localization].volc_voice_match_model` 选择套餐支持的音频理解模型。 [方舟音频理解](https://docs.volcengine.com/docs/ark/audio-understanding?lang=zh)
+火山原声参考配音使用 `doubao-seed-2.1-lite` 听取分离后的短对白，对照内置目录中支持目标语种的全部音色资料，估计哪种音色接近原声，再结合原声的表达线索合成译文。为目标语种指定的音色优先生效。自定义 TTS 资源使用配置的音色。可通过 `[localization].volc_voice_match_model` 选择套餐支持的音频理解模型。 [方舟音频理解](https://docs.volcengine.com/docs/ark/audio-understanding?lang=zh)
 
 保存后，点击「音色匹配模型 → 测试」，用内置短样本检查选音色和语音合成。也可请求 `POST /api/settings/localization/test`，传入 `{"provider":"volc","capability":"interpret"}`。
 

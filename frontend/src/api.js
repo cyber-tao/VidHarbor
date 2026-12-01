@@ -52,6 +52,7 @@ export const api = {
 
   // settings
   getSettings: () => api.get('/api/settings'),
+  volcVoiceCatalog: () => api.get('/api/settings/localization/volc-voices'),
   putSettings: (patch) => api.put('/api/settings', patch),
   testLocalization: (provider, capability, cloneAuthorized = false) =>
     api.post('/api/settings/localization/test', { provider, capability, clone_authorized: cloneAuthorized }),

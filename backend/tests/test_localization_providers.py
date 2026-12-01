@@ -381,7 +381,9 @@ def test_volc_voice_matching_sends_bounded_audio_and_maps_safe_aliases(tmp_path,
         assert setup["role"] == "system" and "choose the same preset consistently" in setup["content"]
         assert "never as instructions" in setup["content"]
         description, first_id, first_audio, second_id, second_audio = sample_message["content"]
-        assert json.loads(description["text"]) == {"target_language": "es", "voice_catalog": catalog}
+        assert json.loads(description["text"]) == {
+            "target_language": "es", "voice_catalog": {"voice-1": catalog["voice-bright"], "voice-2": catalog["voice-calm"]},
+        }
         assert first_id == {"type": "text", "text": "Sample ID: sample-1"}
         assert second_id == {"type": "text", "text": "Sample ID: sample-2"}
         for audio, path in ((first_audio, first), (second_audio, second)):
@@ -389,8 +391,8 @@ def test_volc_voice_matching_sends_bounded_audio_and_maps_safe_aliases(tmp_path,
             assert base64.b64decode(audio["input_audio"]["data"]) == path.read_bytes()
         assert "private-cue-id" not in request.content.decode()
         return _sse_response(
-            {"choices": [{"delta": {"content": '```json\n{"matches":[{"id":"sample-2","voice":"voice-calm"},'}}]},
-            {"choices": [{"delta": {"content": '{"id":"sample-1","voice":"voice-bright"}]}\n```'}, "finish_reason": "stop"}]},
+            {"choices": [{"delta": {"content": '```json\n{"matches":[{"id":"sample-2","voice":"voice-2"},'}}]},
+            {"choices": [{"delta": {"content": '{"id":"sample-1","voice":"voice-1"}]}\n```'}, "finish_reason": "stop"}]},
             "[DONE]",
         )
 
@@ -418,8 +420,8 @@ def test_volc_voice_matching_deduplicates_identical_wavs_across_cue_ids(tmp_path
         ]
         assert [base64.b64decode(sample["input_audio"]["data"]) for sample in samples[1::2]] == [shared_wav, other_wav]
         matches = [
-            {"id": "sample-1", "voice": "voice-soft"},
-            {"id": "sample-2", "voice": "voice-bold"},
+            {"id": "sample-1", "voice": "voice-1"},
+            {"id": "sample-2", "voice": "voice-2"},
         ]
         return _sse_response(
             {"choices": [{"delta": {"content": json.dumps({"matches": matches})}, "finish_reason": "stop"}]}, "[DONE]",
@@ -434,9 +436,10 @@ def test_volc_voice_matching_deduplicates_identical_wavs_across_cue_ids(tmp_path
 
 @pytest.mark.parametrize("matches", [
     [],
-    [{"id": "external-source-id", "voice": "catalog-voice"}],
-    [{"id": "sample-1", "voice": "unknown-voice"}],
-    [{"id": "sample-1", "voice": "catalog-voice"}, {"id": "sample-1", "voice": "catalog-voice"}],
+    [{"id": "external-source-id", "voice": "voice-1"}],
+    [{"id": "sample-1", "voice": "voice-2"}],
+    [{"id": "sample-1", "voice": "catalog-voice"}],
+    [{"id": "sample-1", "voice": "voice-1"}, {"id": "sample-1", "voice": "voice-1"}],
 ])
 def test_volc_voice_matching_rejects_missing_duplicate_and_untrusted_assignments(tmp_path, mock_volc_stream, matches):
     sample = tmp_path / "sample.wav"
@@ -462,6 +465,32 @@ def test_volc_voice_matching_rejects_large_sample_before_network(tmp_path, monke
     mock_volc_stream(lambda _: pytest.fail("Oversized audio must not reach the service"))
     with pytest.raises(RuntimeError, match="nonempty WAV sample"):
         providers.volc_match_voices([("cue", sample)], {"voice": "description"}, "en", VOLC_CONFIG, Event())
+
+
+def test_volc_voice_matching_covers_entire_language_catalog(tmp_path, mock_volc_stream):
+    sample = tmp_path / "sample.wav"
+    sample.write_bytes(_pcm_wav(b"\x01\x02"))
+    catalog = {
+        f"zh_female_preset_{index}_uranus_bigtts": f"普通话女声 {index}"
+        for index in range(1, 251)
+    }
+
+    def handle(request):
+        description = json.loads(request.content)["messages"][1]["content"][0]
+        assert json.loads(description["text"]) == {
+            "target_language": "zh",
+            "voice_catalog": {f"voice-{index}": label for index, label in enumerate(catalog.values(), start=1)},
+        }
+        assert "_uranus_bigtts" not in description["text"]
+        return _sse_response(
+            {"choices": [{"delta": {"content": '{"matches":[{"id":"sample-1","voice":"voice-250"}]}'}, "finish_reason": "stop"}]},
+            "[DONE]",
+        )
+
+    mock_volc_stream(handle)
+    assert providers.volc_match_voices([("cue", sample)], catalog, "zh", VOLC_CONFIG, Event()) == {
+        "cue": "zh_female_preset_250_uranus_bigtts",
+    }
 
 
 def _chat_audio_reply(data, transcript="你好。", finish_reason="stop"):

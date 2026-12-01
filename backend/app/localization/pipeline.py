@@ -443,9 +443,8 @@ class Pipeline:
         service = self.options["tts_provider"]
         generate = providers.openai_tts if service == "openai" else volcengine.volc_tts
         config = self.config.copy()
-        if service == "volc":
-            voice_overrides = config["volc_voices"]
-            config["volc_voice"] = voice_overrides.get(target, voice_overrides.get(base_language(target), config["volc_voice"]))
+        if service == "volc" and voices is None:
+            config["volc_voice"] = volcengine.volc_voice_override(target, config) or config["volc_voice"]
         clips = []
         rendered = []
         pending_audio: dict[int, tuple[bytes, dict]] = {}

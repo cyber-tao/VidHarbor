@@ -43,17 +43,24 @@ def test_voice_candidates_keep_explicit_language_choices_ahead_of_presets():
     }
 
 
-@pytest.mark.parametrize("language", ["es-ES", "pt", "da"])
+@pytest.mark.parametrize("language", ["az", "eo"])
 def test_voice_candidates_use_one_configured_fallback_without_a_verified_pool(language):
     cfg = {"volc_voice": "chosen-default", "volc_voices": {"es-mx": "mexican-custom", "pt-br": "brazilian-custom"}}
     assert set(volcengine.volc_voice_candidates(language, cfg)) == {"chosen-default"}
 
 
-def test_voice_candidates_use_curated_voices_for_the_standard_tts_resource_id():
+def test_voice_candidates_use_the_public_catalog_for_the_standard_tts_resource_id():
     standard = volcengine.volc_voice_candidates("en", {"volc_tts_model": "seed-tts-2.0"})
     marketing = volcengine.volc_voice_candidates("en", {"volc_tts_model": "doubao-seed-tts-2.0"})
     assert standard == marketing
     assert "en_male_jamie_uranus_bigtts" in standard
+
+
+def test_mandarin_matching_receives_every_documented_mandarin_voice():
+    catalog = volcengine.volc_voice_catalog()
+    expected = {voice["id"] for voice in catalog["voices"] if "zh" in voice["languages"]}
+    assert len(expected) > 80
+    assert set(volcengine.volc_voice_candidates("zh", {})) == expected
 
 
 def test_voice_candidates_use_configured_voices_with_a_custom_tts_resource():

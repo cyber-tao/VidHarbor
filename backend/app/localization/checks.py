@@ -19,6 +19,39 @@ Capability = Literal["llm", "asr", "tts", "interpret"]
 _SPEECH_SAMPLE = Path(__file__).with_name("fixtures") / "check-en.wav"
 _SPEECH_TEXT = "Hello, this is a speech test."
 _SPEECH_WORDS = {"hello", "speech", "test"}
+_TTS_TEST_TEXT = {
+    "zh": "你好，这是一次语音测试。",
+    "en": _SPEECH_TEXT,
+    "ja": "こんにちは。音声のテストです。",
+    "ko": "안녕하세요. 음성 테스트입니다.",
+    "fr": "Bonjour, ceci est un test vocal.",
+    "de": "Hallo, dies ist ein Sprachtest.",
+    "es-mx": "Hola, esta es una prueba de voz.",
+    "es-es": "Hola, esta es una prueba de voz.",
+    "pt": "Olá, este é um teste de voz.",
+    "pt-br": "Olá, este é um teste de voz.",
+    "it": "Ciao, questa è una prova vocale.",
+    "id": "Halo, ini adalah tes suara.",
+    "ru": "Здравствуйте, это проверка голоса.",
+    "vi": "Xin chào, đây là bài kiểm tra giọng nói.",
+    "th": "สวัสดี นี่คือการทดสอบเสียง",
+    "fil": "Kumusta, ito ay isang pagsubok sa boses.",
+    "ms": "Helo, ini ujian suara.",
+    "ar": "مرحبًا، هذا اختبار للصوت.",
+    "pl": "Dzień dobry, to jest próba głosu.",
+    "tr": "Merhaba, bu bir ses testidir.",
+    "sv": "Hej, det här är ett rösttest.",
+    "nl": "Hallo, dit is een stemtest.",
+    "no": "Hei, dette er en stemmetest.",
+    "uk": "Вітаю, це перевірка голосу.",
+    "fi": "Hei, tämä on äänitesti.",
+    "da": "Hej, dette er en stemmeprøve.",
+    "cs": "Dobrý den, toto je zkouška hlasu.",
+    "hu": "Üdvözlöm, ez egy hangpróba.",
+    "el": "Γεια σας, αυτή είναι μια δοκιμή φωνής.",
+    "ro": "Bună ziua, acesta este un test de voce.",
+    "hi": "नमस्ते, यह आवाज़ की जाँच है।",
+}
 _HAN_CHARACTER = re.compile(r"[\u3400-\u9fff]")
 _HTTP_STATUS = re.compile(r"\bHTTP\s+([345][0-9]{2})\b", re.IGNORECASE)
 _SERVICE_CODE = re.compile(r"\berror code\s+([0-9]{1,10})\b", re.IGNORECASE)
@@ -98,14 +131,22 @@ def _audible_pcm_duration_ms(pcm: bytes) -> int:
 
 
 def _check_tts(provider: Provider, settings: dict, cancel: Event) -> tuple[bool, str]:
+    language = "en"
     if provider == "volc":
-        settings["volc_voice"] = settings["volc_voices"].get("en", settings["volc_voice"])
+        voice = volcengine.volc_default_voice(settings)
+        languages = volcengine.volc_voice_languages(voice, settings)
+        language = "zh" if voice.startswith("zh_") and "zh" in languages else next(
+            (tag for tag in languages if tag in _TTS_TEST_TEXT), "en",
+        )
+        if not languages and (override := volcengine.volc_voice_override(language, settings)):
+            voice = override
+        settings["volc_voice"] = voice
     synthesize = providers.openai_tts if provider == "openai" else volcengine.volc_tts
-    pcm = synthesize(_SPEECH_TEXT, "en", {}, settings, cancel)
+    pcm = synthesize(_TTS_TEST_TEXT[language], language, {}, settings, cancel)
     duration_ms = _audible_pcm_duration_ms(pcm)
     if not duration_ms:
         return False, "Synthesis did not return a short, audible PCM audio sample."
-    return True, f"Generated an audible 24 kHz PCM sample ({duration_ms} ms)."
+    return True, f"Generated an audible 24 kHz PCM sample in {language} ({duration_ms} ms)."
 
 
 def _check_interpret(provider: Provider, settings: dict, cancel: Event) -> tuple[bool, str]:
