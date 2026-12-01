@@ -686,7 +686,7 @@ def test_agent_plan_alone_transcribes_and_dubs_the_source_language(
         assert text == "Same language" and language == "en"
         assert settings["volc_plan_api_key"] == "test-volc"
         assert settings["volc_tts_speed"] == 1.3
-        return pcm * (4 if oversize else 1)
+        return pcm * (8 if oversize else 1)
 
     def unexpected_translate(*args, **kwargs):
         raise AssertionError("This same-language job has no OpenAI access")
@@ -812,6 +812,41 @@ def test_dubbing_joins_a_short_cue_with_its_neighbor_without_cutting_speech(monk
     assert len(clips) == 1 and clips[0][0] == 0
     assert clips[0][1].startswith(sample + sample)
     assert len(pipeline.source_cues) == 2
+
+
+def test_tight_cross_speaker_cue_uses_bounded_tempo_without_borrowing_occupied_audio(monkeypatch, tmp_path):
+    from app.config import Settings
+
+    pipeline = Pipeline(Settings(), tmp_path / "source.mp4", [], {
+        "mode": "interpret", "tts_provider": "volc", "llm_provider": "volc",
+    }, tmp_path)
+    pipeline.dialogue = tmp_path / "dialogue.wav"
+    pipeline.duration = 121000
+    pipeline.config["volc_plan_api_key"] = "test-plan"
+    cues = [
+        {"id": "56", "start_ms": 40420, "end_ms": 44100, "text": "Previous"},
+        {"id": "57", "start_ms": 44220, "end_ms": 45380, "text": "Tight"},
+        {"id": "58", "start_ms": 45460, "end_ms": 46980, "text": "Following"},
+    ]
+    pipeline.source_cues = [dict(cue) for cue in cues]
+    voices = {"56": "voice-a", "57": "voice-b", "58": "voice-a"}
+    requests = []
+
+    def generate(text, target, style, config, cancel):
+        requests.append((text, config["volc_voice"]))
+        length = round(media.DUB_RATE * (2.216 if text == "Tight" else 0.5))
+        return (4000 * np.sin(2 * np.pi * 440 * np.arange(length) / media.DUB_RATE)).astype("<i2").tobytes()
+
+    monkeypatch.setattr(media, "voice_style", lambda *args: {})
+    monkeypatch.setattr(volcengine, "volc_tts", generate)
+    monkeypatch.setattr(providers, "translate", lambda cues, *args: {cue["id"]: cue["text"] for cue in cues})
+    clips = pipeline._synthesize(cues, "zh", Event(), lambda *args, **kwargs: None, voices=voices)
+    assert requests == [("Previous", "voice-a"), ("Tight", "voice-b"), ("Following", "voice-a")]
+    assert [cue["id"] for cue in cues] == ["56", "57", "58"]
+    assert len(clips) == 3
+    assert 44100 <= cues[1]["start_ms"] <= 44220
+    assert 45380 <= cues[1]["end_ms"] <= 45460
+    assert clips[1][0] == cues[1]["start_ms"]
 
 
 def test_retry_after_synthesis_failure_reuses_recognition_and_translation(

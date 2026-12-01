@@ -11,6 +11,7 @@ import threading
 import time
 import wave
 from collections.abc import Callable
+from contextlib import ExitStack
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -21,8 +22,8 @@ from ..downloader.ytdlp import DownloadCancelled
 
 SOURCE_RATE = 44_100
 DUB_RATE = 24_000
-_DEFAULT_MAX_TEMPO = 1.25
-_MAX_TEMPO = 1.75
+DEFAULT_DUB_TEMPO = 1.25
+MAX_DUB_TEMPO = 1.75
 _DEFAULT_MAX_GAP_MS = 500
 _MAX_GAP_MS = 1500
 _MRX_BYTES = 31_287_081
@@ -46,17 +47,22 @@ def _capture(
 ) -> tuple[bytes, str]:
     _check_cancel(cancel)
     deadline = time.monotonic() + timeout
-    with subprocess.Popen(
-        command, cwd=cwd, stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    ) as process:
+    with ExitStack() as resources:
+        stdin = subprocess.DEVNULL
+        if input_data is not None:
+            # Repeated communicate timeouts must not leave partially written pipe input pending.
+            stdin = resources.enter_context(tempfile.TemporaryFile())
+            stdin.write(input_data)
+            stdin.seek(0)
+        process = resources.enter_context(subprocess.Popen(
+            command, cwd=cwd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ))
         try:
             while True:
                 try:
-                    output, diagnostics = process.communicate(input=input_data, timeout=0.2)
+                    output, diagnostics = process.communicate(timeout=0.2)
                     break
                 except subprocess.TimeoutExpired:
-                    input_data = None
                     _check_cancel(cancel)
                     if time.monotonic() >= deadline:
                         raise RuntimeError(f"{command[0]} timed out")
@@ -432,12 +438,40 @@ def voice_style(
     }
 
 
+def trim_voice_edges(pcm: bytes) -> bytes:
+    """Trim clearly silent PCM16 edges while retaining speech and interior pauses."""
+    block_samples = DUB_RATE * 5 // 1000
+    padding_samples = DUB_RATE * 20 // 1000
+    if len(pcm) % 2 or len(pcm) // 2 <= 2 * padding_samples + block_samples:
+        return pcm
+
+    import numpy as np
+
+    samples = np.frombuffer(pcm, dtype="<i2")
+
+    def quiet(block: np.ndarray) -> bool:
+        # Check both peak and RMS so quiet transients are retained.
+        return block.min() >= -64 and block.max() <= 64 and float(np.mean(block * block)) <= 16**2
+
+    start, end = 0, len(samples)
+    while start < end and quiet(samples[start:start + block_samples]):
+        start += block_samples
+    if start >= end:
+        return pcm
+    while end > start and quiet(samples[max(start, end - block_samples):end]):
+        end = max(start, end - block_samples)
+
+    start = max(0, start - padding_samples)
+    end = min(len(samples), end + padding_samples)
+    return pcm[start * 2:end * 2]
+
+
 def fit_voice(
     pcm: bytes, duration_ms: int, cancel: threading.Event | None,
-    *, max_tempo: float = _DEFAULT_MAX_TEMPO,
+    *, max_tempo: float = DEFAULT_DUB_TEMPO,
 ) -> bytes | None:
     _check_cancel(cancel)
-    if not 1 <= max_tempo <= _MAX_TEMPO:
+    if not 1 <= max_tempo <= MAX_DUB_TEMPO:
         raise ValueError("Maximum voice tempo must be between 1.0 and 1.75.")
     if not pcm or len(pcm) % 2 or duration_ms <= 0:
         return None
@@ -458,7 +492,7 @@ def fit_voice(
 
 def fit_dub_voice(
     pcm: bytes, start_ms: int, end_ms: int, previous_end_ms: int, next_start_ms: int,
-    cancel: threading.Event | None, *, max_tempo: float = _DEFAULT_MAX_TEMPO,
+    cancel: threading.Event | None, *, max_tempo: float = DEFAULT_DUB_TEMPO,
     max_gap_ms: int = _DEFAULT_MAX_GAP_MS,
 ) -> tuple[int, int, bytes] | None:
     """Fit a dub cue, borrowing at most max_gap_ms of free space on each side."""

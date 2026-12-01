@@ -1,6 +1,7 @@
 import math
 import shutil
 import subprocess
+import sys
 import threading
 import wave
 from pathlib import Path
@@ -28,6 +29,16 @@ def _write_wave(path, samples, rate):
         channels = 1 if samples.ndim == 1 else samples.shape[1]
         audio.setparams((channels, 2, rate, len(samples), "NONE", "not compressed"))
         audio.writeframes(samples.astype("<i2").tobytes())
+
+
+def test_capture_completes_when_child_reads_large_input_after_poll_timeout():
+    payload = b"audio" * 64_000
+    command = [
+        sys.executable, "-c",
+        "import sys,time; time.sleep(0.4); sys.stdout.buffer.write(sys.stdin.buffer.read())",
+    ]
+    output, _ = media._capture(command, None, input_data=payload, timeout=5)
+    assert output == payload
 
 
 def test_separation_reports_audio_seconds_written_by_the_child(tmp_path, monkeypatch):
@@ -71,6 +82,36 @@ def test_speech_windows_keep_time_and_ignore_silence(tmp_path):
 
     _write_wave(source, np.zeros_like(samples), rate)
     assert media.speech_windows(source, 2000, None) == []
+
+
+def test_trim_voice_edges_removes_quiet_edges_and_preserves_internal_pauses():
+    rate = media.DUB_RATE
+    speech = _tone(rate, 0.12, 440).tobytes()
+    pause = bytes(2 * rate // 10)
+    quiet = np.full(rate // 10, 8, dtype="<i2").tobytes()
+    center = speech + pause + speech
+    padding = quiet[:2 * rate // 50]
+    assert media.trim_voice_edges(quiet + center + quiet) == padding + center + padding
+
+
+@pytest.mark.parametrize("samples", [
+    [90] + [0] * (media.DUB_RATE // 200 - 1),
+    [32] * (media.DUB_RATE // 200),
+])
+def test_trim_voice_edges_preserves_low_level_speech_peaks_and_rms(samples):
+    rate = media.DUB_RATE
+    quiet = bytes(2 * rate // 10)
+    sample = np.array(samples, dtype="<i2").tobytes()
+    padding = quiet[:2 * rate // 50]
+    assert media.trim_voice_edges(quiet + sample + quiet) == padding + sample + padding
+
+
+@pytest.mark.parametrize("pcm", [
+    b"", b"invalid", bytes(2 * media.DUB_RATE // 10 + 2),
+    bytes(2 * media.DUB_RATE // 100) + _tone(media.DUB_RATE, 0.005, 440).tobytes(),
+])
+def test_trim_voice_edges_leaves_invalid_silent_or_short_audio_unchanged(pcm):
+    assert media.trim_voice_edges(pcm) == pcm
 
 
 @_NEEDS_FFMPEG

@@ -52,7 +52,8 @@ _TRANSLATION_INSTRUCTIONS = (
     "cues as context, but preserve one translation per ID without merging, omitting or adding "
     "cues. Keep the translation concise enough for its time slot. When shorten is true, "
     "rewrite the supplied text substantially more briefly in the target language for dubbing. "
-    "Keep the key meaning. Do not add explanations."
+    "Use end_ms minus start_ms as the spoken time budget. For very short turns, keep just "
+    "the essential wording and omit filler. Keep the key meaning. Do not add explanations."
 )
 _PLAN_JSON_INSTRUCTIONS = (
     ' Return a JSON object shaped like {"translations":[{"id":"cue-id","text":"translated text"}]}. '
