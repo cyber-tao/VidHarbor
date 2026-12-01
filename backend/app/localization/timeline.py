@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 
 _STAMP = r"(?:\d{1,3}:)?\d{2}:\d{2}[,.]\d{3}"
 _RANGE = re.compile(rf"^\s*({_STAMP})\s+-->\s+({_STAMP})(?:\s.*)?$")
@@ -77,6 +78,32 @@ def order_cues(cues: list[dict]) -> list[dict]:
             seen.add(key)
             ordered.append(dict(cue, id=str(len(ordered) + 1)))
     return ordered
+
+
+def has_repeated_micro_cues(cues: list[dict]) -> bool:
+    """Detect a run of repeated, implausibly short phrases in time-ordered ASR cues."""
+    previous_key = None
+    previous_end = 0
+    repeated = 0
+    for cue in cues:
+        start, end, text = cue.get("start_ms"), cue.get("end_ms"), cue.get("text")
+        if type(start) is not int or type(end) is not int or not isinstance(text, str) or not 0 < end - start <= 250:
+            repeated = 0
+            continue
+        normalized = "".join(character for character in unicodedata.normalize("NFKC", text).casefold()
+                             if character.isalnum())
+        if sum(character.isalpha() for character in normalized) < 5:
+            repeated = 0
+            continue
+        key = (cue.get("speaker"), normalized)
+        if key == previous_key and 0 <= start - previous_end <= 60:
+            repeated += 1
+        else:
+            repeated = 1
+        if repeated >= 8:
+            return True
+        previous_key, previous_end = key, end
+    return False
 
 
 def _timestamp(ms: int, separator: str) -> str:

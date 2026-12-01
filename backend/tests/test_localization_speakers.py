@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import wave
 from threading import Event
 
@@ -74,6 +75,50 @@ def test_existing_subtitle_text_and_timing_survive_asr_alignment():
         dict(subtitles[0], speaker="a", speaker_sample=(200, 1700)), subtitles[1],
         dict(subtitles[2], speaker="b", speaker_sample=(4100, 4950)),
     ]
+
+
+def test_repeated_cached_asr_reuses_separated_audio_and_invalidates_translation(monkeypatch, tmp_path):
+    pipeline = _pipeline(tmp_path)
+    pipeline.options.update(audio_stream=None, source_language="auto")
+    dialogue, background = tmp_path / "dialogue.wav", tmp_path / "background.wav"
+    for path in (dialogue, background):
+        path.touch()
+    bad = order_cues([_cue(i * 160, (i + 1) * 160, "0", "Same phrase.") for i in range(9)])
+    (tmp_path / "prepared.json").write_text(json.dumps({
+        "signature": "active", "cues": bad, "duration": 121_000, "language": "en", "recognized": True,
+        "dialogue": dialogue.name, "background": background.name,
+    }), encoding="utf-8")
+    translated = tmp_path / "translated-zh.json"
+    translated.write_text("old transcription translations", encoding="utf-8")
+    corrected = order_cues([_cue(0, 1200, "0", "First speaker"), _cue(1300, 2000, "1", "Second speaker")])
+
+    monkeypatch.setattr(pipeline, "_source_signature", lambda: "active")
+    monkeypatch.setattr(pipeline, "_find_source_cues", lambda cancel: [])
+    monkeypatch.setattr(pipeline, "_recognize", lambda *args: corrected)
+    monkeypatch.setattr(media, "probe_source", lambda path: (121_000, [{"index": 1, "lang": "eng", "default": True}]))
+    monkeypatch.setattr(media, "extract_audio", lambda *args: (_ for _ in ()).throw(
+        AssertionError("Separated audio should still be reusable"),
+    ))
+
+    pipeline.prepare(Event(), lambda *args, **kwargs: None)
+    assert pipeline.source_cues == corrected and pipeline.recognized
+    assert pipeline.dialogue == dialogue and pipeline.background == background
+    assert not translated.exists()
+    assert json.loads((tmp_path / "prepared.json").read_text(encoding="utf-8"))["cues"] == corrected
+
+
+def test_continuous_recognition_retries_duplicate_micro_cues(monkeypatch, tmp_path):
+    pipeline = _pipeline(tmp_path)
+    bad = [_cue(i * 160, (i + 1) * 160, "0", "Same phrase.") for i in range(10)]
+    corrected = [_cue(0, 1200, "0", "First speaker"), _cue(1300, 2000, "1", "Second speaker")]
+    outcomes = iter([bad, corrected])
+    events = []
+
+    monkeypatch.setattr(media, "cut_audio", lambda *args: None)
+    monkeypatch.setattr(volcengine, "volc_asr", lambda *args, **kwargs: (next(outcomes), "en"))
+    cues = pipeline._recognize(Event(), lambda stage, fraction, **detail: events.append(detail["phase"]))
+    assert cues == order_cues(corrected)
+    assert events == ["uploading_audio", "retrying_recognition"]
 
 
 def test_long_asr_utterance_is_split_at_verified_local_speaker_changes(monkeypatch, tmp_path):

@@ -19,7 +19,9 @@ from ..downloader.postprocess import _run_ffmpeg, run_ffprobe
 from ..downloader.ytdlp import DownloadCancelled
 from . import media, providers, speaker_diarization, volcengine
 from .speaker_alignment import align_timed_cues, reconcile_speaker_turns
-from .timeline import base_language, format_subtitles, language_tag, order_cues, parse_subtitles, same_language
+from .timeline import (
+    base_language, format_subtitles, has_repeated_micro_cues, language_tag, order_cues, parse_subtitles, same_language,
+)
 
 _TEXT_SUBTITLES = {"ass", "mov_text", "srt", "ssa", "subrip", "text", "webvtt"}
 _TRANSLATION_BATCH = 40
@@ -311,9 +313,15 @@ class Pipeline:
         self.source_signature = self._source_signature()
         checkpoint = self.work / "prepared.json"
         if (record := _read_checkpoint(checkpoint, self.source_signature)) and self._restore_prepared(record):
-            self.prepared = True
-            self._report_prepared(progress, reused=True)
-            return
+            if not (self._use_volc_speakers() and self.recognized and has_repeated_micro_cues(self.source_cues)):
+                self.prepared = True
+                self._report_prepared(progress, reused=True)
+                return
+            # Keep the separated audio, but discard translations of the corrupt transcript.
+            check_cancel(cancel)
+            for stale in self.work.glob("translated-*.json"):
+                stale.unlink(missing_ok=True)
+            log.info("Refreshing cached ASR with repeated short captions.")
         checkpoint.unlink(missing_ok=True)
         self.duration, tracks = media.probe_source(self.path)
         stream = self.options["audio_stream"]
@@ -330,6 +338,7 @@ class Pipeline:
         progress("source", 0.06)
         self.source_cues = self._find_source_cues(cancel)
         self.recognized = False
+        self.speaker_method = None
         if not self.source_cues or self.options["mode"] != "subtitle":
             if track is None:
                 raise ValueError("This video has no audio track.")
@@ -494,10 +503,17 @@ class Pipeline:
 
             report_upload(0)
             media.cut_audio(self.dialogue, 0, self.duration, clip, 16000, cancel)
-            fragments, detected = volcengine.volc_asr(
-                clip, language or "auto", self.config, cancel, diarize=True, on_progress=report_upload,
-            )
-            cues = order_cues(_bounded_fragments(fragments, 0, self.duration))
+            for attempt in range(2):
+                fragments, detected = volcengine.volc_asr(
+                    clip, language or "auto", self.config, cancel, diarize=True, on_progress=report_upload,
+                )
+                cues = order_cues(_bounded_fragments(fragments, 0, self.duration))
+                if not has_repeated_micro_cues(cues):
+                    break
+                if attempt:
+                    raise RuntimeError("Volcengine ASR repeatedly returned duplicate captions in very short intervals.")
+                log.warning("Retrying Volcengine ASR after it returned repeated short captions.")
+                progress("recognize", 0.35, phase="retrying_recognition", current=0, total=total, unit="seconds")
             if not cues:
                 raise ValueError("No intelligible dialogue was found in the source audio.")
             if not language and detected and detected != "auto":
