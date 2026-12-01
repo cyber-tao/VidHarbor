@@ -50,11 +50,98 @@ VOLC_TTS_LANGUAGES = {
     "uk": "uk", "fi": "fi", "da": "da", "cs": "cs", "hu": "hu", "el": "el",
     "ro": "ro", "hi": "hi",
 }
+# Built-in voices from the official seed-tts-2.0 catalog:
+# https://docs.volcengine.com/docs/6561/1257544?lang=zh
+_TTS_VOICES = {
+    "zh-cn": {
+        _DEFAULT_VOICE: "Vivi · general-purpose Mandarin female voice",
+        "zh_female_wenroushunv_uranus_bigtts": "温柔淑女 · soft, gentle Mandarin female voice",
+        "zh_male_m191_uranus_bigtts": "云舟 · general-purpose Mandarin male voice",
+        "zh_male_cixingjieshuonan_uranus_bigtts": "磁性解说男声 · resonant Mandarin male narration",
+    },
+    "en": {
+        "en_female_jane_uranus_bigtts": "Jane · American English female dubbing",
+        "en_female_authoritative-informative_uranus_bigtts": "Margaret · informative American English female narration",
+        "en_male_jamie_uranus_bigtts": "Jamie · American English male narration and dialogue",
+        "en_male_deep-voice_uranus_bigtts": "Orion · low-register American English male voice",
+    },
+    "ja": {
+        "ja_female_bv520_uranus_bigtts": "Poppy · Japanese female dubbing and character delivery",
+        "ja_female_bv522_uranus_bigtts": "Hana · general-purpose Japanese female voice",
+        "ja_male_bv524_uranus_bigtts": "Ken · general-purpose Japanese male voice for dubbing",
+    },
+    "ko": {
+        "ko_female_bv546_uranus_bigtts": "Momo · Korean female dubbing and character delivery",
+        "ko_male_bv545_uranus_bigtts": "Jay · general-purpose Korean male voice for dubbing",
+    },
+    "fr": {
+        "fr_female_fr_bv078_uranus_bigtts": "Simone · general-purpose French female voice for dubbing",
+        "fr_male_fr_m29_uranus_bigtts": "Maurice · French male narration and dubbing",
+    },
+    "de": {
+        "de_female_bv081_uranus_bigtts": "Stella · German female instructional and service voice",
+        "de_male_sven_uranus_bigtts": "Sven · general-purpose German male voice for one-way synthesis",
+    },
+    "es-mx": {
+        "mx_female_bv166emotion_uranus_bigtts": "Rosa · expressive Mexican Spanish female dubbing",
+        "mx_male_bv165dialogue_uranus_bigtts": "Diego · Mexican Spanish male dialogue",
+        "mx_male_bv165narrator_uranus_bigtts": "Marcos · Mexican Spanish male narration",
+    },
+    "pt-br": {
+        "pt_female_bv173dialogue_uranus_bigtts": "Elena · Brazilian Portuguese female dialogue",
+        "pt_male_bv172dialogue_uranus_bigtts": "Walter · Brazilian Portuguese male dialogue",
+    },
+    "id": {
+        "id_female_bv161_uranus_bigtts": "Clara · general-purpose Indonesian female voice for dubbing",
+        "id_male_bv160_uranus_bigtts": "Rocco · general-purpose Indonesian male voice for dubbing",
+    },
+    "ru": {
+        "ru_female_af07_uranus_bigtts": "Amelia · Russian female narration and dubbing",
+        "ru_male_pavel_uranus_bigtts": "Pavel · general-purpose Russian male voice for dubbing",
+    },
+    "ar": {
+        "ar_female_fatma_uranus_bigtts": "Fatma · expressive Arabic female character voice",
+        "ar_male_youssef_uranus_bigtts": "Youssef · Arabic male narration",
+    },
+    "ms": {
+        "ms_female_qis_uranus_bigtts": "Qis · general-purpose Malay female voice",
+        "ms_male_hazeem_uranus_bigtts": "Hazeem · general-purpose Malay male voice",
+    },
+    "th": {
+        "th_female_elle_uranus_bigtts": "Elle · general-purpose Thai female voice",
+        "th_male_angpao_uranus_bigtts": "Angpao · general-purpose Thai male voice",
+    },
+    "fil": {
+        "tl_female_annika_uranus_bigtts": "Annika · Filipino female voice for dubbing",
+        "tl_male_ed_uranus_bigtts": "Ed · Filipino male voice for dubbing",
+    },
+    "vi": {
+        "vi_female_ling_uranus_bigtts": "Ling · Vietnamese female voice for dubbing",
+        "vi_male_wumg_uranus_bigtts": "Wumg · Vietnamese male conversational voice",
+    },
+}
 
 
 def _language_code(language: str, codes: dict[str, str]) -> str:
     code = language.strip().lower().replace("_", "-")
     return codes.get(code) or codes.get(code.split("-", 1)[0], "")
+
+
+def volc_voice_candidates(language: str, cfg: dict) -> dict[str, str]:
+    """Return the official built-in candidates or the configured single voice."""
+    code = language.strip().lower().replace("_", "-")
+    locale = _language_code(code, VOLC_TTS_LANGUAGES)
+    overrides = cfg.get("volc_voices") or {}
+    for key in (code, locale, code.split("-", 1)[0]):
+        if override := str(overrides.get(key) or "").strip():
+            return {override: "Configured voice for this language"}
+    if (
+        locale in _TTS_VOICES
+        and _resource_id(cfg, "volc_tts_model", VOLC_TTS_MODEL) == _PLAN_RESOURCE_IDS[VOLC_TTS_MODEL]
+    ):
+        return dict(_TTS_VOICES[locale])
+    voice = str(cfg.get("volc_voice") or "").strip() or _DEFAULT_VOICE
+    return {voice: "Configured default voice"}
 
 
 def _check_cancel(cancel: Event) -> None:

@@ -108,10 +108,19 @@ def _check_tts(provider: Provider, settings: dict, cancel: Event) -> tuple[bool,
     return True, f"Generated an audible 24 kHz PCM sample ({duration_ms} ms)."
 
 
-def _check_interpret(_provider: Provider, settings: dict, cancel: Event) -> tuple[bool, str]:
+def _check_interpret(provider: Provider, settings: dict, cancel: Event) -> tuple[bool, str]:
     duration_ms = _sample_duration_ms()
     if not duration_ms:
         return False, "The built-in speech translation audio sample is unavailable."
+    if provider == "volc":
+        candidates = volcengine.volc_voice_candidates("zh", settings)
+        matches = providers.volc_match_voices([("sample", _SPEECH_SAMPLE)], candidates, "zh", settings, cancel)
+        voice = matches["sample"]
+        pcm = volcengine.volc_tts("你好，这是一次语音测试。", "zh", {}, dict(settings, volc_voice=voice), cancel)
+        duration = _audible_pcm_duration_ms(pcm)
+        if not duration:
+            return False, "The matched voice did not produce an audible PCM sample."
+        return True, f"Matched the input voice to {voice} and generated audible speech ({duration} ms)."
     with TemporaryDirectory(prefix="vidharbor-model-check-") as folder:
         source = Path(folder) / "sample.wav"
         media.cut_audio(_SPEECH_SAMPLE, 0, duration_ms, source, providers.SAMPLE_RATE, cancel)
@@ -127,12 +136,13 @@ _RUNNERS = {"llm": _check_llm, "asr": _check_asr, "tts": _check_tts, "interpret"
 def check_model(
     provider: Provider, capability: Capability, config: LocalizationCfg, *, clone_authorized: bool = False,
 ) -> dict:
-    if capability == "interpret" and provider != "openai":
-        raise ValueError("This provider does not offer a speech translation check.")
     settings = config.model_dump()
     model_field = f"{provider}_{capability}_model"
-    if capability == "interpret" and config.openai_interpret_protocol == "chat_audio":
-        model_field = "openai_chat_audio_model"
+    if capability == "interpret":
+        if provider == "volc":
+            model_field = "volc_voice_match_model"
+        elif config.openai_interpret_protocol == "chat_audio":
+            model_field = "openai_chat_audio_model"
     model = settings[model_field] or LocalizationCfg.model_fields[model_field].default
     api_key = config.openai_api_key if provider == "openai" else config.volc_plan_api_key
     if not api_key:

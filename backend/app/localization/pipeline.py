@@ -9,6 +9,7 @@ import logging
 import re
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Callable
 
@@ -25,6 +26,7 @@ _VOLC_TRANSLATION_CHARACTERS = 2400
 _CHAT_AUDIO_MAX_TEMPO = 1.75
 _CHAT_AUDIO_MAX_GAP_MS = 1200
 _TRANSLATION_KEYS = {"openai": "openai_api_key", "volc": "volc_plan_api_key"}
+_VOLC_STAGE_KEYS = ("llm_provider", "asr_provider", "tts_provider")
 _TRANSLATION_PROVIDERS = {"openai": "OpenAI translation", "volc": "Volcengine Agent Plan translation"}
 Progress = Callable[[str, float], None]
 log = logging.getLogger("vidharbor.localization")
@@ -112,13 +114,15 @@ def _valid_cues(cues: object, duration: int) -> bool:
 
 def validate_services(options: dict, languages: list[str], config: dict) -> None:
     mode = options["mode"]
-    if mode == "interpret":
+    if mode == "interpret" and options["interpret_provider"] != "volc":
         if options["interpret_provider"] != "openai":
             raise ValueError("This job used Volcengine simultaneous interpretation. Create a new job with OpenAI.")
         require_key(config, "openai_api_key", "OpenAI")
         if any(lang not in providers.OPENAI_INTERPRET_LANGUAGES for lang in languages):
             raise ValueError("OpenAI speech translation does not support one of these target languages.")
         return
+    if mode == "interpret" and any(options.get(key) != "volc" for key in _VOLC_STAGE_KEYS):
+        raise ValueError("Volcengine voice matching requires Agent Plan for translation, ASR, and synthesis.")
 
     llm_provider = options["llm_provider"]
     if llm_provider not in _TRANSLATION_KEYS:
@@ -128,7 +132,7 @@ def validate_services(options: dict, languages: list[str], config: dict) -> None
         not same_language(source, target) for target in languages
     ):
         require_translation_key(config, llm_provider)
-    if mode == "dub":
+    if mode in {"dub", "interpret"}:
         if options["tts_provider"] == "openai":
             require_key(config, "openai_api_key", "OpenAI")
             if config["openai_voice"].startswith("voice_") and not options["clone_authorized"]:
@@ -345,16 +349,19 @@ class Pipeline:
 
     def run(self, target: str, output: Path, cancel: Event, progress: Progress) -> bool:
         mode = self.options["mode"]
-        if mode == "interpret":
+        direct = mode == "interpret" and self.options["interpret_provider"] == "openai"
+        if direct:
             providers.preflight_openai_interpret(self.config, cancel)
         self.prepare(cancel, progress)
+        if mode == "interpret" and self.source_language and base_language(self.source_language) == base_language(target):
+            raise ValueError("Select a different target language for speech translation.")
         output.mkdir()
-        estimated = mode == "interpret"
-        if estimated:
+        if direct:
             cues, clips = self._interpret(target, cancel, progress)
         else:
             cues = self._translate(target, cancel, progress)
-            clips = self._synthesize(cues, target, cancel, progress) if mode == "dub" else []
+            voices = self._match_volc_voices(target, cancel, progress) if mode == "interpret" else None
+            clips = self._synthesize(cues, target, cancel, progress, voices=voices) if mode != "subtitle" else []
         if mode != "subtitle":
             assert self.background is not None
             progress("mix", 0.94)
@@ -365,7 +372,7 @@ class Pipeline:
         if self.recognized:
             (output / "source.srt").write_text(format_subtitles(self.source_cues), encoding="utf-8")
             (output / "source.vtt").write_text(format_subtitles(self.source_cues, vtt=True), encoding="utf-8")
-        return estimated
+        return direct
 
     def _translate(self, target: str, cancel: Event, progress: Progress) -> list[dict]:
         if self.source_language and same_language(self.source_language, target):
@@ -391,24 +398,70 @@ class Pipeline:
         _write_checkpoint(checkpoint, signature, cues=translated)
         return translated
 
-    def _synthesize(self, cues: list[dict], target: str, cancel: Event, progress: Progress) -> list[tuple[int, bytes]]:
+    def _match_volc_voices(self, target: str, cancel: Event, progress: Progress) -> dict[str, str]:
+        assert self.dialogue is not None
+        candidates = volcengine.volc_voice_candidates(target, self.config)
+        if len(candidates) == 1:
+            voice = next(iter(candidates))
+            return {cue["id"]: voice for cue in self.source_cues}
+
+        result = {}
+        progress("match_voice", 0.56)
+        choices = list(candidates.items())
+        model = self.config["volc_voice_match_model"]
+        with TemporaryDirectory(prefix="voice-samples-", dir=self.work) as directory:
+            folder = Path(directory)
+            for offset in range(0, len(self.source_cues), 4):
+                check_cancel(cancel)
+                batch = self.source_cues[offset:offset + 4]
+                signature = _fingerprint((self.source_signature, target, model, choices, batch))
+                checkpoint = self.work / f"voices-{target}-{offset}.json"
+                cached = _read_checkpoint(checkpoint, signature)
+                voices = cached.get("voices") if cached else None
+                if not isinstance(voices, dict) or set(voices) != {cue["id"] for cue in batch} or any(
+                    not isinstance(voice, str) or voice not in candidates for voice in voices.values()
+                ):
+                    samples = []
+                    for index, cue in enumerate(batch):
+                        start, end = cue["start_ms"], cue["end_ms"]
+                        size = min(1800, end - start)
+                        center = start + (end - start - size) // 2
+                        path = folder / f"sample-{index}.wav"
+                        media.cut_audio(self.dialogue, center, center + size, path, 16000, cancel)
+                        samples.append((cue["id"], path))
+                    voices = providers.volc_match_voices(samples, candidates, target, self.config, cancel)
+                    _write_checkpoint(checkpoint, signature, voices=voices)
+                result.update(voices)
+                progress("match_voice", 0.56 + 0.09 * len(result) / len(self.source_cues))
+        return result
+
+    def _synthesize(
+        self, cues: list[dict], target: str, cancel: Event, progress: Progress, *,
+        voices: dict[str, str] | None = None,
+    ) -> list[tuple[int, bytes]]:
         assert self.dialogue is not None
         service = self.options["tts_provider"]
         generate = providers.openai_tts if service == "openai" else volcengine.volc_tts
         config = self.config.copy()
         if service == "volc":
-            voices = config["volc_voices"]
-            config["volc_voice"] = voices.get(target, voices.get(base_language(target), config["volc_voice"]))
+            voice_overrides = config["volc_voices"]
+            config["volc_voice"] = voice_overrides.get(target, voice_overrides.get(base_language(target), config["volc_voice"]))
         clips = []
         rendered = []
         pending_audio: dict[int, tuple[bytes, dict]] = {}
+        synthesis_start = 0.65 if voices is not None else 0.56
+
+        def synthesis_config(index: int) -> dict:
+            if voices is None:
+                return config
+            return dict(config, volc_voice=voices[cues[index]["id"]])
 
         def get_audio(index: int) -> tuple[bytes, dict]:
             if index in pending_audio:
                 return pending_audio[index]
             source, cue = self.source_cues[index], cues[index]
             style = media.voice_style(self.dialogue, source["start_ms"], source["end_ms"], source["text"], cancel)
-            pending_audio[index] = generate(cue["text"], target, style, config, cancel), style
+            pending_audio[index] = generate(cue["text"], target, style, synthesis_config(index), cancel), style
             return pending_audio[index]
 
         def fit(pcm: bytes, first: int, last: int) -> tuple[int, int, bytes] | None:
@@ -428,7 +481,7 @@ class Pipeline:
             llm = self.options["llm_provider"]
             if fitted is None and config[_TRANSLATION_KEYS[llm]]:
                 shorter = providers.translate([dict(cue, shorten=True)], target, llm, config, cancel)[cue["id"]]
-                shortened_pcm = generate(shorter, target, style, config, cancel)
+                shortened_pcm = generate(shorter, target, style, synthesis_config(index), cancel)
                 if len(shortened_pcm) < len(pcm):
                     pcm, text = shortened_pcm, shorter
                 fitted = fit(pcm, index, index)
@@ -452,11 +505,14 @@ class Pipeline:
                 if fitted is not None:
                     text = "\n".join(texts)
                     last = neighbor
-            if fitted is None and group_last > index and config[_TRANSLATION_KEYS[llm]]:
+            same_voice = voices is None or len({
+                voices[cues[position]["id"]] for position in range(index, group_last + 1)
+            }) == 1
+            if fitted is None and group_last > index and same_voice and config[_TRANSLATION_KEYS[llm]]:
                 group_end = max(cues[position]["end_ms"] for position in range(index, group_last + 1))
                 group = dict(cue, text="\n".join(texts), end_ms=group_end, shorten=True)
                 compact = providers.translate([group], target, llm, config, cancel)[cue["id"]]
-                compact_pcm = generate(compact, target, style, config, cancel)
+                compact_pcm = generate(compact, target, style, synthesis_config(index), cancel)
                 fitted = fit(compact_pcm, index, group_last)
                 if fitted is not None:
                     text, last = compact, group_last
@@ -473,14 +529,12 @@ class Pipeline:
             for position in range(index, last + 1):
                 pending_audio.pop(position, None)
             index = last + 1
-            progress("synthesize", 0.56 + 0.36 * index / len(cues))
+            progress("synthesize", synthesis_start + (0.92 - synthesis_start) * index / len(cues))
         cues[:] = rendered
         return clips
 
     def _interpret(self, target: str, cancel: Event, progress: Progress) -> tuple[list[dict], list[tuple[int, bytes]]]:
         assert self.dialogue is not None
-        if self.source_language and base_language(self.source_language) == base_language(target):
-            raise ValueError("Select a different target language for speech translation.")
         chat_audio = self.config["openai_interpret_protocol"] == "chat_audio"
         windows = _interpret_windows(self.source_cues)
         if chat_audio:

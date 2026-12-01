@@ -120,7 +120,7 @@ def test_prefers_manual_subtitles_and_authenticates_range_requests(client, sourc
     assert source["audio_tracks"][0]["lang"] == "eng"
     assert source["configured"]["openai"] is True
     assert set(source["configured"]) == {"openai", "volc", "openai_custom_voice"}
-    assert set(source["capabilities"]) == {"openai_interpret", "volc_asr", "volc_tts"}
+    assert set(source["capabilities"]) == {"openai_interpret", "volc_interpret", "volc_asr", "volc_tts"}
     assert "test-openai" not in str(source)
 
     [queued] = _submit(client, url, ["fr"])
@@ -323,7 +323,7 @@ def test_openai_speech_translation_saves_aligned_subtitles_and_video(
         "mode": "interpret", "interpret_provider": "openai",
         "source_language": "en", "target_languages": ["fr"],
     }
-    assert client.post(url, json=request | {"interpret_provider": "volc"}).status_code == 422
+    assert client.post(url, json=request | {"interpret_provider": "volc", "asr_provider": "openai"}).status_code == 422
     assert client.post(url, json=request | {"target_languages": ["az"]}).status_code == 422
     assert client.post(url, json=request | {"target_languages": ["en"]}).status_code == 422
     assert not separation and not calls
@@ -340,6 +340,73 @@ def test_openai_speech_translation_saves_aligned_subtitles_and_video(
     ]
     assert "Interpreted speech" in client.get(result["vtt_url"]).text
     _verify_dub(client, result, source_url, source_bytes, tmp_path / "interpreted.mp4")
+
+
+@pytest.mark.parametrize("target", ["zh", "en"])
+def test_volc_source_guided_dub_matches_each_cue_without_openai(
+    client, source_video, monkeypatch, dubbing_audio, tmp_path, target,
+):
+    url = source_video()
+    source_url = f"{url.removesuffix('/localizations')}/file"
+    source_bytes = client.get(source_url).content
+    separation, pcm = dubbing_audio
+    voices = ["zh_female_vv_uranus_bigtts", "zh_male_m191_uranus_bigtts"]
+    calls = []
+    spoken = []
+
+    def recognize(path, language, settings, cancel):
+        calls.append("asr")
+        return [
+            {"start_ms": 400, "end_ms": 1350, "text": "Hello"},
+            {"start_ms": 1600, "end_ms": 2800, "text": "Goodbye"},
+        ], "en"
+
+    def translate(cues, target, provider, settings, cancel):
+        assert target == "zh" and provider == "volc"
+        calls.append("llm")
+        return {cue["id"]: f"{target}: {cue['text']}" for cue in cues}
+
+    def match(samples, candidates, target, settings, cancel):
+        assert target == "zh" and all(voice in candidates for voice in voices)
+        assert settings["volc_voice_match_model"] == "doubao-seed-2.1-lite"
+        assert len(samples) == 2
+        for expected_frames, (_, path) in zip([15200, 19200], samples, strict=True):
+            with wave.open(str(path), "rb") as sample:
+                assert (sample.getframerate(), sample.getnchannels(), sample.getnframes()) == (16000, 1, expected_frames)
+        calls.append("match")
+        return dict(zip((sample_id for sample_id, _ in samples), voices, strict=True))
+
+    def synthesize(text, language, style, settings, cancel):
+        assert language == "zh" and settings["volc_plan_api_key"] == "test-volc"
+        calls.append("tts")
+        spoken.append((text, settings["volc_voice"]))
+        return pcm
+
+    def unexpected_openai(*args, **kwargs):
+        raise AssertionError("An Agent Plan job must not call OpenAI")
+
+    monkeypatch.setattr(volcengine, "volc_asr", recognize)
+    monkeypatch.setattr(volcengine, "volc_tts", synthesize)
+    monkeypatch.setattr(providers, "translate", translate)
+    monkeypatch.setattr(providers, "volc_match_voices", match)
+    for name in ("openai_asr", "openai_tts", "openai_interpret", "preflight_openai_interpret"):
+        monkeypatch.setattr(providers, name, unexpected_openai)
+
+    queued = client.post(url, json={"mode": "interpret", "interpret_provider": "volc", "target_languages": [target]})
+    assert queued.status_code == 202, queued.text
+    [task] = queued.json()["tasks"]
+    if target == "en":
+        result = _wait(client, url, [task], "failed")[task["id"]]
+        assert "Select a different target language" in result["error"]
+        assert calls == ["asr"]
+        return
+    result = _wait(client, url, [task], "completed")[task["id"]]
+    assert result["interpret_provider"] == "volc" and not result["estimated_subtitle_timing"]
+    assert calls == ["asr", "llm", "match", "tts", "tts"] and len(separation) == 1
+    assert spoken == [("zh: Hello", voices[0]), ("zh: Goodbye", voices[1])]
+    assert "Goodbye" in client.get(result["source_srt_url"]).text
+    assert "zh: Goodbye" in client.get(result["srt_url"]).text
+    _verify_dub(client, result, source_url, source_bytes, tmp_path / "source-guided.mp4")
 
 
 def test_interpret_retry_can_switch_protocol_without_sending_asr_to_an_unavailable_gateway(
@@ -484,7 +551,9 @@ def test_agent_plan_key_routes_asr_translation_and_dubbing_by_default(
         },
     })
     assert updated.status_code == 200
-    assert client.get(f"{url}/source").json()["defaults"] == {"llm": "volc", "asr": "volc", "tts": "volc"}
+    assert client.get(f"{url}/source").json()["defaults"] == {
+        "llm": "volc", "asr": "volc", "tts": "volc", "interpret": "volc",
+    }
     _, pcm = dubbing_audio
     calls = []
 

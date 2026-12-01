@@ -128,6 +128,12 @@ const providerGroups = computed(() => [
         key: 'volc_tts_model', label: zh.value ? '语音合成模型' : 'Synthesis model', capability: 'tts',
         suggestions: ['doubao-seed-tts-2.0', 'seed-tts-2.0'],
       },
+      {
+        key: 'volc_voice_match_model', label: zh.value ? '音色匹配模型' : 'Voice matching model',
+        capability: 'interpret', suggestions: ['doubao-seed-2.1-lite'],
+        hint: zh.value ? '听取原声对白，为译声选择目标语种的预设音色。'
+          : 'Listens to the source dialogue and chooses a preset voice for the target language.',
+      },
     ],
   },
 ])
@@ -157,10 +163,13 @@ function clearOrRestore(key) {
 function invalidateTestResults(field) {
   const [provider, scope] = field.split('_')
   if (provider !== 'openai' && provider !== 'volc') return
-  const capability = testCapabilityByScope[scope] || scope
+  const capability = field === 'volc_voice_match_model' ? 'interpret' : testCapabilityByScope[scope] || scope
   const affectedCapabilities = capabilities.includes(capability) ? [capability] : capabilities
   if (provider === 'openai' && affectedCapabilities.includes('tts')) customVoiceAuthorized.value = false
   if (provider === 'openai' && affectedCapabilities.includes('interpret')) delete testResults.openai_chat_audio_model
+  if (provider === 'volc' && (
+    field === 'volc_llm_protocol' || affectedCapabilities.includes('tts') || affectedCapabilities.includes('interpret')
+  )) delete testResults.volc_voice_match_model
   for (const affected of affectedCapabilities) {
     delete testResults[`${provider}_${affected}_model`]
   }

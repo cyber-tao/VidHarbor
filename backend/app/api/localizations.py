@@ -28,6 +28,7 @@ _MEDIA_TYPES = {
     "source.srt": "application/x-subrip",
     "source.vtt": "text/vtt; charset=utf-8",
 }
+LocalizationProvider = Literal["openai", "volc"]
 
 
 class LocalizeRequest(BaseModel):
@@ -39,10 +40,10 @@ class LocalizeRequest(BaseModel):
     audio_stream: int | None = Field(default=None, ge=0)
     subtitle_id: int | None = Field(default=None, gt=0)
     subtitle_stream: int | None = Field(default=None, ge=0)
-    llm_provider: Literal["openai", "volc"] | None = None
-    asr_provider: Literal["openai", "volc"] | None = None
-    tts_provider: Literal["openai", "volc"] | None = None
-    interpret_provider: Literal["openai"] = "openai"
+    llm_provider: LocalizationProvider | None = None
+    asr_provider: LocalizationProvider | None = None
+    tts_provider: LocalizationProvider | None = None
+    interpret_provider: LocalizationProvider | None = None
     clone_authorized: bool = False
 
 
@@ -88,6 +89,10 @@ def _ensure_idle(session, video_id: int) -> None:
         raise HTTPException(409, "This video already has a localization in progress.")
 
 
+def _default_interpret_provider(stages: dict[str, LocalizationProvider]) -> LocalizationProvider:
+    return "volc" if all(provider == "volc" for provider in stages.values()) else "openai"
+
+
 @router.get("")
 def localizations(video_id: int):
     with get_sessionmaker()() as session:
@@ -113,17 +118,20 @@ def localization_source(video_id: int):
         subtitles = embedded_subtitles(path)
     except (ValueError, OSError, RuntimeError) as exc:
         raise HTTPException(422, "Could not read the audio and subtitle tracks.") from exc
+    defaults = cfg.provider_defaults
+    volc_targets = sorted(volcengine.VOLC_TTS_LANGUAGES)
     return {
         "audio_tracks": audios, "subtitle_streams": subtitles, "languages": list(LANGUAGES),
-        "defaults": cfg.provider_defaults,
+        "defaults": {**defaults, "interpret": _default_interpret_provider(defaults)},
         "configured": {
             "openai": bool(cfg.openai_api_key), "volc": bool(cfg.volc_plan_api_key),
             "openai_custom_voice": cfg.openai_voice.startswith("voice_"),
         },
         "capabilities": {
             "openai_interpret": sorted(providers.OPENAI_INTERPRET_LANGUAGES),
+            "volc_interpret": volc_targets,
             "volc_asr": sorted(volcengine.VOLC_ASR_LANGUAGES),
-            "volc_tts": sorted(volcengine.VOLC_TTS_LANGUAGES),
+            "volc_tts": volc_targets,
         },
     }
 
@@ -138,12 +146,23 @@ def create_localization(video_id: int, body: LocalizeRequest, request: Request):
         raise HTTPException(422, "Use valid language tags.")
     cfg = get_settings().localization
     defaults = cfg.provider_defaults
+    requested = {"llm": body.llm_provider, "asr": body.asr_provider, "tts": body.tts_provider}
+    if body.mode == "interpret" and body.interpret_provider == "volc":
+        if "openai" in requested.values():
+            raise HTTPException(422, "Volcengine speech translation requires Agent Plan for all three stages.")
+        stages = dict.fromkeys(requested, "volc")
+    else:
+        stages = {stage: provider or defaults[stage] for stage, provider in requested.items()}
+    interpret_provider = "openai"
+    if body.mode == "interpret":
+        interpret_provider = body.interpret_provider or _default_interpret_provider(stages)
     options = body.model_dump(exclude={"target_languages"})
     options.update(
         source_language=source,
-        llm_provider=body.llm_provider or defaults["llm"],
-        asr_provider=body.asr_provider or defaults["asr"],
-        tts_provider=body.tts_provider or defaults["tts"],
+        llm_provider=stages["llm"],
+        asr_provider=stages["asr"],
+        tts_provider=stages["tts"],
+        interpret_provider=interpret_provider,
     )
     if body.mode == "interpret" and any(tag.split("-")[0] == source.split("-")[0] for tag in languages):
         raise HTTPException(422, "Select a different language for speech translation.")
@@ -192,6 +211,8 @@ def retry_localization(video_id: int, task_id: int, request: Request, body: Loca
         if body and body.interpret_protocol is not None:
             if options["mode"] != "interpret":
                 raise HTTPException(422, "Only speech translation accepts an interpretation protocol.")
+            if options.get("interpret_provider", "openai") != "openai":
+                raise HTTPException(422, "Only OpenAI speech translation accepts a protocol override.")
             options["interpret_protocol"] = body.interpret_protocol
         _verify_options(_video(session, video_id), options, [task.language])
         task.options = json.dumps(options)

@@ -143,6 +143,7 @@ class LocalizationCfg(BaseModel):
     volc_llm_model: str = "ark-code-latest"
     volc_llm_protocol: Literal["responses", "chat_completions"] = "chat_completions"
     volc_llm_temperature: float | None = Field(default=None, ge=0, le=2)
+    volc_voice_match_model: str = Field(default="doubao-seed-2.1-lite", min_length=1)
     volc_asr_model: str = Field(default="doubao-seed-asr-2.0", min_length=1)
     volc_asr_punctuation: bool = True
     volc_asr_normalize_numbers: bool = True

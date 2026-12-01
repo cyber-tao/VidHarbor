@@ -24,17 +24,24 @@ const originalLanguage = ref('auto')
 const llm = ref('openai')
 const asr = ref('openai')
 const tts = ref('openai')
+const chosenInterpret = ref('')
 const authorized = ref(false)
 const control = 'w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-200'
 
 const modes = ['subtitle', 'dub', 'interpret']
 const active = computed(() => props.tasks.some(isActive))
+const interpretProvider = computed({
+  get: () => chosenInterpret.value || ([llm.value, asr.value, tts.value].every(provider => provider === 'volc') ? 'volc' : 'openai'),
+  set: value => { chosenInterpret.value = value },
+})
+const volcStyle = computed(() => mode.value === 'interpret' && interpretProvider.value === 'volc')
 const languageOptions = computed(() => {
   if (!source.value) return []
   const { languages, capabilities } = source.value
   if (mode.value === 'interpret') {
     const input = originalLanguage.value.split('-')[0]
-    return capabilities.openai_interpret.filter(language => language !== input)
+    const supported = volcStyle.value ? capabilities.volc_interpret : capabilities.openai_interpret
+    return supported.filter(language => language.split('-')[0] !== input)
   }
   return mode.value === 'dub' && tts.value === 'volc' ? capabilities.volc_tts : languages
 })
@@ -44,6 +51,7 @@ const needsAuthorization = computed(() =>
 const targetOptions = computed(() => languageOptions.value.map(value => ({ value, label: languageLabel(value) })))
 const disclosure = computed(() => {
   if (mode.value === 'interpret') {
+    if (volcStyle.value) return t('localization.volcInterpretDisclosure')
     return t('localization.interpretDisclosure', { asr: providerLabel(asr.value) })
   }
   const text = t('localization.translationDisclosure', {
@@ -67,10 +75,6 @@ function isActive(task) {
   return ['pending', 'running'].includes(task.status)
 }
 
-function defaultProvider(preferred, alternatives, configured) {
-  return configured[preferred] ? preferred : alternatives.find(provider => configured[provider]) || preferred
-}
-
 async function toggleForm() {
   expanded.value = !expanded.value
   if (!expanded.value || source.value) return
@@ -79,10 +83,9 @@ async function toggleForm() {
   try {
     const data = await api.localizationSource(props.video.id)
     source.value = data
-    const { defaults, configured } = data
-    llm.value = defaultProvider(defaults.llm, ['openai', 'volc'], configured)
-    asr.value = defaultProvider(defaults.asr, ['openai', 'volc'], configured)
-    tts.value = defaultProvider(defaults.tts, ['openai', 'volc'], configured)
+    llm.value = data.defaults.llm
+    asr.value = data.defaults.asr
+    tts.value = data.defaults.tts
     if (!data.audio_tracks.length) mode.value = 'subtitle'
   } catch (e) {
     await showError(e.message)
@@ -111,9 +114,10 @@ async function submit() {
       audio_stream: audio.value === '' ? null : Number(audio.value),
       subtitle_id: subtitleKind === 'file' ? Number(subtitleId) : null,
       subtitle_stream: subtitleKind === 'stream' ? Number(subtitleId) : null,
-      llm_provider: llm.value,
-      asr_provider: asr.value,
-      tts_provider: tts.value,
+      llm_provider: volcStyle.value ? 'volc' : llm.value,
+      asr_provider: volcStyle.value ? 'volc' : asr.value,
+      tts_provider: volcStyle.value ? 'volc' : tts.value,
+      interpret_provider: mode.value === 'interpret' ? interpretProvider.value : null,
       clone_authorized: authorized.value,
     })
     for (const task of result.tasks) emit('update-task', task)
@@ -214,7 +218,16 @@ function retry(task) {
             </details>
           </fieldset>
         </div>
-        <div class="grid gap-3 sm:grid-cols-3">
+        <fieldset v-if="mode === 'interpret'" class="space-y-1">
+          <legend class="mb-1 text-xs text-zinc-400">{{ t('localization.interpretMethod') }}</legend>
+          <label v-for="provider in ['volc', 'openai']" :key="provider"
+            class="flex items-center gap-2 py-1 text-sm text-zinc-200">
+            <input v-model="interpretProvider" type="radio" name="interpret_provider" :value="provider"
+              class="accent-indigo-500" />
+            <span>{{ t('localization.interpretProviders.' + provider) }}</span>
+          </label>
+        </fieldset>
+        <div v-if="!volcStyle" class="grid gap-3 sm:grid-cols-3">
           <label v-if="mode !== 'interpret'" class="space-y-1 text-xs text-zinc-400">
             <span>{{ t('localization.llm') }}</span>
             <select v-model="llm" name="llm_provider" :class="control">
@@ -239,8 +252,8 @@ function retry(task) {
           <span>{{ t('localization.authorization') }}</span>
         </label>
         <p class="text-xs leading-5 text-zinc-400">{{ disclosure }}</p>
-        <p v-if="mode === 'interpret' && !source.configured.openai" class="text-xs leading-5 text-zinc-400">
-          {{ t('localization.openaiRequired') }}
+        <p v-if="mode === 'interpret' && !source.configured[interpretProvider]" class="text-xs leading-5 text-zinc-400">
+          {{ t(volcStyle ? 'localization.volcRequired' : 'localization.openaiRequired') }}
         </p>
         <div class="flex flex-wrap items-center gap-3">
           <button type="submit" :disabled="busy || active"
@@ -257,7 +270,8 @@ function retry(task) {
       <li v-for="task in tasks" :key="task.id" class="space-y-2 py-3 text-xs last:pb-0">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="font-medium text-zinc-200">
-            {{ languageLabel(task.language) }} · {{ t('localization.modes.' + task.mode) }}
+            {{ languageLabel(task.language) }} · {{ t(task.mode === 'interpret' && task.interpret_provider === 'volc'
+              ? 'localization.volcStyle' : 'localization.modes.' + task.mode) }}
           </span>
           <time class="text-zinc-500" :datetime="task.created_at">{{ fmtDateTime(task.created_at) }}</time>
         </div>

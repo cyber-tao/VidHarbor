@@ -60,6 +60,7 @@ timezone = "Asia/Shanghai"
 
 [localization]
 # [Web] 翻译、识别和语音合成默认使用已配置的服务，可指定 openai 或 volc。
+# 三项均选用 volc 时，原声传译默认使用 Agent Plan 原声参考配音。也可在任务中显式选择提供方。
 llm_provider = "auto"
 asr_provider = "auto"
 tts_provider = "auto"
@@ -75,12 +76,14 @@ openai_interpret_model = "gpt-realtime-translate"
 openai_interpret_protocol = "realtime_translate"
 openai_chat_audio_model = "gpt-audio-1.5"
 openai_voice = "marin"
-# [Web] Agent Plan 专属密钥，由语言模型、ASR 和 TTS 共用。
+# [Web] Agent Plan 专属密钥，由字幕翻译、ASR、TTS 和音色匹配共用。
 volc_plan_api_key = ""
 volc_llm_model = "ark-code-latest"
 volc_llm_protocol = "chat_completions"
 # 支持采样温度的模型可在 0–2 内设置。省略时使用模型默认值。
 # volc_llm_temperature = 0.3
+# [Web] 原声参考配音使用此音频理解模型，从目标语种的预设音色中匹配短对白。
+volc_voice_match_model = "doubao-seed-2.1-lite"
 # 已知模型名自动映射到套餐 Resource ID，也可直接填写账号已开通的 Resource ID。
 volc_asr_model = "doubao-seed-asr-2.0"
 volc_asr_punctuation = true

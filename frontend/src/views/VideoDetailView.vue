@@ -103,9 +103,11 @@ const subList = computed(() => {
 watch(subList, applySubtitles, { flush: 'post' })
 
 function versionLabel(task) {
-  const label = languageLabel(task.language) + ' · ' + t('localization.modes.' + task.mode)
+  const modeKey = task.mode === 'interpret' && task.interpret_provider === 'volc'
+    ? 'localization.volcStyle' : 'localization.modes.' + task.mode
+  const label = languageLabel(task.language) + ' · ' + t(modeKey)
   const alternatives = localizations.value.filter(other => other.vtt_url && other.mode === task.mode
-    && other.language === task.language)
+    && other.language === task.language && other.interpret_provider === task.interpret_provider)
   return alternatives.length > 1 ? label + ' · ' + fmtDateTime(task.created_at) : label
 }
 

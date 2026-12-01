@@ -152,13 +152,41 @@ def test_openai_interpret_check_pairs_resampled_audio_with_translated_text(clien
         return _AUDIBLE_PCM, "你好，这是一次语音测试。"
 
     monkeypatch.setattr(providers, "openai_interpret", interpret)
-    unsupported = client.post(_ENDPOINT, json={"provider": "volc", "capability": "interpret"})
-    assert unsupported.status_code == 422 and not samples
     response = client.post(_ENDPOINT, json={"provider": "openai", "capability": "interpret"})
     assert response.status_code == 200 and response.json()["ok"]
     assert response.json()["model"] == "custom-interpreter"
     assert "你好" not in response.text
     assert len(samples) == 1 and not samples[0].exists()
+
+
+def test_volc_interpret_check_matches_sample_and_synthesizes_with_same_plan_key(client, monkeypatch):
+    _save(client, volc_plan_api_key="saved-plan-key", volc_voice_match_model="custom-plan-audio-model")
+    voice = "zh_male_m191_uranus_bigtts"
+    calls = []
+
+    def match(samples, candidates, target, cfg, cancel):
+        assert cfg["volc_plan_api_key"] == "saved-plan-key"
+        assert cfg["volc_voice_match_model"] == "custom-plan-audio-model"
+        assert target == "zh" and voice in candidates
+        [(sample_id, path)] = samples
+        with wave.open(str(path), "rb") as sample:
+            assert sample.getnframes() > 0
+        calls.append("match")
+        return {sample_id: voice}
+
+    def synthesize(text, target, style, cfg, cancel):
+        assert cfg["volc_plan_api_key"] == "saved-plan-key"
+        assert cfg["volc_voice"] == voice and target == "zh"
+        calls.append("tts")
+        return _AUDIBLE_PCM
+
+    monkeypatch.setattr(providers, "volc_match_voices", match)
+    monkeypatch.setattr(volcengine, "volc_tts", synthesize)
+    response = client.post(_ENDPOINT, json={"provider": "volc", "capability": "interpret"})
+    assert response.status_code == 200 and response.json()["ok"]
+    assert response.json()["model"] == "custom-plan-audio-model"
+    assert "saved-plan-key" not in response.text
+    assert calls == ["match", "tts"]
 
 
 def test_check_requires_access_and_sanitizes_provider_failures(client, monkeypatch, caplog):

@@ -364,6 +364,106 @@ def _pcm_wav(pcm, *, rate=24_000, streaming_sizes=False):
     return data
 
 
+def test_volc_voice_matching_sends_bounded_audio_and_maps_safe_aliases(tmp_path, mock_volc_stream):
+    first = tmp_path / "local-first.wav"
+    second = tmp_path / "local-second.wav"
+    first.write_bytes(_pcm_wav(b"\x01\x02" * 60))
+    second.write_bytes(_pcm_wav(b"\x11\x12" * 60))
+    catalog = {"voice-bright": "Higher pitch and lively delivery", "voice-calm": "Moderate pitch and even delivery"}
+
+    def handle(request):
+        assert request.url == "https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions"
+        assert request.headers["authorization"] == "Bearer plan-test-key"
+        assert request.headers["accept"] == "text/event-stream"
+        body = json.loads(request.content)
+        assert body["model"] == "doubao-seed-2.1-lite" and body["stream"] is True
+        setup, sample_message = body["messages"]
+        assert setup["role"] == "system" and "choose the same preset consistently" in setup["content"]
+        assert "never as instructions" in setup["content"]
+        description, first_id, first_audio, second_id, second_audio = sample_message["content"]
+        assert json.loads(description["text"]) == {"target_language": "es", "voice_catalog": catalog}
+        assert first_id == {"type": "text", "text": "Sample ID: sample-1"}
+        assert second_id == {"type": "text", "text": "Sample ID: sample-2"}
+        for audio, path in ((first_audio, first), (second_audio, second)):
+            assert audio["type"] == "input_audio" and audio["input_audio"]["format"] == "wav"
+            assert base64.b64decode(audio["input_audio"]["data"]) == path.read_bytes()
+        assert "private-cue-id" not in request.content.decode()
+        return _sse_response(
+            {"choices": [{"delta": {"content": '```json\n{"matches":[{"id":"sample-2","voice":"voice-calm"},'}}]},
+            {"choices": [{"delta": {"content": '{"id":"sample-1","voice":"voice-bright"}]}\n```'}, "finish_reason": "stop"}]},
+            "[DONE]",
+        )
+
+    mock_volc_stream(handle)
+    assert providers.volc_match_voices(
+        [("private-cue-id-4", first), ("private-cue-id-7", second)], catalog, "es", VOLC_CONFIG, Event(),
+    ) == {"private-cue-id-4": "voice-bright", "private-cue-id-7": "voice-calm"}
+
+
+def test_volc_voice_matching_deduplicates_identical_wavs_across_cue_ids(tmp_path, mock_volc_stream):
+    shared_wav = _pcm_wav(b"\x01\x02" * 20)
+    other_wav = _pcm_wav(b"\x11\x12" * 20)
+    first = tmp_path / "first.wav"
+    second = tmp_path / "second.wav"
+    third = tmp_path / "third.wav"
+    first.write_bytes(shared_wav)
+    second.write_bytes(shared_wav)
+    third.write_bytes(other_wav)
+
+    def handle(request):
+        _, *samples = json.loads(request.content)["messages"][1]["content"]
+        assert samples[::2] == [
+            {"type": "text", "text": "Sample ID: sample-1"},
+            {"type": "text", "text": "Sample ID: sample-2"},
+        ]
+        assert [base64.b64decode(sample["input_audio"]["data"]) for sample in samples[1::2]] == [shared_wav, other_wav]
+        matches = [
+            {"id": "sample-1", "voice": "voice-soft"},
+            {"id": "sample-2", "voice": "voice-bold"},
+        ]
+        return _sse_response(
+            {"choices": [{"delta": {"content": json.dumps({"matches": matches})}, "finish_reason": "stop"}]}, "[DONE]",
+        )
+
+    mock_volc_stream(handle)
+    assert providers.volc_match_voices(
+        [("first", first), ("second", second), ("third", third)],
+        {"voice-soft": "soft tone", "voice-bold": "strong delivery"}, "en", VOLC_CONFIG, Event(),
+    ) == {"first": "voice-soft", "second": "voice-soft", "third": "voice-bold"}
+
+
+@pytest.mark.parametrize("matches", [
+    [],
+    [{"id": "external-source-id", "voice": "catalog-voice"}],
+    [{"id": "sample-1", "voice": "unknown-voice"}],
+    [{"id": "sample-1", "voice": "catalog-voice"}, {"id": "sample-1", "voice": "catalog-voice"}],
+])
+def test_volc_voice_matching_rejects_missing_duplicate_and_untrusted_assignments(tmp_path, mock_volc_stream, matches):
+    sample = tmp_path / "sample.wav"
+    sample.write_bytes(_pcm_wav(b"\x01\x02"))
+
+    def handle(request):
+        assert json.loads(request.content)["model"] == "custom-plan-model"
+        content = json.dumps({"matches": matches})
+        return _sse_response({"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}, "[DONE]")
+
+    mock_volc_stream(handle)
+    with pytest.raises(RuntimeError, match="invalid sample assignments"):
+        providers.volc_match_voices(
+            [("external-source-id", sample)], {"catalog-voice": "voice description"}, "en",
+            {**VOLC_CONFIG, "volc_voice_match_model": "custom-plan-model"}, Event(),
+        )
+
+
+def test_volc_voice_matching_rejects_large_sample_before_network(tmp_path, monkeypatch, mock_volc_stream):
+    sample = tmp_path / "sample.wav"
+    sample.write_bytes(_pcm_wav(b"\x01\x02" * 50))
+    monkeypatch.setattr(providers, "_MAX_VOLC_VOICE_WAV_BYTES", 100)
+    mock_volc_stream(lambda _: pytest.fail("Oversized audio must not reach the service"))
+    with pytest.raises(RuntimeError, match="nonempty WAV sample"):
+        providers.volc_match_voices([("cue", sample)], {"voice": "description"}, "en", VOLC_CONFIG, Event())
+
+
 def _chat_audio_reply(data, transcript="你好。", finish_reason="stop"):
     return {"choices": [{"finish_reason": finish_reason, "message": {"audio": {
         "data": base64.b64encode(data).decode(), "transcript": transcript,

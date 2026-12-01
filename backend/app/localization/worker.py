@@ -69,14 +69,16 @@ def _prune_work(settings: Settings, batch: str | None = None) -> None:
 
 def task_snapshot(task: LocalizationTask) -> dict:
     options = json.loads(task.options)
+    mode = options["mode"]
     base = f"/api/videos/{task.video_id}/localizations/{task.id}"
     finished = task.status == "completed"
     return {
         "id": task.id, "video_id": task.video_id, "batch_id": task.batch_id,
-        "mode": options["mode"], "language": task.language,
+        "mode": mode, "language": task.language,
+        "interpret_provider": (options.get("interpret_provider") or "openai") if mode == "interpret" else None,
         "status": task.status, "stage": task.stage, "progress": task.progress, "error": task.error,
         "source_language": task.source_language, "estimated_subtitle_timing": task.estimated_subtitle_timing,
-        "mp4_url": f"{base}/dub.mp4" if finished and options["mode"] != "subtitle" else None,
+        "mp4_url": f"{base}/dub.mp4" if finished and mode != "subtitle" else None,
         "srt_url": f"{base}/subtitles.srt" if finished else None,
         "vtt_url": f"{base}/subtitles.vtt" if finished else None,
         "source_srt_url": f"{base}/source.srt" if finished and task.source_subtitle else None,

@@ -291,9 +291,15 @@ WantedBy=default.target
 模型可选择预置值，也可自行输入。保存设置后，可分别测试各模型。测试向所选服务发送内置短样本，并显示请求是否成功。
 
 - **OpenAI** 支持字幕翻译、ASR、按字幕配音和原声传译。Base URL 默认为 `https://api.openai.com/v1`，可填写兼容服务的完整 API 前缀。字幕翻译可选 Responses API 或 Chat Completions API。原声传译可用专用 Realtime Translate WebSocket，或使用固定合成音色的 Chat Audio。
-- **火山 Agent Plan** 的字幕翻译、ASR 和 TTS 共用一个套餐专属密钥。字幕翻译走 `/api/plan/v3`，默认使用控制台管理的 `ark-code-latest`，可指定套餐模型、协议和采样温度。识别和合成使用豆包 ASR 2.0、TTS 2.0，可配置标点、数字规范化、语义顺滑和音色、语速、音高、音量。 [套餐模型与使用范围](https://docs.volcengine.com/docs/ark/agent-plan-personal-plan-overview?lang=zh) · [Agent Plan 专属接口](https://docs.volcengine.com/docs/ark/agent-plan-personal-opencode?lang=zh)
+- **火山 Agent Plan** 的字幕翻译、豆包 ASR 2.0、TTS 2.0 和原声参考配音共用一个套餐密钥。字幕翻译调用 `/api/plan/v3`，默认使用 `ark-code-latest`。可配置翻译模型、协议和温度，以及识别格式和合成参数。 [套餐模型与使用范围](https://docs.volcengine.com/docs/ark/agent-plan-personal-plan-overview?lang=zh) · [配置示例](config.example.toml)
 
-配音在本机分离对白、音乐和环境音，只把任务所需的原声对白或文本发送到选择的服务。首次配音下载并校验约 31 MB 的 MRX ONNX 模型。离线部署可预先放置[固定版本权重](https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx)，并在服务器配置 `[localization].separator_model_path`。复杂混音可能残留少量原对白，原声传译的字幕时间为估算值。
+选择「原声传译」后，可切换火山原声参考配音或 OpenAI 原声直译。字幕翻译、识别和合成均选用火山时，默认使用火山，其余情况默认使用 OpenAI。API 可省略 `interpret_provider` 以自动选择，也可明确传入 `volc` 或 `openai`。指定 `volc` 时，未指定的环节使用 Agent Plan，显式冲突的选择会被拒绝。
+
+火山原声参考配音使用 `doubao-seed-2.1-lite` 分析分离后的短对白，为每段字幕匹配目标语种的豆包预设音色，再结合原声的表达线索合成译文。为目标语种指定的音色优先生效。可通过 `[localization].volc_voice_match_model` 选择套餐支持的音频理解模型。 [方舟音频理解](https://docs.volcengine.com/docs/ark/audio-understanding?lang=zh)
+
+保存后，点击「音色匹配模型 → 测试」，用内置短样本检查选音色和语音合成。也可请求 `POST /api/settings/localization/test`，传入 `{"provider":"volc","capability":"interpret"}`。
+
+配音在本机分离对白、音乐和环境音，只把任务所需的原声对白或文本发送到选择的服务。首次配音下载并校验约 31 MB 的 MRX ONNX 模型。离线部署可预先放置[固定版本权重](https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx)，并在服务器配置 `[localization].separator_model_path`。复杂混音可能残留少量原对白，OpenAI 原声直译的字幕时间为估算值。
 
 Intel Mac 上的本地配音使用 Python 3.11–3.13，需 macOS 13 或以上。Docker 使用 ONNX Runtime 的 Linux 包。
 

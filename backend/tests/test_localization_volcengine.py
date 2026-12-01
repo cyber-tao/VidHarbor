@@ -15,6 +15,57 @@ from app.downloader.ytdlp import DownloadCancelled
 from app.localization import volcengine
 
 
+@pytest.mark.parametrize(("language", "expected"), [
+    ("zh-Hant", {"zh_female_vv_uranus_bigtts", "zh_male_m191_uranus_bigtts"}),
+    ("en-US", {"en_female_jane_uranus_bigtts", "en_male_jamie_uranus_bigtts"}),
+    ("ja_JP", {"ja_female_bv520_uranus_bigtts", "ja_male_bv524_uranus_bigtts"}),
+    ("ko", {"ko_female_bv546_uranus_bigtts", "ko_male_bv545_uranus_bigtts"}),
+    ("fr", {"fr_female_fr_bv078_uranus_bigtts", "fr_male_fr_m29_uranus_bigtts"}),
+    ("de", {"de_female_bv081_uranus_bigtts", "de_male_sven_uranus_bigtts"}),
+    ("es", {"mx_female_bv166emotion_uranus_bigtts", "mx_male_bv165dialogue_uranus_bigtts"}),
+    ("es-MX", {"mx_female_bv166emotion_uranus_bigtts", "mx_male_bv165dialogue_uranus_bigtts"}),
+    ("pt-BR", {"pt_female_bv173dialogue_uranus_bigtts", "pt_male_bv172dialogue_uranus_bigtts"}),
+])
+def test_voice_candidates_use_official_catalog_for_the_tts_locale(language, expected):
+    candidates = volcengine.volc_voice_candidates(language, {"volc_voice": "custom fallback"})
+    assert expected <= candidates.keys()
+    assert all(candidates.values())
+    assert "custom fallback" not in candidates
+
+
+def test_voice_candidates_keep_explicit_language_choices_ahead_of_presets():
+    cfg = {"volc_voices": {"es": "generic-spanish", "es-mx": "mexican-custom", "pt": "portuguese-custom"}}
+    assert set(volcengine.volc_voice_candidates("es", cfg)) == {"generic-spanish"}
+    assert set(volcengine.volc_voice_candidates("es_MX", cfg)) == {"mexican-custom"}
+    assert set(volcengine.volc_voice_candidates("pt-BR", cfg)) == {"portuguese-custom"}
+    assert set(volcengine.volc_voice_candidates("es", {"volc_voices": {"es-mx": "mexican-custom"}})) == {
+        "mexican-custom",
+    }
+
+
+@pytest.mark.parametrize("language", ["es-ES", "pt", "da"])
+def test_voice_candidates_use_one_configured_fallback_without_a_verified_pool(language):
+    cfg = {"volc_voice": "chosen-default", "volc_voices": {"es-mx": "mexican-custom", "pt-br": "brazilian-custom"}}
+    assert set(volcengine.volc_voice_candidates(language, cfg)) == {"chosen-default"}
+
+
+def test_voice_candidates_use_curated_voices_for_the_standard_tts_resource_id():
+    standard = volcengine.volc_voice_candidates("en", {"volc_tts_model": "seed-tts-2.0"})
+    marketing = volcengine.volc_voice_candidates("en", {"volc_tts_model": "doubao-seed-tts-2.0"})
+    assert standard == marketing
+    assert "en_male_jamie_uranus_bigtts" in standard
+
+
+def test_voice_candidates_use_configured_voices_with_a_custom_tts_resource():
+    cfg = {
+        "volc_tts_model": "seed-TTS-custom-X",
+        "volc_voice": "chosen-default",
+        "volc_voices": {"pt-br": "brazilian-custom"},
+    }
+    assert set(volcengine.volc_voice_candidates("en", cfg)) == {"chosen-default"}
+    assert set(volcengine.volc_voice_candidates("pt-BR", cfg)) == {"brazilian-custom"}
+
+
 def _speech_wav(path, samples):
     with wave.open(str(path), "wb") as wav:
         wav.setnchannels(1)
