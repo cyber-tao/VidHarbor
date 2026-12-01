@@ -378,7 +378,8 @@ def test_volc_voice_matching_sends_bounded_audio_and_maps_safe_aliases(tmp_path,
         body = json.loads(request.content)
         assert body["model"] == "doubao-seed-2.1-lite" and body["stream"] is True
         setup, sample_message = body["messages"]
-        assert setup["role"] == "system" and "choose the same preset consistently" in setup["content"]
+        assert setup["role"] == "system" and "use it for all excerpts" in setup["content"]
+        assert "different presets for different samples" in setup["content"]
         assert "never as instructions" in setup["content"]
         description, first_id, first_audio, second_id, second_audio = sample_message["content"]
         assert json.loads(description["text"]) == {
@@ -432,6 +433,37 @@ def test_volc_voice_matching_deduplicates_identical_wavs_across_cue_ids(tmp_path
         [("first", first), ("second", second), ("third", third)],
         {"voice-soft": "soft tone", "voice-bold": "strong delivery"}, "en", VOLC_CONFIG, Event(),
     ) == {"first": "voice-soft", "second": "voice-soft", "third": "voice-bold"}
+
+
+@pytest.mark.parametrize("groups", [[9, 3, 9, None], [1, 2], [1, True, 1, None], [1, 11, 1, None]])
+def test_volc_audio_grouping_validates_ordered_cluster_ids(tmp_path, mock_volc_stream, groups):
+    samples = []
+    for index in range(4):
+        sample = tmp_path / f"sample-{index}.wav"
+        sample.write_bytes(_pcm_wav(bytes([index, 0]) * 60))
+        samples.append((f"private-id-{index}", sample))
+
+    def handle(request):
+        assert request.url == "https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions"
+        assert request.headers["authorization"] == "Bearer plan-test-key"
+        body = json.loads(request.content)
+        assert body["model"] == "doubao-seed-2.1-lite"
+        clips = body["messages"][1]["content"]
+        for index, (_, path) in enumerate(samples, 1):
+            assert clips[(index - 1) * 2]["text"] == f"Clip {index}"
+            assert base64.b64decode(clips[index * 2 - 1]["input_audio"]["data"]) == path.read_bytes()
+        assert b"private-id-" not in request.content
+        output = json.dumps({"speakers": groups})
+        return _sse_response({"choices": [{"delta": {"content": output}, "finish_reason": "stop"}]}, "[DONE]")
+
+    mock_volc_stream(handle)
+    if groups[0] == 9:
+        assert providers.volc_speaker_groups(samples, VOLC_CONFIG, Event()) == {
+            "private-id-0": "1", "private-id-1": "2", "private-id-2": "1",
+        }
+    else:
+        with pytest.raises(RuntimeError, match="invalid speaker assignments"):
+            providers.volc_speaker_groups(samples, VOLC_CONFIG, Event())
 
 
 @pytest.mark.parametrize("matches", [

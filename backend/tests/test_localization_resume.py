@@ -4,6 +4,7 @@ import json
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import create_engine, text
 
 from app import config, db
 from app.config import Settings
@@ -11,6 +12,20 @@ from app.db import get_sessionmaker
 from app.downloader.ytdlp import DownloadCancelled
 from app.localization import worker
 from app.models import LocalizationTask, Video
+
+
+def test_activity_column_migration_preserves_existing_tasks():
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE localization_tasks (id INTEGER PRIMARY KEY, status TEXT)"))
+            conn.execute(text("INSERT INTO localization_tasks VALUES (7, 'completed')"))
+        db._migrate(engine)
+        db._migrate(engine)
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT id, status, activity FROM localization_tasks")).one() == (7, "completed", "{}")
+    finally:
+        engine.dispose()
 
 
 @pytest.fixture
@@ -84,14 +99,25 @@ def test_failed_language_retry_reuses_shared_work_and_removes_stale_attempt(sett
             output.mkdir()
             (output / "subtitles.srt").write_text(language, encoding="utf-8")
             generated.append(language)
+            progress("translate", 0.4, current=0, total=3, unit="cues")
+            progress("translate", 0.4, current=2, total=3, unit="cues")
             if generated == ["fr"]:
                 raise ValueError("Synthetic TTS fit failure")
+            progress("translate", 0.55, current=3, total=3, unit="cues")
+            progress("export", 0.98)
             return False
 
     monkeypatch.setattr(localization, "_pipeline", lambda _, video, options, directory: Pipeline(directory))
     localization._run_batch(batch)
     assert _status(failed) == "failed"
     assert _status(finished) == "completed"
+    with get_sessionmaker()() as session:
+        snapshot = worker.task_snapshot(session.get(LocalizationTask, failed.id))
+    assert snapshot["failed_stage"] == "translate"
+    assert snapshot["progress_detail"]["current"] == 2
+    assert snapshot["progress_detail"]["total"] == 3
+    assert snapshot["steps"]["source"]["finished_at"] <= snapshot["steps"]["translate"]["started_at"]
+    assert snapshot["started_at"] <= snapshot["finished_at"]
     assert (work / "checkpoint.json").is_file()
     assert not (work / f"output-{failed.id}").exists()
     old_result = worker.artifact_dir(settings, finished) / "subtitles.srt"
@@ -105,6 +131,11 @@ def test_failed_language_retry_reuses_shared_work_and_removes_stale_attempt(sett
 
     localization._run_batch(batch)
     assert _status(failed) == "completed"
+    with get_sessionmaker()() as session:
+        snapshot = worker.task_snapshot(session.get(LocalizationTask, failed.id))
+    assert snapshot["failed_stage"] is None
+    assert snapshot["steps"]["translate"]["current"] == 3
+    assert snapshot["steps"]["export"]["finished_at"] == snapshot["finished_at"]
     assert generated == ["fr", "es", "fr"]
     assert prepared == ["fr"]
     assert not work.exists()

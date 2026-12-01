@@ -19,7 +19,7 @@ from ..localization import media, providers, volcengine
 from ..localization.pipeline import embedded_subtitles, safe_media_path, validate_services
 from ..localization.timeline import LANGUAGES, language_tag
 from ..localization.worker import (
-    ACTIVE, artifact_dir, mutation_lock, publish, register_artifact_reader, release_artifact_reader,
+    ACTIVE, artifact_dir, finish_activity, mutation_lock, publish, register_artifact_reader, release_artifact_reader,
     remove_result, task_snapshot,
 )
 from ..models import LocalizationTask, Video
@@ -208,6 +208,7 @@ def cancel_localization(video_id: int, task_id: int, request: Request):
     with mutation_lock, get_sessionmaker()() as session:
         task = _task(session, video_id, task_id)
         if task.status == "pending":
+            finish_activity(task)
             task.status = task.stage = "canceled"
             session.commit()
             publish(task)
@@ -237,6 +238,7 @@ def retry_localization(video_id: int, task_id: int, request: Request, body: Loca
         task.status = task.stage = "pending"
         task.progress = 0
         task.error = ""
+        task.activity = {}
         session.commit()
         publish(task)
         snapshot = task_snapshot(task)

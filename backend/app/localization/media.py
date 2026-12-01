@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import wave
+from collections.abc import Callable
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -41,7 +42,7 @@ def _check_cancel(cancel: threading.Event | None) -> None:
 
 def _capture(
     command: list[str], cancel: threading.Event | None, *, input_data: bytes | None = None,
-    timeout: float = 120, cwd: Path | None = None,
+    timeout: float = 120, cwd: Path | None = None, on_wait: Callable[[], None] | None = None,
 ) -> tuple[bytes, str]:
     _check_cancel(cancel)
     deadline = time.monotonic() + timeout
@@ -59,6 +60,8 @@ def _capture(
                     _check_cancel(cancel)
                     if time.monotonic() >= deadline:
                         raise RuntimeError(f"{command[0]} timed out")
+                    if on_wait:
+                        on_wait()
         except BaseException:
             process.kill()
             process.communicate()
@@ -211,7 +214,7 @@ def _ensure_model(path: Path, cancel: threading.Event | None, download_model: bo
 
 def separate(
     mix: Path, work_dir: Path, model_path: str, cancel: threading.Event | None, *,
-    download_model: bool = True,
+    download_model: bool = True, on_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[Path, Path]:
     _check_cancel(cancel)
     if find_spec("onnxruntime") is None:
@@ -227,6 +230,24 @@ def separate(
     background = work_dir / "background.wav"
     with wave.open(str(mix), "rb") as original:
         seconds = original.getnframes() / original.getframerate()
+        bytes_per_second = original.getframerate() * original.getnchannels() * original.getsampwidth()
+    total_seconds = max(1, math.ceil(seconds))
+    reported_seconds = 0
+
+    def report_written_audio() -> None:
+        nonlocal reported_seconds
+        try:
+            # The MRX child writes uncompressed PCM at the source rate as it advances.
+            written = dialogue.stat().st_size // bytes_per_second
+        except OSError:
+            return
+        processed = min(total_seconds - 1, written)
+        if processed > reported_seconds:
+            reported_seconds = processed
+            on_progress(processed, total_seconds)
+
+    if on_progress:
+        on_progress(0, total_seconds)
     _, stderr = _capture([
         *_FFMPEG, "-loglevel", "info", "-i", str(mix),
         "-af", "loudnorm=I=-27:print_format=json", "-f", "null", "-",
@@ -235,10 +256,13 @@ def separate(
     measured = float(loudness[1]) if loudness else math.nan
     gain_db = max(-40.0, min(40.0, -27.0 - measured)) if math.isfinite(measured) else 0
     try:
+        dialogue.unlink(missing_ok=True)
+        background.unlink(missing_ok=True)
         _capture(
             [sys.executable, "-m", "app.localization.media", str(mix.resolve()),
              str(dialogue.resolve()), str(background.resolve()), str(model), str(10 ** (gain_db / 20))],
             cancel, timeout=max(900, seconds * 15), cwd=Path(__file__).resolve().parents[2],
+            on_wait=report_written_audio if on_progress else None,
         )
         if not dialogue.is_file() or not background.is_file():
             raise RuntimeError("MRX did not produce both audio tracks")
@@ -246,6 +270,8 @@ def separate(
         dialogue.unlink(missing_ok=True)
         background.unlink(missing_ok=True)
         raise
+    if on_progress:
+        on_progress(total_seconds, total_seconds)
     return dialogue, background
 
 

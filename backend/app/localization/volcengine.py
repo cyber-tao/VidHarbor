@@ -165,10 +165,13 @@ def _exchange_audio(
     packets: Iterable[tuple[bytes, float, bool]],
     consume: Callable[[bytes], bool],
     cancel: Event,
+    on_sent: Callable[[float], None] | None = None,
 ) -> None:
     for packet, duration, final in packets:
         _check_cancel(cancel)
         socket.send(packet)
+        if on_sent:
+            on_sent(duration)
         deadline = time.monotonic() + (_FINISH_TIMEOUT if final else duration)
         for reply in _replies_until(socket, deadline, cancel):
             if consume(reply):
@@ -237,7 +240,33 @@ def _asr_word_timestamp_range(words: object) -> tuple[int, int] | None:
     return min(start for start, _ in valid), max(end for _, end in valid)
 
 
-def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[dict], str]:
+def volc_asr_supports_diarization(language: str, cfg: dict) -> bool:
+    """The 2.0 diarization model uses the default Chinese/English recognition path."""
+    code = language.strip().lower()
+    locale = _language_code(code, VOLC_ASR_LANGUAGES)
+    return (
+        (code in {"", "auto"} or locale in {"zh-CN", "en-US"})
+        and _resource_id(cfg, "volc_asr_model", VOLC_ASR_MODEL) == _PLAN_RESOURCE_IDS[VOLC_ASR_MODEL]
+    )
+
+
+def _asr_speaker(utterance: dict) -> str | None:
+    additions = utterance.get("additions")
+    if not isinstance(additions, dict):
+        return None
+    for field in ("speaker_id", "speaker"):
+        value = additions.get(field)
+        if type(value) is int and value >= 0:
+            return str(value)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def volc_asr(
+    wav: Path, language: str, cfg: dict, cancel: Event, *,
+    diarize: bool = False, on_progress: Callable[[float], None] | None = None,
+) -> tuple[list[dict], str]:
     """Transcribe one normalized WAV using the Agent Plan offline-oriented stream."""
     _check_cancel(cancel)
     key = _api_key(cfg)
@@ -254,7 +283,8 @@ def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[d
         "X-Api-Sequence": "-1",
     }
     audio_format = {"format": "pcm", "codec": "raw", "rate": _ASR_RATE, "bits": 16, "channel": 1}
-    if locale:
+    speaker_info = diarize and volc_asr_supports_diarization(language, cfg)
+    if locale and not (speaker_info and locale == "en-US"):
         audio_format["language"] = locale
     request = {
         "audio": audio_format,
@@ -269,6 +299,8 @@ def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[d
             "show_volume": True,
         },
     }
+    if speaker_info:
+        request["request"].update(enable_speaker_info=True, ssd_version="200")
     segments: dict[int, dict] = {}
     detected = locale.split("-", 1)[0] if locale else "auto"
     has_final_transcript = False
@@ -309,7 +341,14 @@ def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[d
                 if time_range is None:
                     raise RuntimeError("Volcengine Agent Plan ASR did not provide transcript timestamps.")
                 start, end = time_range
-                segments[start] = {"start_ms": start, "end_ms": end, "text": text.strip()}
+                segment = {"start_ms": start, "end_ms": end, "text": text.strip()}
+                speaker = _asr_speaker(utterance)
+                previous = segments.get(start)
+                if speaker is None and previous and previous["end_ms"] == end:
+                    speaker = previous.get("speaker")
+                if speaker is not None:
+                    segment["speaker"] = speaker
+                segments[start] = segment
         return final
 
     def packets(audio: wave.Wave_read) -> Iterator[tuple[bytes, float, bool]]:
@@ -326,6 +365,17 @@ def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[d
             sequence += 1
 
     with _open_wave(wav) as audio:
+        total_frames = audio.getnframes()
+        sent_frames = 0
+        next_report = _ASR_RATE
+
+        def report_sent(duration: float) -> None:
+            nonlocal sent_frames, next_report
+            sent_frames += round(duration * _ASR_RATE)
+            if on_progress and (sent_frames >= next_report or sent_frames == total_frames):
+                next_report = sent_frames + _ASR_RATE
+                on_progress(sent_frames / total_frames)
+
         try:
             with connect(_PLAN_ASR_URL, additional_headers=headers, open_timeout=_CONNECT_TIMEOUT,
                          close_timeout=1, compression=None) as socket:
@@ -334,7 +384,7 @@ def volc_asr(wav: Path, language: str, cfg: dict, cancel: Event) -> tuple[list[d
                 started = next(_replies_until(socket, time.monotonic() + _CONNECT_TIMEOUT, cancel), None)
                 if started is None or consume(started):
                     raise RuntimeError("Volcengine Agent Plan ASR did not start.")
-                _exchange_audio(socket, packets(audio), consume, cancel)
+                _exchange_audio(socket, packets(audio), consume, cancel, report_sent if on_progress else None)
         except InvalidStatus as exc:
             _check_cancel(cancel)
             raise RuntimeError(

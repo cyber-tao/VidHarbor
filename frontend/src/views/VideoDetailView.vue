@@ -139,6 +139,17 @@ function selectVersion(event) {
   changeVersion(event.target.value)
 }
 
+async function previewLocalization(task) {
+  if (!videoEl.value) return
+  const version = task.mp4_url ? String(task.id) : ''
+  if (version !== activeVersion.value) changeVersion(version)
+  if (task.vtt_url) activeSubId.value = 'generated-' + task.id
+  await nextTick()
+  applySubtitles()
+  videoEl.value?.scrollIntoView({ block: 'nearest' })
+  videoEl.value?.focus({ preventScroll: true })
+}
+
 function changeVersion(option) {
   const el = videoEl.value
   const playback = pendingSeek || (el && { time: el.currentTime, playing: !el.paused, rate: el.playbackRate })
@@ -232,7 +243,7 @@ const codecLabel = computed(() => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-5xl space-y-5 p-6">
+  <div class="mx-auto w-full min-w-0 max-w-5xl space-y-5 p-3 sm:p-6">
     <div class="flex items-center gap-3">
       <button @click="router.back()"
         class="flex items-center gap-1 text-xs text-zinc-400 hover:text-zinc-200">
@@ -273,7 +284,7 @@ const codecLabel = computed(() => {
 
       <div class="grid gap-4 lg:grid-cols-3">
         <!-- Info -->
-        <div class="space-y-4 lg:col-span-2">
+        <div class="min-w-0 space-y-4 lg:col-span-2">
           <div>
             <h1 class="text-lg font-semibold leading-7">{{ video.title }}</h1>
             <div class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-zinc-500">
@@ -298,12 +309,12 @@ const codecLabel = computed(() => {
             <div class="mb-2 text-xs font-medium text-zinc-400">{{ t('videoDetail.description') }}</div>
             <div class="max-h-64 overflow-y-auto whitespace-pre-wrap text-[13px] leading-6 text-zinc-300">{{ video.description }}</div>
           </div>
-          <LocalizationPanel :key="video.id" :video="video" :tasks="localizations"
-            @update-task="mergeTask" @delete-result="removeTask" />
+          <LocalizationPanel :key="video.id" :video="video" :tasks="localizations" :live="events.connected"
+            @update-task="mergeTask" @delete-result="removeTask" @preview-result="previewLocalization" />
         </div>
 
         <!-- Metadata & Subtitles -->
-        <div class="space-y-4">
+        <div class="min-w-0 space-y-4">
           <div class="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
             <div class="mb-2 text-xs font-medium text-zinc-400">{{ t('videoDetail.techInfo') }}</div>
             <dl class="space-y-1.5 text-xs">

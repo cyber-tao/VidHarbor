@@ -72,7 +72,7 @@ def order_cues(cues: list[dict]) -> list[dict]:
     seen = set()
     ordered = []
     for cue in sorted(cues, key=lambda item: (item["start_ms"], item["end_ms"])):
-        key = (cue["start_ms"], cue["end_ms"], cue["text"])
+        key = (cue["start_ms"], cue["end_ms"], cue["text"], cue.get("speaker"))
         if key not in seen:
             seen.add(key)
             ordered.append(dict(cue, id=str(len(ordered) + 1)))

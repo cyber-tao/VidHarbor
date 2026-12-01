@@ -101,12 +101,12 @@ const nav = computed(() => [
     class="h-full"
   >
     <NMessageProvider placement="top-right">
-      <div class="flex h-full min-h-0">
+      <div class="flex h-full min-h-0" :class="{ 'compact-video-layout': route.name === 'video' }">
         <!-- Sidebar -->
         <aside class="fixed inset-y-0 left-0 z-30 flex w-52 flex-col border-r border-zinc-800 bg-zinc-900/80 backdrop-blur">
-          <div class="flex items-center gap-2.5 px-5 py-5">
+          <div class="shell-brand flex items-center gap-2.5 px-5 py-5">
             <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-fuchsia-500 text-lg text-white shadow-lg shadow-indigo-500/20">⚓</div>
-            <div>
+            <div class="shell-brand-label">
               <div class="text-[15px] font-semibold tracking-wide text-zinc-100">VidHarbor</div>
               <div class="text-[11px] text-zinc-500">{{ t('app.subtitle') }}</div>
             </div>
@@ -114,21 +114,21 @@ const nav = computed(() => [
 
           <nav class="mt-2 flex-1 space-y-1 px-3">
             <router-link v-for="item in nav" :key="item.path" :to="item.path"
-              class="group flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors"
+              class="shell-nav-link group flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors"
               :class="route.path === item.path
                 ? 'bg-indigo-500/15 text-indigo-300 font-medium'
                 : 'text-zinc-400 hover:bg-zinc-800/70 hover:text-zinc-200'">
               <svg class="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path :d="item.icon" /></svg>
-              <span>{{ item.label }}</span>
+              <span class="shell-nav-label">{{ item.label }}</span>
               <span v-if="item.path === '/tasks' && events.activeCount > 0"
-                class="ml-auto rounded-full bg-indigo-500 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                class="shell-nav-count ml-auto rounded-full bg-indigo-500 px-1.5 py-0.5 text-[10px] font-semibold text-white">
                 {{ events.activeCount }}
               </span>
             </router-link>
           </nav>
 
           <!-- Language / Theme / GitHub Controls -->
-          <div class="border-t border-zinc-800 px-4 py-3">
+          <div class="shell-controls border-t border-zinc-800 px-4 py-3">
             <div class="flex items-center justify-between">
               <!-- Language Control -->
               <div
@@ -231,7 +231,7 @@ const nav = computed(() => [
             </div>
           </div>
 
-          <div class="px-5 pb-4 pt-1 text-[11px] text-zinc-600">
+          <div class="shell-status px-5 pb-4 pt-1 text-[11px] text-zinc-600">
             <div class="flex items-center gap-1.5">
               <span class="inline-block h-1.5 w-1.5 rounded-full" :class="events.connected ? 'bg-emerald-400' : 'bg-zinc-600'"></span>
               {{ events.connected ? t('app.sseConnected') : t('app.sseDisconnected') }}
@@ -248,7 +248,7 @@ const nav = computed(() => [
         </main>
       </div>
 
-      <LogDrawer />
+      <LogDrawer :class="route.name === 'video' ? 'max-sm:!left-14' : ''" />
 
       <!-- Access Token Modal -->
       <div v-if="access.denied" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-6">
@@ -269,3 +269,49 @@ const nav = computed(() => [
     </NMessageProvider>
   </NConfigProvider>
 </template>
+
+<style scoped>
+@media (width < 40rem) {
+  .compact-video-layout > aside {
+    @apply w-14;
+  }
+
+  .compact-video-layout > main {
+    @apply ml-14 min-w-0;
+  }
+
+  .compact-video-layout .shell-brand {
+    @apply justify-center px-1;
+  }
+
+  .compact-video-layout .shell-brand-label,
+  .compact-video-layout .shell-nav-label,
+  .compact-video-layout .shell-status {
+    @apply sr-only;
+  }
+
+  .compact-video-layout nav {
+    @apply px-1;
+  }
+
+  .compact-video-layout .shell-nav-link {
+    @apply relative min-h-11 justify-center px-1;
+  }
+
+  .compact-video-layout .shell-nav-count {
+    @apply absolute right-0 top-0 m-0;
+  }
+
+  .compact-video-layout .shell-controls {
+    @apply px-1;
+  }
+
+  .compact-video-layout .shell-controls > div {
+    @apply flex-col gap-2;
+  }
+
+  .compact-video-layout .shell-controls > div > span[aria-hidden] {
+    @apply hidden;
+  }
+}
+</style>

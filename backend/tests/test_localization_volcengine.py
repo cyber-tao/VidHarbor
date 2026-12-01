@@ -129,6 +129,8 @@ def test_plan_asr_uses_official_protocol_and_combines_updated_cues(monkeypatch, 
             assert body["request"]["model_name"] == "bigmodel"
             assert body["request"]["enable_auto_lang"] is True
             assert body["request"]["show_utterances"] is True
+            assert "enable_speaker_info" not in body["request"]
+            assert "ssd_version" not in body["request"]
             assert {name: body["request"][name] for name in controls} == controls
             return [_asr_response({})]
         if sequence == 2:
@@ -155,6 +157,59 @@ def test_plan_asr_uses_official_protocol_and_combines_updated_cues(monkeypatch, 
     assert volcengine.volc_asr(wav, "auto", cfg, Event()) == ([
         {"start_ms": 30, "end_ms": 125, "text": "One"}, {"start_ms": 150, "end_ms": 245, "text": "Two"},
     ], "en")
+
+
+@pytest.mark.parametrize(("source", "wire_language", "detected", "enable_speaker_info"), [
+    ("auto", None, "auto", True),
+    ("en-US", None, "en", True),
+    ("zh", "zh-CN", "zh", True),
+    ("ja", "ja-JP", "ja", False),
+])
+def test_plan_asr_diarization_normalizes_utterance_ids_and_preserves_existing_transcripts(
+    monkeypatch, tmp_path, source, wire_language, detected, enable_speaker_info,
+):
+    wav = _speech_wav(tmp_path / "speech.wav", 4_000)
+    first = {"start_time": 30, "end_time": 105, "text": "First.", "definite": True}
+    second = {"start_time": 110, "end_time": 190, "text": "Second.", "additions": {"speaker_id": " 1 "}}
+    unlabeled = {"start_time": 210, "end_time": 240, "text": "Third.", "additions": {"speaker_id": False}}
+    uploaded = []
+
+    def respond(packet):
+        sequence = struct.unpack_from(">i", packet, 4)[0]
+        if sequence == 1:
+            body = json.loads(gzip.decompress(packet[12:]))
+            assert body["audio"].get("language") == wire_language
+            assert body["request"]["show_utterances"] is True
+            assert body["request"]["enable_auto_lang"] is (source == "auto")
+            assert body["request"].get("enable_speaker_info", False) is enable_speaker_info
+            assert body["request"].get("ssd_version") == ("200" if enable_speaker_info else None)
+            return [_asr_response({})]
+        if sequence == 2:
+            labeled = dict(first, additions={"speaker": 0}) if enable_speaker_info else first
+            return [_asr_response({"result": {"utterances": [labeled]}}, 2)]
+        assert sequence == -3
+        assert uploaded == []
+        final_utterances = [first, second if enable_speaker_info else dict(second, additions={}), unlabeled]
+        return [_asr_response({"result": {"utterances": final_utterances}}, 3, True)]
+
+    socket = _Socket(respond)
+    monkeypatch.setattr(volcengine, "connect", lambda *_args, **_kwargs: nullcontext(socket))
+    valid_cfg = {"volc_plan_api_key": "plan-test-key"}
+    cues, language = volcengine.volc_asr(wav, source, valid_cfg, Event(), diarize=True, on_progress=uploaded.append)
+    assert uploaded == [1.0]
+    assert language == detected
+    assert cues == [
+        {"start_ms": 30, "end_ms": 105, "text": "First.", **({"speaker": "0"} if enable_speaker_info else {})},
+        {"start_ms": 110, "end_ms": 190, "text": "Second.", **({"speaker": "1"} if enable_speaker_info else {})},
+        {"start_ms": 210, "end_ms": 240, "text": "Third."},
+    ]
+
+
+def test_diarization_support_checks_selected_plan_resource_and_language():
+    assert volcengine.volc_asr_supports_diarization("en_GB", {"volc_asr_model": "volc.seedasr.sauc.duration"})
+    assert volcengine.volc_asr_supports_diarization("zh-TW", {})
+    assert not volcengine.volc_asr_supports_diarization("zh", {"volc_asr_model": "volc.SeedASR.custom-X"})
+    assert not volcengine.volc_asr_supports_diarization("fr", {})
 
 
 @pytest.mark.parametrize(("terminal", "options", "prosody", "resource_id"), [

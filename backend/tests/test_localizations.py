@@ -508,7 +508,7 @@ def test_openai_speech_translation_saves_aligned_subtitles_and_video(
 
 
 @pytest.mark.parametrize("target", ["zh", "en"])
-def test_volc_source_guided_dub_matches_each_cue_without_openai(
+def test_volc_source_guided_dub_matches_speakers_without_openai(
     client, source_video, monkeypatch, dubbing_audio, tmp_path, target,
 ):
     url = source_video()
@@ -519,11 +519,14 @@ def test_volc_source_guided_dub_matches_each_cue_without_openai(
     calls = []
     spoken = []
 
-    def recognize(path, language, settings, cancel):
+    def recognize(path, language, settings, cancel, *, diarize=False, on_progress=None):
+        assert diarize is True
+        if on_progress:
+            on_progress(1.0)
         calls.append("asr")
         return [
-            {"start_ms": 400, "end_ms": 1350, "text": "Hello"},
-            {"start_ms": 1600, "end_ms": 2800, "text": "Goodbye"},
+            {"start_ms": 400, "end_ms": 1350, "text": "Hello", "speaker": "0"},
+            {"start_ms": 1600, "end_ms": 2800, "text": "Goodbye", "speaker": "1"},
         ], "en"
 
     def translate(cues, target, provider, settings, cancel):
@@ -567,6 +570,11 @@ def test_volc_source_guided_dub_matches_each_cue_without_openai(
         return
     result = _wait(client, url, [task], "completed")[task["id"]]
     assert result["interpret_provider"] == "volc" and not result["estimated_subtitle_timing"]
+    assert result["speaker_detection"]["method"] == "volc_asr"
+    assert result["speaker_detection"]["detected"] == 2
+    assert {speaker["voice_id"]: speaker["cue_count"] for speaker in result["speakers"]} == dict.fromkeys(voices, 1)
+    assert result["steps"]["match_voice"]["current"] == result["steps"]["match_voice"]["total"] == 2
+    assert result["steps"]["synthesize"]["current"] == result["steps"]["synthesize"]["total"] == 2
     assert calls == ["asr", "llm", "match", "tts", "tts"] and len(separation) == 1
     assert spoken == [("zh: Hello", voices[0]), ("zh: Goodbye", voices[1])]
     assert "Goodbye" in client.get(result["source_srt_url"]).text
@@ -634,7 +642,7 @@ def test_chat_audio_retimes_original_audio_before_requesting_compact_translation
 
     monkeypatch.setattr(pipeline, "_interpreted_audio", interpret)
     monkeypatch.setattr(media, "fit_dub_voice", fit)
-    cues, clips = pipeline._interpret("zh", Event(), lambda *args: None)
+    cues, clips = pipeline._interpret("zh", Event(), lambda *args, **kwargs: None)
     assert requests == ([None, 15_080] if needs_compact_audio else [None])
     assert tempos == [(1.25, 500)] + [(1.75, 1200)] * (2 if needs_compact_audio else 1)
     assert cues[0]["text"] == ("简短译文" if needs_compact_audio else "原始译文")
@@ -798,7 +806,7 @@ def test_dubbing_joins_a_short_cue_with_its_neighbor_without_cutting_speech(monk
         return sample
 
     monkeypatch.setattr(providers, "openai_tts", tts)
-    clips = pipeline._synthesize(cues, "fr", Event(), lambda *args: None)
+    clips = pipeline._synthesize(cues, "fr", Event(), lambda *args, **kwargs: None)
     assert synthesized == ["Short cue", "Next cue"]
     assert cues == [{"id": "1", "start_ms": 0, "end_ms": 1210, "text": "Short cue\nNext cue"}]
     assert len(clips) == 1 and clips[0][0] == 0
@@ -832,12 +840,15 @@ def test_retry_after_synthesis_failure_reuses_recognition_and_translation(
     monkeypatch.setattr(providers, "translate", translate)
     monkeypatch.setattr(providers, "openai_tts", synthesize)
     [task] = _submit(client, url, ["fr"], mode="dub", asr_provider="openai", tts_provider="openai")
-    _wait(client, url, [task], "failed")
+    failure = _wait(client, url, [task], "failed")[task["id"]]
+    assert failure["failed_stage"] == "synthesize"
     retry = client.post(f"{url}/{task['id']}/retry")
     assert retry.status_code == 202, retry.text
+    assert retry.json()["task"]["steps"] == {}
     result = _wait(client, url, [task], "completed")[task["id"]]
     assert calls == ["asr", "llm", "tts", "tts"]
     assert len(separation) == 1
+    assert result["steps"]["translate"]["reused"] is True
     assert "fr: Hello" in client.get(result["srt_url"]).text
 
 

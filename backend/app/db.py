@@ -62,6 +62,12 @@ def _migrate(engine: Engine) -> None:
                     "ALTER TABLE download_tasks ADD COLUMN schedule_id INTEGER"
                 ))
 
+    if "localization_tasks" in tables and not any(
+        column["name"] == "activity" for column in insp.get_columns("localization_tasks")
+    ):
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE localization_tasks ADD COLUMN activity JSON NOT NULL DEFAULT '{}'"))
+
 
 def init_db() -> None:
     from .models import Base

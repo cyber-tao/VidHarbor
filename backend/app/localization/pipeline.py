@@ -7,11 +7,12 @@ import hashlib
 import json
 import logging
 import re
+import wave
 from collections.abc import Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from typing import Callable
+from typing import Protocol
 
 from ..config import Settings
 from ..downloader.postprocess import _run_ffmpeg, run_ffprobe
@@ -25,11 +26,16 @@ _VOLC_TRANSLATION_BATCH = 12
 _VOLC_TRANSLATION_CHARACTERS = 2400
 _CHAT_AUDIO_MAX_TEMPO = 1.75
 _CHAT_AUDIO_MAX_GAP_MS = 1200
+_SPEAKER_EXCERPT_MS = 1800
+_SPEAKERS_PER_VOICE_REQUEST = 4
 _TRANSLATION_KEYS = {"openai": "openai_api_key", "volc": "volc_plan_api_key"}
 _VOLC_STAGE_KEYS = ("llm_provider", "asr_provider", "tts_provider")
 _TRANSLATION_PROVIDERS = {"openai": "OpenAI translation", "volc": "Volcengine Agent Plan translation"}
-Progress = Callable[[str, float], None]
 log = logging.getLogger("vidharbor.localization")
+
+
+class Progress(Protocol):
+    def __call__(self, stage: str, fraction: float, /, **detail: object) -> None: ...
 
 
 def safe_media_path(root: Path, relative_path: str) -> Path:
@@ -108,8 +114,89 @@ def _valid_cues(cues: object, duration: int) -> bool:
         and type(cue.get("start_ms")) is int and type(cue.get("end_ms")) is int
         and 0 <= cue["start_ms"] < cue["end_ms"] <= duration
         and isinstance(cue.get("text"), str) and bool(cue["text"].strip())
+        and ("speaker" not in cue or isinstance(cue["speaker"], str) and bool(cue["speaker"]))
         for cue in cues
     )
+
+
+def _label_subtitle_speakers(cues: list[dict], recognized: list[dict]) -> list[dict]:
+    labeled = [cue for cue in recognized if cue.get("speaker")]
+    first = 0
+    result = []
+    for cue in cues:
+        start, end = cue["start_ms"], cue["end_ms"]
+        while first < len(labeled) and labeled[first]["end_ms"] <= start:
+            first += 1
+        overlaps: dict[str, int] = {}
+        excerpts: dict[str, tuple[int, int]] = {}
+        for index in range(first, len(labeled)):
+            segment = labeled[index]
+            if segment["start_ms"] >= end:
+                break
+            left, right = max(start, segment["start_ms"]), min(end, segment["end_ms"])
+            if right <= left:
+                continue
+            speaker = segment["speaker"]
+            overlaps[speaker] = overlaps.get(speaker, 0) + right - left
+            previous = excerpts.get(speaker)
+            if previous is None or right - left > previous[1] - previous[0]:
+                excerpts[speaker] = (left, right)
+        if overlaps:
+            speaker = max(overlaps, key=overlaps.__getitem__)
+            if overlaps[speaker] * 2 > sum(overlaps.values()):
+                cue = dict(cue, speaker=speaker, speaker_sample=excerpts[speaker])
+        result.append(cue)
+    return result
+
+
+def _speaker_progress(cues: list[dict], method: str | None = None) -> dict:
+    identified = {cue["speaker"] for cue in cues if cue.get("speaker")}
+    return {
+        "method": method or ("volc_asr" if identified else "single_voice"),
+        "detected": len(identified),
+        "unassigned_cues": sum(not cue.get("speaker") for cue in cues),
+    }
+
+
+def _bounded_fragments(fragments: list[dict], start: int, end: int) -> Iterator[dict]:
+    for fragment in fragments:
+        cue_start = start + max(0, fragment["start_ms"])
+        cue_end = min(end, start + fragment["end_ms"])
+        if fragment["text"].strip() and cue_start < cue_end:
+            yield dict(fragment, start_ms=cue_start, end_ms=cue_end)
+
+
+def _speaker_excerpt(cue: dict) -> tuple[int, int]:
+    start, end = cue["start_ms"], cue["end_ms"]
+    sample = cue.get("speaker_sample")
+    if (
+        isinstance(sample, (list, tuple)) and len(sample) == 2
+        and all(type(value) is int for value in sample) and start <= sample[0] < sample[1] <= end
+    ):
+        start, end = sample
+    size = min(_SPEAKER_EXCERPT_MS, end - start)
+    center = start + (end - start - size) // 2
+    return center, center + size
+
+
+def _write_speaker_sample(
+    dialogue: Path, cues: list[dict], output: Path, excerpt: Path, cancel: Event,
+) -> None:
+    ranges = {_speaker_excerpt(cue) for cue in cues}
+    first = max(ranges, key=lambda pair: (pair[1] - pair[0], -pair[0]))
+    if len(ranges) == 1:
+        media.cut_audio(dialogue, *first, output, 16000, cancel)
+        return
+    ranges.remove(first)
+    second = max(ranges, key=lambda pair: (pair[1] - pair[0], abs(pair[0] - first[0]), -pair[0]))
+    with wave.open(str(output), "wb") as sample:
+        sample.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        for index, (start, end) in enumerate(sorted((first, second))):
+            media.cut_audio(dialogue, start, end, excerpt, 16000, cancel)
+            if index:
+                sample.writeframes(b"\0" * 4800)
+            with wave.open(str(excerpt), "rb") as audio:
+                sample.writeframes(audio.readframes(audio.getnframes()))
 
 
 def validate_services(options: dict, languages: list[str], config: dict) -> None:
@@ -163,8 +250,12 @@ class Pipeline:
         self.source_cues: list[dict] = []
         self.source_language = ""
         self.recognized = False
+        self.speaker_method: str | None = None
         self.prepared = False
         self.source_signature = ""
+
+    def _use_volc_speakers(self) -> bool:
+        return self.options.get("mode") == "interpret" and self.options.get("interpret_provider") == "volc"
 
     def _source_signature(self) -> str:
         info = self.path.stat()
@@ -172,9 +263,11 @@ class Pipeline:
             "separator_model_path", "openai_base_url", "openai_asr_model",
             "volc_asr_model", "volc_asr_punctuation", "volc_asr_normalize_numbers", "volc_asr_smooth",
         )
+        if self._use_volc_speakers():
+            settings_fields += ("volc_voice_match_model",)
         options_fields = ("mode", "audio_stream", "subtitle_id", "subtitle_stream", "source_language", "asr_provider")
         return _fingerprint({
-            "schema": 1,
+            "schema": 3 if self._use_volc_speakers() else 1,
             "media": (str(self.path), info.st_size, info.st_mtime_ns),
             "subtitles": self.subtitles,
             "options": {key: self.options[key] for key in options_fields},
@@ -205,17 +298,19 @@ class Pipeline:
         self.dialogue, self.background = files.get("dialogue"), files.get("background")
         self.duration, self.source_cues = duration, cues
         self.source_language, self.recognized = language, recognized
+        self.speaker_method = "volc_audio" if record.get("speaker_method") == "volc_audio" else None
         return True
 
     def prepare(self, cancel: Event, progress: Progress) -> None:
         if self.prepared:
+            self._report_prepared(progress, reused=True)
             return
         self.work.mkdir(parents=True, exist_ok=True)
         self.source_signature = self._source_signature()
         checkpoint = self.work / "prepared.json"
         if (record := _read_checkpoint(checkpoint, self.source_signature)) and self._restore_prepared(record):
             self.prepared = True
-            progress("source", 0.36)
+            self._report_prepared(progress, reused=True)
             return
         checkpoint.unlink(missing_ok=True)
         self.duration, tracks = media.probe_source(self.path)
@@ -245,20 +340,84 @@ class Pipeline:
                     progress("separate", 0.13)
                     override = self.config["separator_model_path"]
                     model_path = Path(override) if override else self.settings.data_dir / "models" / "mrx.int8.onnx"
-                    separated = media.separate(mix, self.work, str(model_path), cancel, download_model=not override)
+                    separated = media.separate(
+                        mix, self.work, str(model_path), cancel, download_model=not override,
+                        on_progress=lambda current, total: progress(
+                            "separate", 0.13 + 0.08 * current / total,
+                            current=current, total=total, unit="seconds",
+                        ),
+                    )
                     self.dialogue, self.background = separated
         if not self.source_cues:
-            progress("recognize", 0.22)
             self.source_cues = self._recognize(cancel, progress)
             self.recognized = True
+        elif self._use_volc_speakers() and self._supports_diarization():
+            try:
+                identified = self._recognize(cancel, progress)
+            except (ValueError, RuntimeError, OSError):
+                log.info("Speaker detection was unavailable for the existing subtitles.")
+            else:
+                self.source_cues = _label_subtitle_speakers(self.source_cues, identified)
+        if self._use_volc_speakers():
+            self._recover_speaker_groups(cancel, progress)
         check_cancel(cancel)
         _write_checkpoint(
             checkpoint, self.source_signature, cues=self.source_cues, duration=self.duration,
             language=self.source_language, recognized=self.recognized,
             dialogue=self.dialogue.name if self.dialogue else None,
             background=self.background.name if self.background else None,
+            speaker_method=self.speaker_method,
         )
         self.prepared = True
+        self._report_prepared(progress, reused=False)
+
+    def _report_prepared(self, progress: Progress, *, reused: bool) -> None:
+        if reused:
+            progress("source", 0.36, reused=True)
+        if self._use_volc_speakers():
+            detail = _speaker_progress(self.source_cues, self.speaker_method)
+            progress("identify_speakers", 0.36, speaker_detection=detail, reused=reused, phase=None)
+
+    def _recover_speaker_groups(self, cancel: Event, progress: Progress) -> None:
+        """Ask the audio model to group voices only when ASR produced no separation."""
+        if len(self.source_cues) < 2 or _speaker_progress(self.source_cues)["detected"] > 1:
+            return
+        assert self.dialogue is not None
+        count = len(self.source_cues)
+        total = min(count, providers.MAX_VOLC_SPEAKER_SAMPLES)
+        selected = [
+            self.source_cues[round(index * (count - 1) / (total - 1))]
+            for index in range(total)
+        ]
+        progress("identify_speakers", 0.36, current=0, total=total, unit="cues", phase="preparing_samples")
+        try:
+            with TemporaryDirectory(prefix="speaker-groups-", dir=self.work) as directory:
+                samples = []
+                for index, cue in enumerate(selected, 1):
+                    start, end = _speaker_excerpt(cue)
+                    path = Path(directory) / f"sample-{index}.wav"
+                    media.cut_audio(self.dialogue, start, end, path, 16000, cancel)
+                    samples.append((cue["id"], path))
+                    progress("identify_speakers", 0.36, current=index, total=total, unit="cues",
+                             phase="preparing_samples")
+                progress("identify_speakers", 0.36, current=total, total=total, unit="cues", phase="waiting_model")
+                labels = providers.volc_speaker_groups(samples, self.config, cancel)
+        except (ValueError, RuntimeError, OSError):
+            log.info("Audio model speaker grouping was unavailable; retaining the ASR speaker results.")
+            return
+        if len(set(labels.values())) < 2:
+            return
+        self.speaker_method = "volc_audio"
+        for cue in self.source_cues:
+            cue.pop("speaker", None)
+            if label := labels.get(cue["id"]):
+                cue["speaker"] = label
+
+    def _supports_diarization(self) -> bool:
+        return (
+            self._use_volc_speakers() and self.options["asr_provider"] == "volc"
+            and volcengine.volc_asr_supports_diarization(self.source_language or "auto", self.config)
+        )
 
     def _find_source_cues(self, cancel: Event) -> list[dict]:
         file_id = self.options["subtitle_id"]
@@ -319,12 +478,35 @@ class Pipeline:
             raise ValueError("This job used an unsupported transcription provider.")
         require_key(self.config, "openai_api_key" if service == "openai" else "volc_plan_api_key",
                     "OpenAI" if service == "openai" else "Volcengine Agent Plan")
+        language = self.source_language if self.source_language not in {"und", "mul"} else ""
+        clip = self.work / "recognize.wav"
+        if self._supports_diarization():
+            # Provider IDs identify speakers within one recognition session.
+            # Independent windows could assign the same ID to different people.
+            total = max(1, (self.duration + 999) // 1000)
+
+            def report_upload(fraction: float) -> None:
+                current = min(total, int(self.duration * fraction // 1000)) if fraction < 1 else total
+                progress("recognize", 0.22 + 0.13 * fraction, current=current, total=total, unit="seconds",
+                         phase="uploading_audio" if fraction < 1 else "waiting_recognition")
+
+            report_upload(0)
+            media.cut_audio(self.dialogue, 0, self.duration, clip, 16000, cancel)
+            fragments, detected = volcengine.volc_asr(
+                clip, language or "auto", self.config, cancel, diarize=True, on_progress=report_upload,
+            )
+            cues = order_cues(_bounded_fragments(fragments, 0, self.duration))
+            if not cues:
+                raise ValueError("No intelligible dialogue was found in the source audio.")
+            if not language and detected and detected != "auto":
+                self.source_language = language_tag(detected)
+            return cues
+
         windows = media.speech_windows(self.dialogue, self.duration, cancel,
                                        max_ms=9000 if service == "openai" else 20000)
+        progress("recognize", 0.22, current=0, total=len(windows), unit="segments")
         results = []
         detected_languages = []
-        clip = self.work / "recognize.wav"
-        language = self.source_language if self.source_language not in {"und", "mul"} else ""
         for index, (start, end) in enumerate(windows, 1):
             check_cancel(cancel)
             media.cut_audio(self.dialogue, start, end, clip, 16000, cancel)
@@ -335,12 +517,12 @@ class Pipeline:
                 fragments, detected = volcengine.volc_asr(clip, language or "auto", self.config, cancel)
             if detected and detected != "auto":
                 detected_languages.append(language_tag(detected))
-            for fragment in fragments:
-                cue_start = start + max(0, fragment["start_ms"])
-                cue_end = min(end, start + fragment["end_ms"])
-                if fragment["text"].strip() and cue_start < cue_end:
-                    results.append(dict(fragment, start_ms=cue_start, end_ms=cue_end))
-            progress("recognize", 0.22 + 0.14 * index / len(windows))
+            # An identity from a separate ASR request is never a global person ID.
+            for cue in _bounded_fragments(fragments, start, end):
+                cue.pop("speaker", None)
+                results.append(cue)
+            progress("recognize", 0.22 + 0.14 * index / len(windows),
+                     current=index, total=len(windows), unit="segments")
         if not results:
             raise ValueError("No intelligible dialogue was found in the source audio.")
         if not language and detected_languages:
@@ -367,6 +549,7 @@ class Pipeline:
             progress("mix", 0.94)
             media.render_dub(self.path, self.background, clips, self.duration, output / "dub.mp4", cancel)
         check_cancel(cancel)
+        progress("export", 0.98)
         (output / "subtitles.srt").write_text(format_subtitles(cues), encoding="utf-8")
         (output / "subtitles.vtt").write_text(format_subtitles(cues, vtt=True), encoding="utf-8")
         if self.recognized:
@@ -375,7 +558,9 @@ class Pipeline:
         return direct
 
     def _translate(self, target: str, cancel: Event, progress: Progress) -> list[dict]:
+        total = len(self.source_cues)
         if self.source_language and same_language(self.source_language, target):
+            progress("translate", 0.55, current=total, total=total, unit="cues", reused=True)
             return [dict(cue) for cue in self.source_cues]
         provider = self.options["llm_provider"]
         settings_fields = ("openai_base_url", "openai_llm_model", "openai_llm_protocol") if provider == "openai" else (
@@ -384,16 +569,17 @@ class Pipeline:
         signature = _fingerprint((self.source_signature, target, provider, [self.config[key] for key in settings_fields]))
         checkpoint = self.work / f"translated-{target}.json"
         if (record := _read_checkpoint(checkpoint, signature)) and _valid_cues(record.get("cues"), self.duration):
-            progress("translate", 0.55)
+            progress("translate", 0.55, current=total, total=total, unit="cues", reused=True)
             return record["cues"]
         require_translation_key(self.config, provider)
         translated = []
-        progress("translate", 0.38)
+        progress("translate", 0.38, current=0, total=total, unit="cues")
         for batch in _translation_batches(self.source_cues, provider):
             check_cancel(cancel)
             result = providers.translate(batch, target, provider, self.config, cancel)
             translated.extend(dict(cue, text=result[cue["id"]]) for cue in batch)
-            progress("translate", 0.38 + 0.17 * len(translated) / len(self.source_cues))
+            progress("translate", 0.38 + 0.17 * len(translated) / total,
+                     current=len(translated), total=total, unit="cues")
         check_cancel(cancel)
         _write_checkpoint(checkpoint, signature, cues=translated)
         return translated
@@ -401,39 +587,94 @@ class Pipeline:
     def _match_volc_voices(self, target: str, cancel: Event, progress: Progress) -> dict[str, str]:
         assert self.dialogue is not None
         candidates = volcengine.volc_voice_candidates(target, self.config)
+        groups: dict[str, list[dict]] = {}
+        unassigned = []
+        for cue in self.source_cues:
+            if speaker := cue.get("speaker"):
+                groups.setdefault(speaker, []).append(cue)
+            else:
+                unassigned.append(cue)
+        speakers = {f"speaker-{index}": group for index, group in enumerate(groups.values(), 1)}
+        if not speakers:
+            speakers, unassigned = {"speaker-1": unassigned}, []
+        total = len(speakers)
+        primary = max(speakers, key=lambda group: sum(cue["end_ms"] - cue["start_ms"] for cue in speakers[group]))
+        detection = _speaker_progress(self.source_cues, self.speaker_method)
+        reused = False
         if len(candidates) == 1:
-            voice = next(iter(candidates))
-            return {cue["id"]: voice for cue in self.source_cues}
+            detection["method"] = "manual"
+            choices = dict.fromkeys(speakers, next(iter(candidates)))
+        else:
+            progress("match_voice", 0.56, current=0, total=total, unit="speakers", speaker_detection=detection)
+            choices, reused = self._match_speakers(speakers, candidates, target, cancel, progress)
 
-        result = {}
-        progress("match_voice", 0.56)
-        choices = list(candidates.items())
+        names = {voice["id"]: voice["name"] for voice in volcengine.volc_voice_catalog()["voices"]}
+        summary = [
+            {"id": speaker, "voice_id": voice, "voice_name": names.get(voice, voice),
+             "cue_count": len(speakers[speaker]) + (len(unassigned) if speaker == primary else 0)}
+            for speaker, voice in choices.items()
+        ]
+        progress("match_voice", 0.65, current=total, total=total, unit="speakers", reused=reused,
+                 speaker_detection=detection, speakers=summary, phase=None)
+        return {
+            **{cue["id"]: choices[speaker] for speaker, cues in speakers.items() for cue in cues},
+            **dict.fromkeys((cue["id"] for cue in unassigned), choices[primary]),
+        }
+
+    def _match_speakers(
+        self, speakers: dict[str, list[dict]], candidates: dict[str, str], target: str, cancel: Event, progress: Progress,
+    ) -> tuple[dict[str, str], bool]:
+        assert self.dialogue is not None
+        result: dict[str, str] = {}
+        groups = list(speakers.items())
+        distinct = len(candidates) >= len(speakers)
+        reused = True
         model = self.config["volc_voice_match_model"]
         with TemporaryDirectory(prefix="voice-samples-", dir=self.work) as directory:
             folder = Path(directory)
-            for offset in range(0, len(self.source_cues), 4):
+            for offset in range(0, len(groups), _SPEAKERS_PER_VOICE_REQUEST):
                 check_cancel(cancel)
-                batch = self.source_cues[offset:offset + 4]
-                signature = _fingerprint((self.source_signature, target, model, choices, batch))
-                checkpoint = self.work / f"voices-{target}-{offset}.json"
+                batch = groups[offset:offset + _SPEAKERS_PER_VOICE_REQUEST]
+                used = set(result.values())
+                available = {voice: profile for voice, profile in candidates.items() if not distinct or voice not in used}
+                signature = _fingerprint((self.source_signature, target, model, list(available.items()), batch))
+                checkpoint = self.work / f"speaker-voices-{target}-{offset}.json"
                 cached = _read_checkpoint(checkpoint, signature)
                 voices = cached.get("voices") if cached else None
-                if not isinstance(voices, dict) or set(voices) != {cue["id"] for cue in batch} or any(
-                    not isinstance(voice, str) or voice not in candidates for voice in voices.values()
-                ):
+                cached_assignment = (
+                    isinstance(voices, dict) and set(voices) == {speaker for speaker, _ in batch}
+                    and all(isinstance(voice, str) and voice in available for voice in voices.values())
+                    and (not distinct or len(set(voices.values())) == len(batch))
+                )
+                if not cached_assignment:
+                    reused = False
+                    fraction = 0.56 + 0.09 * len(result) / len(speakers)
+                    progress("match_voice", fraction, current=len(result), total=len(speakers), unit="speakers",
+                             phase="preparing_samples")
                     samples = []
-                    for index, cue in enumerate(batch):
-                        start, end = cue["start_ms"], cue["end_ms"]
-                        size = min(1800, end - start)
-                        center = start + (end - start - size) // 2
-                        path = folder / f"sample-{index}.wav"
-                        media.cut_audio(self.dialogue, center, center + size, path, 16000, cancel)
-                        samples.append((cue["id"], path))
-                    voices = providers.volc_match_voices(samples, candidates, target, self.config, cancel)
+                    for speaker, cues in batch:
+                        path = folder / f"{speaker}.wav"
+                        _write_speaker_sample(self.dialogue, cues, path, folder / "excerpt.wav", cancel)
+                        samples.append((speaker, path))
+                    progress("match_voice", fraction, current=len(result), total=len(speakers), unit="speakers",
+                             phase="waiting_model")
+                    voices = providers.volc_match_voices(samples, available, target, self.config, cancel)
+                    if distinct:
+                        assigned = set()
+                        for speaker, path in samples:
+                            if voices[speaker] in assigned:
+                                remaining = {
+                                    voice: profile for voice, profile in available.items() if voice not in voices.values()
+                                }
+                                voices[speaker] = providers.volc_match_voices(
+                                    [(speaker, path)], remaining, target, self.config, cancel,
+                                )[speaker]
+                            assigned.add(voices[speaker])
                     _write_checkpoint(checkpoint, signature, voices=voices)
-                result.update(voices)
-                progress("match_voice", 0.56 + 0.09 * len(result) / len(self.source_cues))
-        return result
+                result.update((speaker, voices[speaker]) for speaker, _ in batch)
+                progress("match_voice", 0.56 + 0.09 * len(result) / len(speakers),
+                         current=len(result), total=len(speakers), unit="speakers", reused=cached_assignment, phase=None)
+        return result, reused
 
     def _synthesize(
         self, cues: list[dict], target: str, cancel: Event, progress: Progress, *,
@@ -449,6 +690,7 @@ class Pipeline:
         rendered = []
         pending_audio: dict[int, tuple[bytes, dict]] = {}
         synthesis_start = 0.65 if voices is not None else 0.56
+        progress("synthesize", synthesis_start, current=0, total=len(cues), unit="cues")
 
         def synthesis_config(index: int) -> dict:
             if voices is None:
@@ -528,7 +770,8 @@ class Pipeline:
             for position in range(index, last + 1):
                 pending_audio.pop(position, None)
             index = last + 1
-            progress("synthesize", synthesis_start + (0.92 - synthesis_start) * index / len(cues))
+            progress("synthesize", synthesis_start + (0.92 - synthesis_start) * index / len(cues),
+                     current=index, total=len(cues), unit="cues")
         cues[:] = rendered
         return clips
 
@@ -542,7 +785,7 @@ class Pipeline:
         clips = []
         cues = []
         previous_end = 0
-        progress("interpret", 0.40)
+        progress("interpret", 0.40, current=0, total=len(windows), unit="segments")
         for index, (start, end) in enumerate(windows, 1):
             check_cancel(cancel)
             next_start = windows[index][0] if index < len(windows) else self.duration
@@ -573,7 +816,8 @@ class Pipeline:
             fitted_start, previous_end, audio = fitted
             clips.append((fitted_start, audio))
             cues.extend(_approximate_captions(text.strip(), fitted_start, previous_end))
-            progress("interpret", 0.40 + 0.52 * index / len(windows))
+            progress("interpret", 0.40 + 0.52 * index / len(windows),
+                     current=index, total=len(windows), unit="segments")
         return order_cues(cues), clips
 
     def _interpreted_audio(

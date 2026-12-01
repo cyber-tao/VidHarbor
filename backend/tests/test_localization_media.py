@@ -3,6 +3,7 @@ import shutil
 import subprocess
 import threading
 import wave
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -27,6 +28,30 @@ def _write_wave(path, samples, rate):
         channels = 1 if samples.ndim == 1 else samples.shape[1]
         audio.setparams((channels, 2, rate, len(samples), "NONE", "not compressed"))
         audio.writeframes(samples.astype("<i2").tobytes())
+
+
+def test_separation_reports_audio_seconds_written_by_the_child(tmp_path, monkeypatch):
+    mix = tmp_path / "source.wav"
+    rate = media.SOURCE_RATE
+    samples = np.zeros(rate * 3, dtype="<i2")
+    _write_wave(mix, samples, rate)
+    monkeypatch.setattr(media, "find_spec", lambda _: True)
+    monkeypatch.setattr(media, "_ensure_model", lambda *args: None)
+    ticks = []
+
+    def capture(command, cancel, *, on_wait=None, **kwargs):
+        if on_wait:
+            dialogue, background = map(Path, command[4:6])
+            _write_wave(dialogue, samples[:rate], rate)
+            on_wait()
+            on_wait()
+            _write_wave(dialogue, samples, rate)
+            _write_wave(background, samples, rate)
+        return b"", ""
+
+    monkeypatch.setattr(media, "_capture", capture)
+    media.separate(mix, tmp_path, "unused", None, on_progress=lambda *args: ticks.append(args))
+    assert ticks == [(0, 3), (1, 3), (3, 3)]
 
 
 @_NEEDS_FFMPEG
