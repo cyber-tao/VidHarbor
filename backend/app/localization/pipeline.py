@@ -267,7 +267,7 @@ class Pipeline:
             settings_fields += ("volc_voice_match_model",)
         options_fields = ("mode", "audio_stream", "subtitle_id", "subtitle_stream", "source_language", "asr_provider")
         return _fingerprint({
-            "schema": 4 if self._use_volc_speakers() else 1,
+            "schema": 3 if self._use_volc_speakers() else 1,
             "media": (str(self.path), info.st_size, info.st_mtime_ns),
             "subtitles": self.subtitles,
             "options": {key: self.options[key] for key in options_fields},

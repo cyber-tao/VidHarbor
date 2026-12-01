@@ -300,8 +300,7 @@ def volc_asr(
         },
     }
     if speaker_info:
-        # Explicit VAD makes the nonstream service split a final utterance at speaker changes.
-        request["request"].update(enable_speaker_info=True, ssd_version="200", end_window_size=800)
+        request["request"].update(enable_speaker_info=True, ssd_version="200")
     segments: dict[int, dict] = {}
     detected = locale.split("-", 1)[0] if locale else "auto"
     has_final_transcript = False
