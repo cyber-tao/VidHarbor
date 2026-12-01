@@ -288,6 +288,8 @@ WantedBy=default.target
 
 在「设置 → 字幕与配音」配置服务，再到视频详情页手动新建任务。可一次选择多个目标语种，生成翻译字幕、按字幕配音或原声传译。已有字幕优先用于翻译，缺少可用源字幕时调用 ASR。详情页可切换原声和 AI 配音，并下载 SRT、VTT 和配音 MP4。
 
+已完成的任务可点击「删除结果」，移除该版本生成的文件。配音版本包含 MP4 和该任务生成的所有字幕。原始视频、原有字幕和其他版本会保留。
+
 模型可选择预置值，也可自行输入。保存设置后，可分别测试各模型。测试向所选服务发送内置短样本，并显示请求是否成功。
 
 - **OpenAI** 支持字幕翻译、ASR、按字幕配音和原声传译。Base URL 默认为 `https://api.openai.com/v1`，可填写兼容服务的完整 API 前缀。字幕翻译可选 Responses API 或 Chat Completions API。原声传译可用专用 Realtime Translate WebSocket，或使用固定合成音色的 Chat Audio。
@@ -295,7 +297,7 @@ WantedBy=default.target
 
 选择「原声传译」后，可切换火山原声参考配音或 OpenAI 原声直译。字幕翻译、识别和合成均选用火山时，默认使用火山，其余情况默认使用 OpenAI。API 可省略 `interpret_provider` 以自动选择，也可明确传入 `volc` 或 `openai`。指定 `volc` 时，未指定的环节使用 Agent Plan，显式冲突的选择会被拒绝。
 
-火山原声参考配音使用 `doubao-seed-2.1-lite` 分析分离后的短对白，为每段字幕匹配目标语种的豆包预设音色，再结合原声的表达线索合成译文。为目标语种指定的音色优先生效。可通过 `[localization].volc_voice_match_model` 选择套餐支持的音频理解模型。 [方舟音频理解](https://docs.volcengine.com/docs/ark/audio-understanding?lang=zh)
+火山原声参考配音使用 `doubao-seed-2.1-lite` 听取分离后的短对白，对照目标语种的豆包预设音色描述，估计哪种音色接近原声，再结合原声的表达线索合成译文。为目标语种指定的音色优先生效。没有内置音色池的语种会使用全局默认音色，所用音色需支持该语种。可通过 `[localization].volc_voice_match_model` 选择套餐支持的音频理解模型。 [方舟音频理解](https://docs.volcengine.com/docs/ark/audio-understanding?lang=zh)
 
 保存后，点击「音色匹配模型 → 测试」，用内置短样本检查选音色和语音合成。也可请求 `POST /api/settings/localization/test`，传入 `{"provider":"volc","capability":"interpret"}`。
 

@@ -8,7 +8,7 @@ const props = defineProps({
   video: { type: Object, required: true },
   tasks: { type: Array, required: true },
 })
-const emit = defineEmits(['update-task'])
+const emit = defineEmits(['update-task', 'delete-result'])
 
 const source = ref(null)
 const expanded = ref(false)
@@ -16,6 +16,9 @@ const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
 const errorEl = ref(null)
+const titleEl = ref(null)
+const deleteDialog = ref(null)
+const deleteTarget = ref(null)
 const mode = ref('dub')
 const targets = ref([])
 const audio = ref('')
@@ -148,12 +151,31 @@ function retry(task) {
     emit('update-task', result.task)
   })
 }
+
+function confirmDelete(task) {
+  deleteTarget.value = task
+  deleteDialog.value.returnValue = ''
+  deleteDialog.value.showModal()
+}
+
+function onDeleteDialogClose() {
+  const task = deleteTarget.value
+  const confirmed = deleteDialog.value.returnValue === 'delete'
+  deleteTarget.value = null
+  if (!task || !confirmed) return
+  return act(async () => {
+    await api.deleteLocalizationResult(props.video.id, task.id)
+    emit('delete-result', task)
+    await nextTick()
+    titleEl.value?.focus()
+  })
+}
 </script>
 
 <template>
   <section aria-labelledby="localization-title" class="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <h2 id="localization-title" class="text-sm font-medium text-zinc-200">{{ t('localization.title') }}</h2>
+      <h2 id="localization-title" ref="titleEl" tabindex="-1" class="text-sm font-medium text-zinc-200">{{ t('localization.title') }}</h2>
       <button v-if="video.file_exists" type="button" :aria-expanded="expanded" aria-controls="localization-form"
         class="rounded-lg border border-indigo-500/50 px-3 py-2 text-xs text-indigo-300 hover:bg-indigo-500/15"
         @click="toggleForm">
@@ -291,6 +313,10 @@ function retry(task) {
           <a v-if="task.vtt_url" :href="task.vtt_url + '?download=true'" class="text-indigo-300 hover:underline">VTT</a>
           <a v-if="task.source_srt_url" :href="task.source_srt_url + '?download=true'" class="text-indigo-300 hover:underline">{{ t('localization.originalSrt') }}</a>
           <a v-if="task.mp4_url" :href="task.mp4_url + '?download=true'" class="text-indigo-300 hover:underline">MP4</a>
+          <button v-if="task.status === 'completed'" type="button" :disabled="busy"
+            class="text-red-300 hover:underline disabled:opacity-50" @click="confirmDelete(task)">
+            {{ t('localization.deleteResult') }}
+          </button>
           <button v-if="['failed', 'canceled'].includes(task.status)" type="button" :disabled="busy || active"
             class="text-indigo-300 hover:underline disabled:opacity-50" @click="retry(task)">
             {{ t('localization.retry') }}
@@ -298,5 +324,36 @@ function retry(task) {
         </div>
       </li>
     </ul>
+
+    <dialog ref="deleteDialog" aria-labelledby="localization-delete-title" aria-describedby="localization-delete-scope"
+      class="fixed inset-0 !m-auto h-fit max-h-[calc(100%-2rem)] w-[calc(100%-2rem)] max-w-sm overflow-auto rounded-xl border border-zinc-700 bg-zinc-900 p-5 text-zinc-200"
+      @close="onDeleteDialogClose">
+      <h1 id="localization-delete-title" class="text-sm font-semibold">{{ t('localization.deleteTitle') }}</h1>
+      <p id="localization-delete-scope" class="mt-2 text-sm leading-6 text-zinc-300">
+        {{ deleteTarget && t(deleteTarget.mp4_url ? 'localization.deleteDubScope' : 'localization.deleteSubtitleScope',
+          { language: languageLabel(deleteTarget.language) }) }}
+      </p>
+      <form method="dialog" class="mt-4 flex justify-end gap-2">
+        <button type="submit" value="keep" autofocus
+          class="rounded-lg border border-zinc-700 px-3 py-2 text-xs hover:bg-zinc-800">
+          {{ t('localization.keepResult') }}
+        </button>
+        <button type="submit" value="delete" class="rounded-lg bg-red-700 px-3 py-2 text-xs text-white hover:bg-red-600">
+          {{ t('localization.deleteResult') }}
+        </button>
+      </form>
+    </dialog>
   </section>
 </template>
+
+<style scoped>
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 65%);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+</style>

@@ -60,6 +60,7 @@ export const api = {
   localizationSource: (videoId) => api.get(`/api/videos/${videoId}/localizations/source`),
   createLocalization: (videoId, data) => api.post(`/api/videos/${videoId}/localizations`, data),
   cancelLocalization: (videoId, id) => api.del(`/api/videos/${videoId}/localizations/${id}`),
+  deleteLocalizationResult: (videoId, id) => api.del(`/api/videos/${videoId}/localizations/${id}/result`),
   retryLocalization: (videoId, id) => api.post(`/api/videos/${videoId}/localizations/${id}/retry`),
 
   // auth / cookies

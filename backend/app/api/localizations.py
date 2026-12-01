@@ -4,19 +4,24 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from starlette.types import Receive, Scope, Send
 
 from ..config import get_settings
 from ..db import get_sessionmaker
 from ..localization import media, providers, volcengine
 from ..localization.pipeline import embedded_subtitles, safe_media_path, validate_services
 from ..localization.timeline import LANGUAGES, language_tag
-from ..localization.worker import ACTIVE, artifact_dir, mutation_lock, publish, task_snapshot
+from ..localization.worker import (
+    ACTIVE, artifact_dir, mutation_lock, publish, register_artifact_reader, release_artifact_reader,
+    remove_result, task_snapshot,
+)
 from ..models import LocalizationTask, Video
 
 router = APIRouter(prefix="/api/videos/{video_id}/localizations")
@@ -53,6 +58,19 @@ class LocalizationRetry(BaseModel):
     interpret_protocol: Literal["realtime_translate", "chat_audio"] | None = None
 
 
+class _ArtifactResponse(FileResponse):
+    def __init__(self, task_id: int, path: Path, *, media_type: str, filename: str | None):
+        super().__init__(path, media_type=media_type, filename=filename)
+        self.task_id = task_id
+        register_artifact_reader(task_id)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            release_artifact_reader(self.task_id)
+
+
 def _video(session, video_id: int) -> Video:
     video = session.get(Video, video_id)
     if video is None:
@@ -62,7 +80,7 @@ def _video(session, video_id: int) -> Video:
 
 def _task(session, video_id: int, task_id: int) -> LocalizationTask:
     task = session.get(LocalizationTask, task_id)
-    if task is None or task.video_id != video_id:
+    if task is None or task.video_id != video_id or task.status == "deleted":
         raise HTTPException(404, "Localization not found.")
     return task
 
@@ -98,7 +116,7 @@ def localizations(video_id: int):
     with get_sessionmaker()() as session:
         _video(session, video_id)
         rows = session.scalars(select(LocalizationTask).where(
-            LocalizationTask.video_id == video_id,
+            LocalizationTask.video_id == video_id, LocalizationTask.status != "deleted",
         ).order_by(LocalizationTask.id.desc())).all()
         return {"tasks": [task_snapshot(task) for task in rows]}
 
@@ -226,12 +244,25 @@ def retry_localization(video_id: int, task_id: int, request: Request, body: Loca
     return {"task": snapshot}
 
 
+@router.delete("/{task_id}/result")
+def delete_localization_result(video_id: int, task_id: int):
+    with mutation_lock, get_sessionmaker()() as session:
+        task = _task(session, video_id, task_id)
+        if task.status != "completed":
+            raise HTTPException(409, "Only completed localization results can be deleted.")
+        try:
+            removed = remove_result(get_settings(), session, task)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+    return {"deleted": True} if removed else {"deleted": True, "cleanup_pending": True}
+
+
 @router.get("/{task_id}/{filename}")
 def localization_artifact(video_id: int, task_id: int, filename: str, download: bool = False):
     if filename not in _MEDIA_TYPES:
         raise HTTPException(404, "Artifact not found.")
     settings = get_settings()
-    with get_sessionmaker()() as session:
+    with mutation_lock, get_sessionmaker()() as session:
         task = _task(session, video_id, task_id)
         if task.status != "completed":
             raise HTTPException(404, "Artifact not found.")
@@ -239,4 +270,4 @@ def localization_artifact(video_id: int, task_id: int, filename: str, download: 
         if not path.resolve().is_relative_to(settings.library_root) or not path.is_file():
             raise HTTPException(404, "Artifact not found.")
         name = f"{video_id}-{task.language}-{filename}" if download else None
-    return FileResponse(path, media_type=_MEDIA_TYPES[filename], filename=name)
+        return _ArtifactResponse(task.id, path, media_type=_MEDIA_TYPES[filename], filename=name)

@@ -5,13 +5,17 @@ import shutil
 import subprocess
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from threading import Event
 from uuid import uuid4
 
+import anyio
 import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from starlette.responses import FileResponse
 
 from app.downloader.postprocess import run_ffprobe
 from app.downloader.ytdlp import DownloadCancelled
@@ -264,6 +268,167 @@ def _verify_dub(client, result, source_url, source_bytes, output):
     assert power[120 // 5, 0] > power[520 // 5, 0] / 2
     assert power[320 // 5, 1] > power[520 // 5, 1] / 2
     assert power[520 // 5, 0] > 50 * power[250 // 5, 0]
+
+
+@pytest.mark.parametrize("mode", ["subtitle", "dub"])
+def test_delete_localization_result_preserves_source_and_sibling(
+    client, source_video, monkeypatch, dubbing_audio, mode,
+):
+    from app.config import get_settings
+    from app.db import get_sessionmaker
+    from app.localization.worker import artifact_dir, bus
+    from app.models import LocalizationTask
+
+    url = source_video()
+    source_url = f"{url.removesuffix('/localizations')}/file"
+    source_bytes = client.get(source_url).content
+    _, pcm = dubbing_audio
+    monkeypatch.setattr(providers, "openai_asr", lambda *args: ("Original speech", "en"))
+    monkeypatch.setattr(providers, "translate", _translate)
+    monkeypatch.setattr(providers, "openai_tts", lambda *args: pcm)
+    tasks = _submit(client, url, ["fr", "ja"], mode=mode, asr_provider="openai", tts_provider="openai")
+    completed = _wait(client, url, tasks, "completed")
+    keep, result = (completed[task["id"]] for task in tasks)
+    job_id = result["id"]
+    endpoint = f"{url}/{job_id}/result"
+    settings = get_settings()
+    with get_sessionmaker()() as session:
+        directory = artifact_dir(settings, session.get(LocalizationTask, job_id))
+        assert directory.is_dir()
+
+    artifact_fields = ("srt_url", "vtt_url", "source_srt_url", "source_vtt_url", "mp4_url")
+    artifacts = [result[field] for field in artifact_fields if result[field]]
+    assert len(artifacts) == (5 if mode == "dub" else 4)
+    other_video = source_video()
+    assert client.delete(f"{other_video}/{job_id}/result").status_code == 404
+    assert all(client.get(path).status_code == 200 for path in artifacts)
+
+    client.cookies.clear()
+    assert client.delete(endpoint).status_code == 401
+    assert client.post("/api/auth/session", json={"token": "test-localization-auth"}).status_code == 200
+    events = []
+    monkeypatch.setattr(bus, "publish", lambda event, payload: events.append((event, payload)))
+    response = client.delete(endpoint)
+    assert response.status_code == 200 and response.json() == {"deleted": True}
+    assert ("localization", {"id": job_id, "video_id": result["video_id"], "deleted": True}) in events
+    assert client.get(url).json()["tasks"] == [keep]
+    assert client.delete(endpoint).status_code == 404
+    assert all(client.get(path).status_code == 404 for path in artifacts)
+    assert not directory.exists()
+    assert client.get(source_url).content == source_bytes
+    assert all(client.get(keep[field]).status_code == 200 for field in artifact_fields if keep[field])
+
+    [replacement] = _submit(client, url, ["ja"], asr_provider="openai")
+    assert replacement["id"] > job_id
+    _wait(client, url, [replacement], "completed")
+    assert all(client.get(path).status_code == 404 for path in artifacts)
+
+
+@pytest.mark.parametrize("delete_source", [False, True])
+def test_result_delete_rejects_incomplete_jobs_and_retries_file_cleanup(
+    client, source_video, monkeypatch, delete_source,
+):
+    from app.config import get_settings
+    from app.db import get_sessionmaker
+    from app.localization import worker
+    from app.models import LocalizationTask
+
+    url = source_video([("Retain this source subtitle", False)])
+    video_endpoint = url.removesuffix("/localizations")
+    video = client.get(video_endpoint).json()
+    [original] = video["subtitles"]
+    settings = get_settings()
+    with get_sessionmaker()() as session:
+        task = LocalizationTask(
+            video_id=video["id"], batch_id=uuid4().hex, language="ja",
+            options=json.dumps({"mode": "subtitle"}), status="failed", stage="failed",
+        )
+        session.add(task)
+        session.commit()
+        task_id = task.id
+        directory = worker.artifact_dir(settings, task)
+        directory.mkdir(parents=True)
+        artifact = directory / "subtitles.srt"
+        artifact.write_text("generated", encoding="utf-8")
+
+    endpoint = f"{url}/{task_id}/result"
+    assert client.delete(endpoint).status_code == 409
+    assert artifact.is_file()
+    with get_sessionmaker()() as session:
+        task = session.get(LocalizationTask, task_id)
+        task.status = task.stage = "completed"
+        session.commit()
+
+    real_rmtree = worker.shutil.rmtree
+
+    def occupied_result(path, *args, **kwargs):
+        if path == directory:
+            raise PermissionError("Simulated playback lock")
+        return real_rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker.shutil, "rmtree", occupied_result)
+        response = client.delete(endpoint)
+        assert response.status_code == 200 and response.json() == {"deleted": True, "cleanup_pending": True}
+        assert client.get(url).json() == {"tasks": []}
+        assert client.get(f"{url}/{task_id}/subtitles.srt").status_code == 404
+        assert artifact.is_file()
+        if delete_source:
+            removed = client.delete(video_endpoint)
+            assert removed.status_code == 200 and removed.json()["files_failed"] == 0
+            assert not directory.exists()
+            with get_sessionmaker()() as session:
+                assert session.get(LocalizationTask, task_id) is None
+            return
+
+    worker._prune_deleted_results(settings)
+    assert not directory.exists()
+    with get_sessionmaker()() as session:
+        task = session.get(LocalizationTask, task_id)
+        assert (task.status, task.stage) == ("deleted", "deleted")
+    assert client.get(video_endpoint).json()["subtitles"] == [original]
+
+
+def test_result_delete_keeps_inflight_range_response_readable(client, source_video, monkeypatch):
+    from app.config import get_settings
+    from app.db import get_sessionmaker
+    from app.localization import worker
+    from app.models import LocalizationTask
+
+    url = source_video([("Original", False)])
+    monkeypatch.setattr(providers, "translate", _translate)
+    [task] = _submit(client, url, ["ja"])
+    result = _wait(client, url, [task], "completed")[task["id"]]
+    settings = get_settings()
+    with get_sessionmaker()() as session:
+        directory = worker.artifact_dir(settings, session.get(LocalizationTask, task["id"]))
+    full = client.get(result["srt_url"]).content
+    reached_open, allow_open = Event(), Event()
+    open_file = FileResponse._open_file
+
+    @asynccontextmanager
+    async def delayed_open(response):
+        reached_open.set()
+        if not await anyio.to_thread.run_sync(allow_open.wait, 5):
+            pytest.fail("The file reader was not released")
+        async with open_file(response) as opened:
+            yield opened
+
+    monkeypatch.setattr(FileResponse, "_open_file", delayed_open)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(client.get, result["srt_url"], headers={"Range": "bytes=0-7"})
+        try:
+            assert reached_open.wait(5)
+            response = client.delete(f"{url}/{task['id']}/result")
+            assert response.json() == {"deleted": True, "cleanup_pending": True}
+            assert client.get(result["srt_url"]).status_code == 404
+            assert directory.is_dir()
+        finally:
+            allow_open.set()
+        served = pending.result(timeout=5)
+    assert served.status_code == 206 and served.content == full[:8]
+    worker._prune_deleted_results(settings)
+    assert not directory.exists()
 
 
 def test_dub_pipeline_uses_translated_cue_for_speech_and_captions(

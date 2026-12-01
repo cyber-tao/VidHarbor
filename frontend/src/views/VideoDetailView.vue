@@ -21,6 +21,7 @@ const activeSubId = ref(0)
 const subtitleDialog = ref(null)
 const activeVersion = ref('')
 const localizations = ref([])
+const removedTaskIds = new Set()
 const events = useEvents()
 let pendingSeek = null
 let pollTimer
@@ -31,6 +32,7 @@ async function load() {
   const id = route.params.id
   video.value = null
   localizations.value = []
+  removedTaskIds.clear()
   activeVersion.value = ''
   activeSubId.value = 0
   pendingSeek = null
@@ -59,17 +61,36 @@ watch(() => route.params.id, load)
 
 function mergeTask(task) {
   if (task.video_id !== video.value?.id) return
+  if (task.deleted) {
+    removeTask(task)
+    return
+  }
+  if (removedTaskIds.has(task.id)) return
   const existing = localizations.value.find(row => row.id === task.id)
   if (existing && existing.updated_at >= task.updated_at) return
   localizations.value = [task, ...localizations.value.filter(row => row.id !== task.id)]
     .sort((a, b) => b.id - a.id)
 }
 
+function removeTask(task) {
+  if (task.video_id !== video.value?.id) return
+  removedTaskIds.add(task.id)
+  if (activeVersion.value === String(task.id)) changeVersion('')
+  localizations.value = localizations.value.filter(row => row.id !== task.id)
+}
+
 async function refreshLocalizations() {
   const id = video.value?.id
   if (!id) return
+  const version = loadVersion
+  const existing = localizations.value
   try {
     const data = await api.localizations(id)
+    if (version !== loadVersion) return
+    const currentIds = new Set(data.tasks.map(task => task.id))
+    for (const task of existing) {
+      if (!currentIds.has(task.id)) removeTask(task)
+    }
     for (const task of data.tasks) mergeTask(task)
   } catch { /* Retry in the SSE reconnect or polling path. */ }
 }
@@ -100,7 +121,10 @@ const subList = computed(() => {
   }
   return [...original, ...generated]
 })
-watch(subList, applySubtitles, { flush: 'post' })
+watch(subList, list => {
+  if (activeSubId.value && !list.some(subtitle => subtitle.id === activeSubId.value)) activeSubId.value = 0
+  applySubtitles()
+}, { flush: 'post' })
 
 function versionLabel(task) {
   const modeKey = task.mode === 'interpret' && task.interpret_provider === 'volc'
@@ -112,11 +136,14 @@ function versionLabel(task) {
 }
 
 function selectVersion(event) {
+  changeVersion(event.target.value)
+}
+
+function changeVersion(option) {
   const el = videoEl.value
-  const option = event.target.value
-  const playback = pendingSeek || { time: el.currentTime, playing: !el.paused, rate: el.playbackRate }
+  const playback = pendingSeek || (el && { time: el.currentTime, playing: !el.paused, rate: el.playbackRate })
   activeVersion.value = option
-  pendingSeek = { ...playback, src: playerSrc.value }
+  pendingSeek = playback && { ...playback, src: playerSrc.value }
   if (option) activeSubId.value = 'generated-' + option
   applySubtitles()
 }
@@ -271,7 +298,8 @@ const codecLabel = computed(() => {
             <div class="mb-2 text-xs font-medium text-zinc-400">{{ t('videoDetail.description') }}</div>
             <div class="max-h-64 overflow-y-auto whitespace-pre-wrap text-[13px] leading-6 text-zinc-300">{{ video.description }}</div>
           </div>
-          <LocalizationPanel :key="video.id" :video="video" :tasks="localizations" @update-task="mergeTask" />
+          <LocalizationPanel :key="video.id" :video="video" :tasks="localizations"
+            @update-task="mergeTask" @delete-result="removeTask" />
         </div>
 
         <!-- Metadata & Subtitles -->

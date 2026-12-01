@@ -132,6 +132,7 @@ class LocalizationTask(Base):
     video_id: Mapped[int] = mapped_column(ForeignKey("videos.id", ondelete="CASCADE"), index=True)
     batch_id: Mapped[str] = mapped_column(String(32), index=True)
     language: Mapped[str] = mapped_column(String(32))
+    # Deleted results keep a tombstone to preserve the identity of their artifact URLs.
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     stage: Mapped[str] = mapped_column(String(32), default="pending")
     progress: Mapped[float] = mapped_column(Float, default=0)

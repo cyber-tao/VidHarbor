@@ -6,6 +6,7 @@ import logging
 import re
 import shutil
 import threading
+from collections import Counter
 from pathlib import Path
 
 from sqlalchemy import select
@@ -21,7 +22,10 @@ log = logging.getLogger("vidharbor.localization")
 ACTIVE = ("pending", "running")
 _KEEP_WORK = (*ACTIVE, "failed")
 _BATCH_ID = re.compile(r"[a-f0-9]{32}")
+_DELETE_FILES = "delete_files"
 mutation_lock = threading.RLock()
+_reader_lock = threading.Lock()
+_artifact_readers: Counter[int] = Counter()
 
 
 def artifact_dir(settings: Settings, task: LocalizationTask) -> Path:
@@ -43,6 +47,67 @@ def _regular_path(path: Path) -> bool:
 def _remove_tree(path: Path) -> None:
     if _regular_path(path):
         shutil.rmtree(path, ignore_errors=True)
+
+
+def register_artifact_reader(task_id: int) -> None:
+    with _reader_lock:
+        _artifact_readers[task_id] += 1
+
+
+def release_artifact_reader(task_id: int) -> None:
+    with _reader_lock:
+        _artifact_readers[task_id] -= 1
+        if not _artifact_readers[task_id]:
+            del _artifact_readers[task_id]
+
+
+def _purge_result_files(settings: Settings, task: LocalizationTask) -> bool:
+    with _reader_lock:
+        if _artifact_readers[task.id]:
+            return False
+    path = artifact_dir(settings, task)
+    if not _BATCH_ID.fullmatch(task.batch_id) or not _regular_path(path):
+        return False
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        if path.exists():
+            return False
+    except OSError:
+        return False
+    for parent in (path.parent, path.parent.parent):
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+    task.stage = "deleted"
+    return True
+
+
+def remove_result(settings: Settings, session, task: LocalizationTask) -> bool:
+    path = artifact_dir(settings, task)
+    if not _BATCH_ID.fullmatch(task.batch_id) or not _regular_path(path):
+        raise ValueError("The localization result directory is invalid.")
+    # Keep the ID reserved so old artifact URLs cannot resolve to a new task.
+    task.status, task.stage = "deleted", _DELETE_FILES
+    session.commit()
+    bus.publish("localization", {"id": task.id, "video_id": task.video_id, "deleted": True})
+    if _purge_result_files(settings, task):
+        session.commit()
+        return True
+    log.warning("Localization result %s file removal will be retried", task.id)
+    return False
+
+
+def _prune_deleted_results(settings: Settings) -> None:
+    with mutation_lock, get_sessionmaker()() as session:
+        tasks = session.scalars(select(LocalizationTask).where(
+            LocalizationTask.status == "deleted", LocalizationTask.stage == _DELETE_FILES,
+        )).all()
+        for task in tasks:
+            _purge_result_files(settings, task)
+        if tasks:
+            session.commit()
 
 
 def _prune_work(settings: Settings, batch: str | None = None) -> None:
@@ -111,6 +176,7 @@ class LocalizationWorker:
                 task.error = "Interrupted by a server restart. Retry to continue."
             session.commit()
         _prune_work(settings)
+        _prune_deleted_results(settings)
         self._thread.start()
 
     def wake(self) -> None:
@@ -142,7 +208,9 @@ class LocalizationWorker:
                 if next_batch:
                     self._run_batch(next_batch)
                     continue
-                _prune_work(get_settings())
+                settings = get_settings()
+                _prune_work(settings)
+                _prune_deleted_results(settings)
             except Exception:  # noqa: BLE001
                 log.exception("Could not dispatch localization tasks")
             self._wake.wait(timeout=2)
