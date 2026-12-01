@@ -425,8 +425,9 @@ def volc_match_voices(
         ])
 
     label = "Volcengine Agent Plan voice matching"
+    model = _setting(cfg, "volc_voice_match_model", "doubao-seed-2.1-lite")
     body = {
-        "model": _setting(cfg, "volc_voice_match_model", "doubao-seed-2.1-lite"),
+        "model": model,
         "messages": [
             {"role": "system", "content": (
                 "Each audio sample contains representative excerpts for one speaker already separated by the caller. "
@@ -440,6 +441,30 @@ def volc_match_voices(
             {"role": "user", "content": content},
         ],
     }
+    if model in {"doubao-seed-2.1-lite", "doubao-seed-2-1-lite-260915"}:
+        assignment = {
+            "type": "object",
+            "required": ["id", "voice"],
+            "additionalProperties": False,
+            "properties": {
+                "id": {"type": "string", "enum": list(cue_ids_by_alias)},
+                "voice": {"type": "string", "enum": list(voice_ids)},
+            },
+        }
+        body["thinking"] = {"type": "disabled"}
+        body["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "speaker_voice_assignments",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "required": ["matches"],
+                    "additionalProperties": False,
+                    "properties": {"matches": {"type": "array", "items": assignment}},
+                },
+            },
+        }
     raw = asyncio.run(_volc_stream_text(
         f"{VOLC_AGENT_PLAN_API}/chat/completions", "chat_completions", label, headers, body, cancel,
     ))

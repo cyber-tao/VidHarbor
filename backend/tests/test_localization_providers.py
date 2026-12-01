@@ -377,6 +377,14 @@ def test_volc_voice_matching_sends_bounded_audio_and_maps_safe_aliases(tmp_path,
         assert request.headers["accept"] == "text/event-stream"
         body = json.loads(request.content)
         assert body["model"] == "doubao-seed-2.1-lite" and body["stream"] is True
+        assert body["thinking"] == {"type": "disabled"}
+        assert body["response_format"]["type"] == "json_schema"
+        schema = body["response_format"]["json_schema"]
+        assert schema["strict"] is True
+        assert schema["schema"]["properties"]["matches"]["items"]["properties"] == {
+            "id": {"type": "string", "enum": ["sample-1", "sample-2"]},
+            "voice": {"type": "string", "enum": ["voice-1", "voice-2"]},
+        }
         setup, sample_message = body["messages"]
         assert setup["role"] == "system" and "use it for all excerpts" in setup["content"]
         assert "different presets for different samples" in setup["content"]
@@ -478,7 +486,9 @@ def test_volc_voice_matching_rejects_missing_duplicate_and_untrusted_assignments
     sample.write_bytes(_pcm_wav(b"\x01\x02"))
 
     def handle(request):
-        assert json.loads(request.content)["model"] == "custom-plan-model"
+        body = json.loads(request.content)
+        assert body["model"] == "custom-plan-model"
+        assert "response_format" not in body and "thinking" not in body
         content = json.dumps({"matches": matches})
         return _sse_response({"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}, "[DONE]")
 
