@@ -131,6 +131,7 @@ def test_plan_asr_uses_official_protocol_and_combines_updated_cues(monkeypatch, 
             assert body["request"]["show_utterances"] is True
             assert "enable_speaker_info" not in body["request"]
             assert "ssd_version" not in body["request"]
+            assert "end_window_size" not in body["request"]
             assert {name: body["request"][name] for name in controls} == controls
             return [_asr_response({})]
         if sequence == 2:
@@ -183,6 +184,7 @@ def test_plan_asr_diarization_normalizes_utterance_ids_and_preserves_existing_tr
             assert body["request"]["enable_auto_lang"] is (source == "auto")
             assert body["request"].get("enable_speaker_info", False) is enable_speaker_info
             assert body["request"].get("ssd_version") == ("200" if enable_speaker_info else None)
+            assert body["request"].get("end_window_size") == (800 if enable_speaker_info else None)
             return [_asr_response({})]
         if sequence == 2:
             labeled = dict(first, additions={"speaker": 0}) if enable_speaker_info else first
