@@ -490,32 +490,49 @@ def fit_voice(
     return pcm + bytes(target_bytes - len(pcm))
 
 
+def dub_voice_bounds(start_ms: int, end_ms: int, previous_end_ms: int, next_start_ms: int) -> tuple[int, int]:
+    """Outer bounds available to a cue without extending an existing overlap."""
+    earliest = min(start_ms, max(0, previous_end_ms))
+    latest = end_ms if previous_end_ms > end_ms else max(end_ms, next_start_ms)
+    return earliest, latest
+
+
 def fit_dub_voice(
     pcm: bytes, start_ms: int, end_ms: int, previous_end_ms: int, next_start_ms: int,
     cancel: threading.Event | None, *, max_tempo: float = DEFAULT_DUB_TEMPO,
-    max_gap_ms: int = _DEFAULT_MAX_GAP_MS,
+    max_gap_ms: int | None = _DEFAULT_MAX_GAP_MS,
 ) -> tuple[int, int, bytes] | None:
-    """Fit a dub cue, borrowing at most max_gap_ms of free space on each side."""
+    """Fit a cue inside its neighbors. None allows the available pauses on the timeline."""
     _check_cancel(cancel)
-    if not 0 <= max_gap_ms <= _MAX_GAP_MS:
+    if max_gap_ms is not None and not 0 <= max_gap_ms <= _MAX_GAP_MS:
         raise ValueError("Maximum voice gap must be between 0 and 1500 milliseconds.")
+    if not 1 <= max_tempo <= MAX_DUB_TEMPO:
+        raise ValueError("Maximum voice tempo must be between 1.0 and 1.75.")
     if not pcm or len(pcm) % 2 or start_ms < 0 or end_ms <= start_ms:
         return None
 
-    def fit(start: int, end: int) -> tuple[int, int, bytes] | None:
-        fitted = fit_voice(pcm, end - start, cancel, max_tempo=max_tempo)
+    def fit(start: int, end: int, tempo_limit: float = max_tempo) -> tuple[int, int, bytes] | None:
+        fitted = fit_voice(pcm, end - start, cancel, max_tempo=tempo_limit)
         return (start, end, fitted) if fitted is not None else None
 
-    if (fitted := fit(start_ms, end_ms)) is not None:
+    preferred_tempo = min(DEFAULT_DUB_TEMPO, max_tempo) if max_gap_ms is None else max_tempo
+    if (fitted := fit(start_ms, end_ms, preferred_tempo)) is not None:
         return fitted
 
-    earliest = min(start_ms, max(0, previous_end_ms, start_ms - max_gap_ms))
-    latest = max(end_ms, min(next_start_ms, end_ms + max_gap_ms))
+    earliest, latest = dub_voice_bounds(start_ms, end_ms, previous_end_ms, next_start_ms)
     natural_ms = math.ceil(len(pcm) * 1000 / (2 * DUB_RATE))
-    # Allow for atempo's frame-level rounding without borrowing the entire gap.
+    # Allow for atempo's frame rounding when the onset has to move earlier.
     needed_ms = min(natural_ms, math.ceil(natural_ms / max_tempo) + 20)
-    right = min(latest, max(end_ms + 1, start_ms + needed_ms))
-    if right > end_ms and (fitted := fit(start_ms, right)) is not None:
+    if max_gap_ms is None:
+        # Keep the onset first, using only as much following space as this recording needs.
+        latest = min(latest, start_ms + natural_ms)
+        earliest = max(earliest, latest - natural_ms)
+        right = latest
+    else:
+        earliest = max(earliest, start_ms - max_gap_ms)
+        latest = min(latest, end_ms + max_gap_ms)
+        right = min(latest, max(end_ms + 1, start_ms + needed_ms))
+    if (right > end_ms or preferred_tempo < max_tempo) and (fitted := fit(start_ms, right)) is not None:
         return fitted
     if latest > right and (fitted := fit(start_ms, latest)) is not None:
         return fitted

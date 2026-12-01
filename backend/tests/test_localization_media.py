@@ -219,6 +219,29 @@ def test_fit_dub_voice_rejects_gap_above_supported_bound():
         media.fit_dub_voice(pcm, 1000, 2000, 0, 3500, None, max_gap_ms=1501)
 
 
+@_NEEDS_FFMPEG
+def test_timeline_fit_can_use_the_whole_following_pause_at_the_original_onset():
+    pcm = _tone(media.DUB_RATE, 1.963, 440).tobytes()
+    args = (pcm, 56_350, 56_470, 56_350, 57_590, None)
+    assert media.fit_dub_voice(*args, max_tempo=media.MAX_DUB_TEMPO) is None
+    fitted = media.fit_dub_voice(*args, max_tempo=media.MAX_DUB_TEMPO, max_gap_ms=None)
+    assert fitted is not None and fitted[:2] == (56_350, 57_590)
+    assert len(fitted[2]) == 1240 * media.DUB_RATE * 2 // 1000
+
+
+def test_timeline_fit_preserves_natural_audio_without_padding_to_a_distant_boundary():
+    pcm = _tone(media.DUB_RATE, 3.2, 440).tobytes()
+    fitted = media.fit_dub_voice(pcm, 100, 220, 0, 50_000, None, max_tempo=media.MAX_DUB_TEMPO, max_gap_ms=None)
+    assert fitted == (100, 3300, pcm)
+
+
+def test_timeline_fit_does_not_expand_an_overlap_with_a_longer_earlier_cue():
+    pcm = _tone(media.DUB_RATE, 1.963, 440).tobytes()
+    assert media.dub_voice_bounds(1000, 1120, 1500, 4000) == (1000, 1120)
+    assert media.fit_dub_voice(pcm, 1000, 1120, 1500, 4000, None, max_tempo=media.MAX_DUB_TEMPO,
+                               max_gap_ms=None) is None
+
+
 def test_cancel_before_processing_keeps_existing_output(tmp_path):
     cancel = threading.Event()
     cancel.set()

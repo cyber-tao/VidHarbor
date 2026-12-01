@@ -849,6 +849,36 @@ def test_tight_cross_speaker_cue_uses_bounded_tempo_without_borrowing_occupied_a
     assert clips[1][0] == cues[1]["start_ms"]
 
 
+def test_brief_utterance_uses_real_pause_before_requesting_a_rewrite(tmp_path, monkeypatch):
+    from app.config import Settings
+
+    pipeline = Pipeline(Settings(), tmp_path / "video.mp4", [], {"tts_provider": "volc", "llm_provider": "volc"}, tmp_path)
+    pipeline.config["volc_plan_api_key"] = "test-plan"
+    pipeline.dialogue, pipeline.duration = tmp_path / "dialogue.wav", 214_733
+    cues = [
+        {"id": "17", "start_ms": 55_270, "end_ms": 56_230, "text": "Don't worry."},
+        {"id": "18", "start_ms": 56_350, "end_ms": 56_470, "text": "Mm."},
+        {"id": "19", "start_ms": 57_590, "end_ms": 58_590, "text": "Still want a raise?"},
+    ]
+    pipeline.source_cues = [dict(cue) for cue in cues]
+    spoken = []
+
+    def synthesize(text, target, style, config, cancel):
+        spoken.append((text, config["volc_voice"]))
+        duration = 1.963 if text == "Mm." else 0.45
+        phase = 2 * np.pi * 440 * np.arange(round(media.DUB_RATE * duration)) / media.DUB_RATE
+        return (5000 * np.sin(phase)).astype("<i2").tobytes()
+
+    monkeypatch.setattr(volcengine, "volc_tts", synthesize)
+    monkeypatch.setattr(media, "voice_style", lambda *args: {})
+    monkeypatch.setattr(providers, "translate", lambda *args: pytest.fail("The original wording fits the actual pause"))
+    clips = pipeline._synthesize(cues, "en", Event(), lambda *args, **kwargs: None,
+                                 voices={"17": "alpha", "18": "alpha", "19": "beta"})
+    assert spoken == [("Don't worry.", "alpha"), ("Mm.", "alpha"), ("Still want a raise?", "beta")]
+    assert [(cue["start_ms"], cue["end_ms"]) for cue in cues] == [(55_270, 56_230), (56_350, 57_590), (57_590, 58_590)]
+    assert len(clips[1][1]) == (57_590 - 56_350) * media.DUB_RATE * 2 // 1000
+
+
 def test_retry_after_synthesis_failure_reuses_recognition_and_translation(
     client, source_video, monkeypatch, dubbing_audio,
 ):

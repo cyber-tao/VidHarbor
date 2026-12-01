@@ -140,6 +140,20 @@ def test_volc_translation_rejects_extras_without_fallback(mock_volc_stream):
     assert requests == ["https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions"]
 
 
+def test_shorten_sends_measured_speech_and_available_time(mock_volc_stream):
+    cue = dict(CUES[0], shorten=True, spoken_ms=4300, available_ms=2150)
+
+    def handle(request):
+        body = json.loads(request.content)
+        payload = json.loads(body["messages"][1]["content"])
+        assert payload["cues"] == [cue]
+        content = json.dumps({"translations": [{"id": "one", "text": "Hello!"}]})
+        return _sse_response({"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}, "[DONE]")
+
+    mock_volc_stream(handle)
+    assert providers.translate([cue], "en", "volc", VOLC_CONFIG, Event()) == {"one": "Hello!"}
+
+
 @pytest.mark.parametrize("protocol,events,detail", [
     ("chat_completions", [{"choices": [{"finish_reason": "length"}]}, "[DONE]"], "incomplete"),
     ("chat_completions", [{"choices": [{"delta": {"refusal": "private"}}]}], "rejected"),

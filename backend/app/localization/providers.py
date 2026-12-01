@@ -52,7 +52,9 @@ _TRANSLATION_INSTRUCTIONS = (
     "cues as context, but preserve one translation per ID without merging, omitting or adding "
     "cues. Keep the translation concise enough for its time slot. When shorten is true, "
     "rewrite the supplied text substantially more briefly in the target language for dubbing. "
-    "Use end_ms minus start_ms as the spoken time budget. For very short turns, keep just "
+    "When provided, available_ms is the spoken time budget including adjacent pauses and "
+    "spoken_ms is the measured length of the previous synthesis. Otherwise use end_ms minus start_ms. "
+    "For very short turns, keep just "
     "the essential wording and omit filler. Keep the key meaning. Do not add explanations."
 )
 _PLAN_JSON_INSTRUCTIONS = (
@@ -291,6 +293,9 @@ def translate(
     for original, entry in zip(cues, source, strict=True):
         if original.get("shorten"):
             entry["shorten"] = True
+            for field in ("available_ms", "spoken_ms"):
+                if field in original:
+                    entry[field] = original[field]
     cue_ids = {cue["id"] for cue in source}
     if len(cue_ids) != len(source):
         raise RuntimeError("Subtitle cue IDs must be unique")

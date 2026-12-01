@@ -744,22 +744,32 @@ class Pipeline:
             pending_audio[index] = generate(cue["text"], target, style, synthesis_config(index), cancel), style
             return pending_audio[index]
 
-        def fit(
-            pcm: bytes, first: int, last: int, *, max_tempo: float = media.DEFAULT_DUB_TEMPO,
-        ) -> tuple[int, int, bytes] | None:
+        def window(first: int, last: int) -> tuple[int, int, int, int]:
             next_start = cues[last + 1]["start_ms"] if last + 1 < len(cues) else self.duration
             end = max(cues[position]["end_ms"] for position in range(first, last + 1))
+            return cues[first]["start_ms"], end, rendered_end, next_start
+
+        def fit(pcm: bytes, first: int, last: int) -> tuple[int, int, bytes] | None:
             return media.fit_dub_voice(
-                pcm, cues[first]["start_ms"], end, rendered_end, next_start, cancel, max_tempo=max_tempo,
+                pcm, *window(first, last), cancel, max_tempo=media.MAX_DUB_TEMPO, max_gap_ms=None,
             )
 
         def fit_with_trim(pcm: bytes, position: int) -> tuple[bytes, tuple[int, int, bytes] | None]:
-            fitted = fit(pcm, position, position)
-            if fitted is None:
-                trimmed = media.trim_voice_edges(pcm)
-                if len(trimmed) < len(pcm):
-                    return trimmed, fit(trimmed, position, position)
-            return pcm, fitted
+            start, end = cues[position]["start_ms"], cues[position]["end_ms"]
+            original_slot = media.fit_voice(pcm, end - start, cancel)
+            if original_slot is not None:
+                return pcm, (start, end, original_slot)
+            trimmed = media.trim_voice_edges(pcm)
+            return trimmed, fit(trimmed, position, position)
+
+        def shorten(text: str, pcm: bytes, first: int, last: int) -> str:
+            slot = window(first, last)
+            left, right = media.dub_voice_bounds(*slot)
+            request = dict(
+                cues[first], text=text, end_ms=slot[1], shorten=True,
+                available_ms=right - left, spoken_ms=len(pcm) * 1000 // (2 * media.DUB_RATE),
+            )
+            return providers.translate([request], target, self.options["llm_provider"], config, cancel)[request["id"]]
 
         index = 0
         while index < len(cues):
@@ -771,16 +781,12 @@ class Pipeline:
             last = index
             llm = self.options["llm_provider"]
             if fitted is None and config[_TRANSLATION_KEYS[llm]]:
-                shorter = providers.translate([dict(cue, shorten=True)], target, llm, config, cancel)[cue["id"]]
+                shorter = shorten(text, pcm, index, index)
                 if shorter.strip() != text.strip():
                     shortened_pcm = generate(shorter, target, style, synthesis_config(index), cancel)
                     shortened_pcm, shortened_fit = fit_with_trim(shortened_pcm, index)
                     if shortened_fit is not None or len(shortened_pcm) < len(pcm):
                         pcm, text, fitted = shortened_pcm, shorter, shortened_fit
-            if fitted is None:
-                # Use the existing bounded tempo range only for a cue that still cannot fit.
-                fitted = fit(pcm, index, index, max_tempo=media.MAX_DUB_TEMPO)
-
             # Tight adjacent cues can share a playback slot rather than cutting a syllable.
             joined = pcm
             texts = [text]
@@ -804,19 +810,18 @@ class Pipeline:
                 voices[cues[position]["id"]] for position in range(index, group_last + 1)
             }) == 1
             if fitted is None and group_last > index and same_voice and config[_TRANSLATION_KEYS[llm]]:
-                group_end = max(cues[position]["end_ms"] for position in range(index, group_last + 1))
-                group = dict(cue, text="\n".join(texts), end_ms=group_end, shorten=True)
-                compact = providers.translate([group], target, llm, config, cancel)[cue["id"]]
+                compact = shorten("\n".join(texts), joined, index, group_last)
                 compact_pcm = generate(compact, target, style, synthesis_config(index), cancel)
                 fitted = fit(compact_pcm, index, group_last)
                 if fitted is not None:
                     text, last = compact, group_last
             if fitted is None:
                 start, end = cue["start_ms"], cue["end_ms"]
+                left, right = media.dub_voice_bounds(*window(index, index))
                 speech_ms = len(pcm) * 1000 // (2 * media.DUB_RATE)
                 raise ValueError(
                     f"Cue {cue['id']} at {start / 1000:.2f}s exceeds its available time "
-                    f"({end - start} ms for {speech_ms} ms of speech)."
+                    f"({end - start} ms in the source, {right - left} ms including pauses, {speech_ms} ms of speech)."
                 )
             start, end, aligned_pcm = fitted
             rendered.append(dict(cue, start_ms=start, end_ms=end, text=text))
