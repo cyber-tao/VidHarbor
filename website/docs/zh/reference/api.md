@@ -49,7 +49,7 @@
 | `POST /api/videos/{video_id}/localizations/{task_id}/retry` | 将失败或取消的任务重新排队。原声传译任务可在请求体填写 `interpret_protocol`，为此任务选择 `realtime_translate` 或 `chat_audio`。 |
 | `GET /api/videos/{video_id}/localizations/{task_id}/{filename}` | 提供已完成的 MP4、SRT、VTT，支持 Range。加 `?download=true` 按附件下载 |
 
-`localization` SSE 事件推送每种语言的最新任务状态。
+`localization` SSE 事件与任务列表返回相同的单语种任务状态。已完成的配音通过 `fallback_ranges` 返回保留原声的区间，每项为 `{start_ms, end_ms}`，单位为毫秒。连续回退的台词间隔不超过 1.2 秒时会连同句间原声合为一个区间，译字幕仍按各句时间显示。没有区间记录时返回空数组。
 
 ## 4. 热门榜单与定时任务 (`charts.py`, `schedules.py`) {#charts-schedules-api}
 

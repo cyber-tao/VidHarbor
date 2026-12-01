@@ -49,7 +49,7 @@ When `VIDHARBOR_TOKEN` (`TOKEN` in `.env`) is set, every `/api/*` endpoint excep
 | `POST /api/videos/{video_id}/localizations/{task_id}/retry` | Requeues a failed or canceled task. For direct speech translation, the optional `interpret_protocol` field selects `realtime_translate` or `chat_audio` for this task. |
 | `GET /api/videos/{video_id}/localizations/{task_id}/{filename}` | Serves completed MP4, SRT, or VTT artifacts with Range support. Add `?download=true` for an attachment |
 
-The `localization` SSE event carries the latest per-language task state.
+The `localization` SSE event carries the same per-language state as the task list. Completed dubs report `fallback_ranges` as an array of `{start_ms, end_ms}` for intervals that play the original dialogue. Consecutive restored lines up to 1.2 seconds apart share one interval so the original sound continues between them. Translated subtitles keep each line’s own timing. Results without recorded intervals return an empty array.
 
 ## 4. Trending Charts & Schedules (`charts.py`, `schedules.py`) {#charts-schedules-api}
 

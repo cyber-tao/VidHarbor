@@ -106,140 +106,78 @@ def test_trim_voice_edges_preserves_low_level_speech_peaks_and_rms(samples):
     assert media.trim_voice_edges(quiet + sample + quiet) == padding + sample + padding
 
 
-@pytest.mark.parametrize("pcm", [
-    b"", b"invalid", bytes(2 * media.DUB_RATE // 10 + 2),
-    bytes(2 * media.DUB_RATE // 100) + _tone(media.DUB_RATE, 0.005, 440).tobytes(),
-])
-def test_trim_voice_edges_leaves_invalid_silent_or_short_audio_unchanged(pcm):
-    assert media.trim_voice_edges(pcm) == pcm
+@pytest.mark.parametrize("pcm", [b"", b"invalid", bytes(4800)], ids=["empty", "odd-length", "silent"])
+def test_placement_rejects_invalid_or_silent_audio(pcm):
+    with pytest.raises(ValueError, match="invalid PCM|only silence"):
+        media.place_dub_voice(pcm, 1000, 1300, None)
+
+
+def test_placement_preserves_voice_samples_pauses_and_fixed_onset():
+    first = _tone(media.DUB_RATE, 0.3, 220).tobytes()
+    pause = bytes(media.DUB_RATE // 5)
+    last = _tone(media.DUB_RATE, 0.24, 440).tobytes()
+    pcm = first + pause + last + b"\x41\x00"
+    assert media.place_dub_voice(pcm, 1000, 2000, None) == (1000, 1641, pcm)
+    assert media.place_dub_voice(pcm, 1000, 1640, None) is None
 
 
 @_NEEDS_FFMPEG
-def test_fit_voice_bounds_adjustment_and_pads_exactly():
-    rate = media.DUB_RATE
-    short = _tone(rate, 0.5, 440).tobytes()
-    slightly_long = _tone(rate, 1.1, 440).tobytes()
-    too_long = _tone(rate, 1.4, 440).tobytes()
-    padded = media.fit_voice(short, 1000, None)
-    assert padded == short + bytes(rate)
-    compressed = media.fit_voice(slightly_long, 1000, None)
-    assert compressed is not None and len(compressed) == rate * 2
-    assert np.max(np.abs(np.frombuffer(compressed, dtype="<i2"))) > 1000
-    assert media.fit_voice(too_long, 1000, None) is None
-    assert media.fit_voice(b"invalid", 1000, None) is None
+def test_english_speech_fixture_keeps_every_sample_in_the_following_pause():
+    fixture = Path(media.__file__).parent / "fixtures" / "check-en.wav"
+    pcm = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(fixture), "-ar", str(media.DUB_RATE), "-ac", "1", "-f", "s16le", "pipe:1",
+    ])
+    trimmed = media.trim_voice_edges(pcm)
+    end = media.dub_window_end(3037, 4537, [(3037, 4537)])
+    start, stop, voice = media.place_dub_voice(pcm, 1000, end, None)
+    assert start == 1000 and stop == pytest.approx(3315, abs=1)
+    assert voice == trimmed and trimmed in pcm
+
+
+def test_placement_uses_only_confirmed_following_silence():
+    pauses = [(150, 400), (970, 1800), (2400, 2800)]
+    assert media.dub_window_end(960, 2400, pauses) == 960
+    assert media.dub_window_end(1000, 2300, pauses) == 1300
+    assert media.dub_window_end(1000, 1351, pauses) == 1175
+    assert media.dub_window_end(1000, 900, pauses) == 1000
+    assert media.dub_window_end(1800, 2000, pauses) == 1800
+    assert media.dub_window_end(3000, 3000, pauses) == 3000
+    pcm = _tone(media.DUB_RATE, 1.16, 220).tobytes()
+    end = media.dub_window_end(1000, 1351, pauses)
+    assert media.place_dub_voice(pcm, 0, end, None) == (0, 1160, pcm)
 
 
 @_NEEDS_FFMPEG
-def test_fit_voice_allows_opt_in_tempo_without_trimming_the_end():
-    rate = media.DUB_RATE
-    long_audio = _tone(rate, 1.14, 440).tobytes() + _tone(rate, 0.4, 660).tobytes()
-    assert media.fit_voice(long_audio, 1000, None) is None
-    compressed = media.fit_voice(long_audio, 1000, None, max_tempo=1.75)
-    assert compressed is not None and len(compressed) == 2 * rate
-    tail = np.frombuffer(compressed, dtype="<i2")[-rate // 5:]
-    spectrum = np.abs(np.fft.rfft(tail * np.hanning(len(tail))))
-    assert np.argmax(spectrum) * rate / len(tail) == pytest.approx(660, abs=5)
+def test_dialogue_silences_do_not_cross_quiet_speech_or_join_gaps(tmp_path):
+    path = tmp_path / "separated.wav"
+    rate = media.SOURCE_RATE
+    stereo = np.zeros((rate, 2), dtype="<i2")
+    stereo[rate // 5:2 * rate // 5, 0] = 100
+    stereo[3 * rate // 5:4 * rate // 5, 1] = -100
+    _write_wave(path, stereo, rate)
+    ranges = media.dialogue_silences(path, 1000, None)
+    np.testing.assert_allclose(ranges, [(0, 200), (400, 600), (800, 1000)], atol=1)
+    assert media.dub_window_end(290, 800, ranges) == 290
 
 
-def test_fit_voice_rejects_tempo_above_supported_bound():
-    pcm = _tone(media.DUB_RATE, 0.5, 440).tobytes()
-    with pytest.raises(ValueError, match="Maximum voice tempo"):
-        media.fit_voice(pcm, 1000, None, max_tempo=1.8)
-
-
-def test_fit_dub_voice_keeps_an_available_source_slot():
-    pcm = _tone(media.DUB_RATE, 0.5, 440).tobytes()
-    fitted = media.fit_dub_voice(pcm, 1000, 2000, 800, 2400, None)
-    assert fitted == (1000, 2000, pcm + bytes(media.DUB_RATE))
-
-
-def test_fit_dub_voice_prefers_the_following_gap():
-    pcm = _tone(media.DUB_RATE, 1.3, 440).tobytes()
-    fitted = media.fit_dub_voice(pcm, 1000, 2000, 700, 2350, None)
-    assert fitted is not None
-    start, end, audio = fitted
-    assert start == 1000 and 2000 < end < 2350
-    assert len(audio) == (end - start) * media.DUB_RATE * 2 // 1000
-
-
-def test_fit_dub_voice_uses_the_preceding_gap_when_the_next_cue_is_near():
-    pcm = _tone(media.DUB_RATE, 1.4, 440).tobytes()
-    fitted = media.fit_dub_voice(pcm, 1000, 2000, 850, 2040, None)
-    assert fitted is not None
-    start, end, audio = fitted
-    assert 850 <= start < 1000 and end == 2040
-    assert len(audio) == (end - start) * media.DUB_RATE * 2 // 1000
-
-
-def test_fit_dub_voice_preserves_existing_overlaps_without_expanding_them():
-    pcm = _tone(media.DUB_RATE, 0.5, 440).tobytes()
-    unchanged = media.fit_dub_voice(pcm, 1000, 2000, 1120, 1780, None)
-    assert unchanged is not None and unchanged[:2] == (1000, 2000)
-    longer = _tone(media.DUB_RATE, 1.3, 440).tobytes()
-    borrowed = media.fit_dub_voice(longer, 1000, 2000, 700, 1780, None)
-    assert borrowed is not None
-    assert 700 <= borrowed[0] < 1000 and borrowed[1] == 2000
-    assert media.fit_dub_voice(longer, 1000, 2000, 1120, 1780, None) is None
-
-
-def test_fit_dub_voice_keeps_oversized_audio_infeasible():
-    oversized = _tone(media.DUB_RATE, 3, 440).tobytes()
-    assert media.fit_dub_voice(oversized, 400, 1600, 0, 3000, None) is None
-
-
-@_NEEDS_FFMPEG
-def test_fit_dub_voice_higher_tempo_stays_inside_the_available_gap():
-    pcm = _tone(media.DUB_RATE, 2, 440).tobytes()
-    assert media.fit_dub_voice(pcm, 1000, 2000, 1000, 2300, None) is None
-    fitted = media.fit_dub_voice(pcm, 1000, 2000, 1000, 2300, None, max_tempo=1.75)
-    assert fitted is not None
-    start, end, audio = fitted
-    assert start == 1000 and 2000 < end <= 2300
-    assert len(audio) == (end - start) * media.DUB_RATE * 2 // 1000
-    assert media.fit_dub_voice(pcm, 1000, 2000, 1000, 2000, None, max_tempo=1.75) is None
-
-
-@_NEEDS_FFMPEG
-def test_fit_dub_voice_can_use_wider_existing_silence_on_both_sides():
-    pcm = _tone(media.DUB_RATE, 5.9, 440).tobytes()
-    previous_end, start, end, next_start = 84_372, 84_692, 86_852, 88_002
-    options = {"max_tempo": 1.75, "max_gap_ms": 1200}
-    assert media.fit_dub_voice(pcm, start, end, previous_end, next_start, None, max_tempo=1.75) is None
-    fitted = media.fit_dub_voice(pcm, start, end, previous_end, next_start, None, **options)
-    assert fitted is not None
-    fitted_start, fitted_end, audio = fitted
-    assert previous_end <= fitted_start < start < end < fitted_end <= next_start
-    assert len(audio) == (fitted_end - fitted_start) * media.DUB_RATE * 2 // 1000
-    assert media.fit_dub_voice(pcm, start, end, start, next_start, None, **options) is None
-
-
-def test_fit_dub_voice_rejects_gap_above_supported_bound():
-    pcm = _tone(media.DUB_RATE, 0.5, 440).tobytes()
-    with pytest.raises(ValueError, match="Maximum voice gap"):
-        media.fit_dub_voice(pcm, 1000, 2000, 0, 3500, None, max_gap_ms=1501)
-
-
-@_NEEDS_FFMPEG
-def test_timeline_fit_can_use_the_whole_following_pause_at_the_original_onset():
-    pcm = _tone(media.DUB_RATE, 1.963, 440).tobytes()
-    args = (pcm, 56_350, 56_470, 56_350, 57_590, None)
-    assert media.fit_dub_voice(*args, max_tempo=media.MAX_DUB_TEMPO) is None
-    fitted = media.fit_dub_voice(*args, max_tempo=media.MAX_DUB_TEMPO, max_gap_ms=None)
-    assert fitted is not None and fitted[:2] == (56_350, 57_590)
-    assert len(fitted[2]) == 1240 * media.DUB_RATE * 2 // 1000
-
-
-def test_timeline_fit_preserves_natural_audio_without_padding_to_a_distant_boundary():
-    pcm = _tone(media.DUB_RATE, 3.2, 440).tobytes()
-    fitted = media.fit_dub_voice(pcm, 100, 220, 0, 50_000, None, max_tempo=media.MAX_DUB_TEMPO, max_gap_ms=None)
-    assert fitted == (100, 3300, pcm)
-
-
-def test_timeline_fit_does_not_expand_an_overlap_with_a_longer_earlier_cue():
-    pcm = _tone(media.DUB_RATE, 1.963, 440).tobytes()
-    assert media.dub_voice_bounds(1000, 1120, 1500, 4000) == (1000, 1120)
-    assert media.fit_dub_voice(pcm, 1000, 1120, 1500, 4000, None, max_tempo=media.MAX_DUB_TEMPO,
-                               max_gap_ms=None) is None
+def test_original_dialogue_copies_each_native_stereo_sample_once_inside_ranges(tmp_path):
+    path, masked = tmp_path / "stem.wav", tmp_path / "original-ranges.wav"
+    rate = media.SOURCE_RATE
+    signal = _tone(rate, 1.45, 228)
+    stereo = np.column_stack((signal, -signal))
+    _write_wave(path, stereo, rate)
+    ranges = [(813, 990), (371, 480), (400, 590), (420, 475)]
+    media._write_original_dialogue(masked, [(a, media.OriginalDialogue(path, b)) for a, b in ranges], 1450, None)
+    expected = np.zeros_like(stereo[:round(rate * .99)])
+    for start_ms, end_ms in ranges:
+        section = slice(round(start_ms * rate / 1000), round(end_ms * rate / 1000))
+        expected[section] = stereo[section]
+    with wave.open(str(masked), "rb") as result:
+        assert (result.getframerate(), result.getnchannels(), result.getsampwidth()) == (rate, 2, 2)
+        assert result.getnframes() == len(expected)
+        assert result.readframes(len(expected)) == expected.tobytes()
+    with pytest.raises(ValueError, match="exceeds"):
+        media._write_original_dialogue(masked, [(1400, media.OriginalDialogue(path, 1480))], 1450, None)
 
 
 def test_cancel_before_processing_keeps_existing_output(tmp_path):
@@ -289,13 +227,15 @@ def test_voice_style_detects_rising_delivery(tmp_path):
     _write_wave(path, voice, rate)
 
     style = media.voice_style(path, 0, 1000, "Look at this!", None)
-    assert 1.0 < style["speed"] <= 1.25
-    assert style["pitch"] >= 2
+    assert "speed" not in style and "pitch" not in style
+    assert "pace" not in style["instructions"]
     assert "rising" in style["instructions"]
+    assert media.voice_style(path, 0, 1000, "Much more text in the same subtitle slot", None) == style
 
 
 @_NEEDS_FFMPEG
-def test_dubbing_retains_video_music_and_effects_at_original_timestamps(tmp_path):
+@pytest.mark.parametrize("fallback", [False, True])
+def test_dubbing_retains_video_music_and_effects_at_original_timestamps(tmp_path, fallback):
     original, output = tmp_path / "original.mp4", tmp_path / "dub.mp4"
     subprocess.run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
@@ -324,12 +264,26 @@ def test_dubbing_retains_video_music_and_effects_at_original_timestamps(tmp_path
     effects = _tone(rate, 2, 330, level=0.08)
     _write_wave(background, np.column_stack((music, effects)), rate)
     new_voice = _tone(media.DUB_RATE, 0.5, 440).tobytes()
-    media.render_dub(original, background, [(750, new_voice)], duration, output, None)
+    clips = [(750, new_voice)]
+    subtitles = tmp_path / "fallback.srt" if fallback else None
+    if subtitles:
+        subtitles.write_text("1\n00:00:00,100 --> 00:00:00,500\n回退对白\n", encoding="utf-8")
+        stem = tmp_path / "original-dialogue.wav"
+        dialogue = _tone(rate, 2, 780)
+        left_only = _tone(rate, 2, 555, level=0.08)
+        _write_wave(stem, np.column_stack((dialogue + left_only, -dialogue)), rate)
+        clips.append((100, media.OriginalDialogue(stem, 500)))
+    media.render_dub(original, background, clips, duration, output, None, fallback_subtitles=subtitles)
     assert original.read_bytes() == before
     streams = run_ffprobe(output)["streams"]
-    assert [(stream["codec_type"], stream["codec_name"]) for stream in streams] == [
-        ("video", "h264"), ("audio", "aac"),
-    ]
+    types = [(stream["codec_type"], stream["codec_name"]) for stream in streams]
+    assert types == [("video", "h264"), ("audio", "aac")] + ([("subtitle", "mov_text")] if fallback else [])
+    if fallback:
+        assert streams[-1]["disposition"]["default"] and streams[-1]["disposition"]["forced"]
+        extracted_srt = subprocess.check_output([
+            "ffmpeg", "-loglevel", "error", "-i", str(output), "-map", "0:s:0", "-f", "srt", "pipe:1",
+        ]).decode("utf-8")
+        assert "00:00:00,100 --> 00:00:00,500" in extracted_srt and "回退对白" in extracted_srt
     assert abs(float(streams[1]["duration"]) - 2.0) < 0.05
 
     decoded = subprocess.check_output([
@@ -347,3 +301,11 @@ def test_dubbing_retains_video_music_and_effects_at_original_timestamps(tmp_path
     assert amplitude(1, 43_200, 330) > left_voice / 5
     assert left_voice > 100 * amplitude(0, 43_200, 220)
     assert left_voice > 100 * amplitude(0, 0, 440)
+    if fallback:
+        assert amplitude(0, 9600, 780) > left_voice / 2
+        assert amplitude(1, 9600, 780) > left_voice / 2
+        assert amplitude(0, 9600, 555) > 50 * amplitude(1, 9600, 555)
+        assert amplitude(0, 9600, 780) > 100 * amplitude(0, 43_200, 780)
+        # The two antiphase components must still cancel when the final file is downmixed.
+        mono = stereo[9600:19_200].astype(np.float64).mean(axis=1)
+        assert abs(np.fft.rfft(mono * np.hanning(len(mono)))[780 // 5]) < left_voice / 50

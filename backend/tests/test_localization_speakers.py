@@ -77,6 +77,23 @@ def test_existing_subtitle_text_and_timing_survive_asr_alignment():
     ]
 
 
+def test_matched_source_words_set_dub_onset_without_moving_the_editorial_subtitle(tmp_path):
+    pipeline = _pipeline(tmp_path)
+    pipeline.duration = 3000
+    pipeline.silences = [(1300, 1800)]
+    pipeline.dialogue = tmp_path / "dialogue.wav"
+    subs = order_cues([_cue(500, 1500, text="Ready?"), _cue(1800, 2600, text="Go!")])
+    recognized = [_cue(400, 1400, "host", "ready"), _cue(1750, 2500, "guest", "go")]
+    recognized[0].update(speech_start_ms=450, speech_end_ms=1300)
+    pipeline.source_cues = _label_subtitle_speakers(subs, recognized)
+    assert pipeline.source_cues[0]["start_ms"] == 500
+    timed = pipeline._timed_cues(Event())
+    # Only the 450 ms of verified pause before the next real onset is available.
+    assert [(cue["start_ms"], cue["end_ms"]) for cue in timed] == [(450, 1300), (1750, 2500)]
+    assert timed[0]["available_ms"] == 850 + 225
+    assert timed[0]["context_after"] == "Go!" and timed[1]["context_before"] == "Ready?"
+
+
 def test_repeated_cached_asr_reuses_separated_audio_and_invalidates_translation(monkeypatch, tmp_path):
     pipeline = _pipeline(tmp_path)
     pipeline.options.update(audio_stream=None, source_language="auto")
@@ -143,6 +160,9 @@ def test_long_asr_utterance_is_split_at_verified_local_speaker_changes(monkeypat
         cues, tmp_path / "speech.wav", Event(), lambda stage, fraction, **detail: events.append((stage, detail)),
     )
     assert [cue["speaker"] for cue in result] == ["host", "guest", "host", "guest", "host"]
+    assert [(cue["speech_start_ms"], cue["speech_end_ms"]) for cue in result[2:]] == [
+        (4100, 4900), (5250, 6050), (7300, 8200),
+    ]
     assert [(cue["start_ms"], cue["end_ms"]) for cue in result[2:]] == [(4000, 5250), (5250, 7300), (7300, 9600)]
     assert "".join(cue["text"] for cue in result[2:]) == long["text"]
     assert not any("words" in cue for cue in result)

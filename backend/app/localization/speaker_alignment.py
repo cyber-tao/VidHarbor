@@ -125,6 +125,14 @@ def _aligned_words(cue: dict) -> list[tuple[int, int, int, int]] | None:
     return aligned if cursor == len(characters) else None
 
 
+def speech_bounds(cue: dict) -> tuple[int, int] | None:
+    """Trust word timing only when the timed words account for the whole line."""
+    words = _aligned_words(cue)
+    if words:
+        return words[0][1], max(word[2] for word in words)
+    return None
+
+
 def _fill_gaps(labels: list[str | None], original: str | None) -> list[str | None]:
     resolved = labels.copy()
     index = 0

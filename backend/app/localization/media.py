@@ -10,8 +10,10 @@ import tempfile
 import threading
 import time
 import wave
+from bisect import bisect_right
 from collections.abc import Callable
 from contextlib import ExitStack
+from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -22,10 +24,7 @@ from ..downloader.ytdlp import DownloadCancelled
 
 SOURCE_RATE = 44_100
 DUB_RATE = 24_000
-DEFAULT_DUB_TEMPO = 1.25
-MAX_DUB_TEMPO = 1.75
-_DEFAULT_MAX_GAP_MS = 500
-_MAX_GAP_MS = 1500
+_MAX_DUB_OVERRUN_MS = 300
 _MRX_BYTES = 31_287_081
 _MRX_SHA256 = "d876c92d224f5d8cd2207d528b23369da895a6de71fb24132416fcb16f9f8424"
 _MRX_URL = (
@@ -33,7 +32,16 @@ _MRX_URL = (
     "dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx"
 )
 _FFMPEG = ["ffmpeg", "-nostdin", "-hide_banner", "-y"]
-_SILENCE_EVENT = re.compile(r"silence_(start|end): (-?\d+(?:\.\d+)?)")
+_SILENCE_EVENT = re.compile(r"silence_(start|end): (-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)")
+
+
+@dataclass(frozen=True)
+class OriginalDialogue:
+    audio: Path
+    end_ms: int
+
+
+DubClip = tuple[int, bytes | OriginalDialogue]
 
 
 def _check_cancel(cancel: threading.Event | None) -> None:
@@ -146,18 +154,51 @@ def cut_audio(
     _check_cancel(cancel)
 
 
+def _silence_events(audio: Path, duration_ms: int, settings: str, cancel: threading.Event | None):
+    _, stderr = _capture([
+        *_FFMPEG, "-loglevel", "info", "-i", str(audio), "-af", f"silencedetect={settings}",
+        "-f", "null", "-",
+    ], cancel, timeout=max(120, duration_ms / 100))
+    return _SILENCE_EVENT.findall(stderr)
+
+
+def dialogue_silences(audio: Path, duration_ms: int, cancel: threading.Event | None) -> list[tuple[int, int]]:
+    """Return confirmed silence in the dialogue stem, without joining across quiet words."""
+    if duration_ms <= 0:
+        raise ValueError("The dialogue duration must be positive")
+    silences = []
+    start = None
+    for event, seconds in _silence_events(audio, duration_ms, "n=-55dB:d=0.10", cancel):
+        at_ms = float(seconds) * 1000
+        if event == "start":
+            start = max(0, math.ceil(at_ms))
+        elif start is not None:
+            end = min(duration_ms, math.floor(at_ms))
+            if start < end:
+                silences.append((start, end))
+            start = None
+    return silences
+
+
+def dub_window_end(end_ms: int, next_start_ms: int, silences: list[tuple[int, int]]) -> int:
+    """Borrow at most half the adjacent confirmed pause, measured up to the next cue."""
+    if next_start_ms <= end_ms:
+        return end_ms
+    index = bisect_right(silences, end_ms, key=lambda span: span[0]) - 1
+    if index < 0:
+        return end_ms
+    available = max(0, min(next_start_ms, silences[index][1]) - end_ms)
+    return end_ms + min(_MAX_DUB_OVERRUN_MS, available // 2)
+
+
 def speech_windows(
     audio: Path, duration_ms: int, cancel: threading.Event | None, max_ms: int = 20_000,
 ) -> list[tuple[int, int]]:
     if duration_ms <= 0 or max_ms <= 0:
         raise ValueError("The speech window and audio duration must be positive")
-    _, stderr = _capture([
-        *_FFMPEG, "-loglevel", "info", "-i", str(audio), "-af", "silencedetect=n=-42dB:d=0.35",
-        "-f", "null", "-",
-    ], cancel, timeout=max(120, duration_ms / 100))
     voiced: list[tuple[int, int]] = []
     start: int | None = 0
-    for event, seconds in _SILENCE_EVENT.findall(stderr):
+    for event, seconds in _silence_events(audio, duration_ms, "n=-42dB:d=0.35", cancel):
         time_ms = max(0, min(duration_ms, round(float(seconds) * 1000)))
         if event == "start":
             if start is not None and time_ms > start:
@@ -387,12 +428,7 @@ def voice_style(
             raise ValueError("Prosody estimation needs PCM16 audio")
         original.setpos(start)
         pcm = np.frombuffer(original.readframes(end - start), dtype="<i2")
-    language_units = re.findall(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]|[^\W\d_]+|\d+", text)
-    cjk = len(re.findall(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]", text))
-    baseline = 4.5 if cjk > len(language_units) / 2 else 2.6
-    words_per_second = len(language_units) / max((end_ms - start_ms) / 1000, 0.3)
-    speed = max(0.8, min(1.25, words_per_second / baseline)) if language_units else 1.0
-    pitch, volume = 0, 1.0
+    volume = 1.0
     intonation = "Use a natural intonation"
     emphasis = ""
     if len(pcm) >= rate * channels / 20:
@@ -425,16 +461,14 @@ def voice_style(
             # Relative directions are more useful than imposing the source's
             # absolute register on a different synthetic voice.
             trend = float(np.median(frequencies[-4:])) / float(np.median(frequencies[:4]))
-            pitch = max(-4, min(4, round(12 * math.log2(trend))))
             spread = np.percentile(frequencies, [10, 90])
             if spread[1] / max(spread[0], 1.0) > 1.28:
                 intonation = "Use varied, expressive intonation"
-            if abs(pitch) >= 2:
-                intonation += ", with a " + ("rising" if pitch > 0 else "falling") + " inflection"
-    pacing = "brisk" if speed > 1.1 else "unhurried" if speed < 0.9 else "moderate"
+            if abs(12 * math.log2(trend)) >= 2:
+                intonation += ", with a " + ("rising" if trend > 1 else "falling") + " inflection"
     return {
-        "speed": round(speed, 3), "pitch": pitch, "volume": round(volume, 3),
-        "instructions": f"{intonation}{emphasis}. Speak at a {pacing} pace and retain the phrase's pauses.",
+        "volume": round(volume, 3),
+        "instructions": f"{intonation}{emphasis}. Retain the phrase's pauses.",
     }
 
 
@@ -442,8 +476,8 @@ def trim_voice_edges(pcm: bytes) -> bytes:
     """Trim clearly silent PCM16 edges while retaining speech and interior pauses."""
     block_samples = DUB_RATE * 5 // 1000
     padding_samples = DUB_RATE * 20 // 1000
-    if len(pcm) % 2 or len(pcm) // 2 <= 2 * padding_samples + block_samples:
-        return pcm
+    if not pcm or len(pcm) % 2:
+        raise ValueError("The synthesized dialogue contains invalid PCM")
 
     import numpy as np
 
@@ -457,7 +491,7 @@ def trim_voice_edges(pcm: bytes) -> bytes:
     while start < end and quiet(samples[start:start + block_samples]):
         start += block_samples
     if start >= end:
-        return pcm
+        raise ValueError("The synthesized dialogue contains only silence")
     while end > start and quiet(samples[max(start, end - block_samples):end]):
         end = max(start, end - block_samples)
 
@@ -466,83 +500,17 @@ def trim_voice_edges(pcm: bytes) -> bytes:
     return pcm[start * 2:end * 2]
 
 
-def fit_voice(
-    pcm: bytes, duration_ms: int, cancel: threading.Event | None,
-    *, max_tempo: float = DEFAULT_DUB_TEMPO,
-) -> bytes | None:
-    _check_cancel(cancel)
-    if not 1 <= max_tempo <= MAX_DUB_TEMPO:
-        raise ValueError("Maximum voice tempo must be between 1.0 and 1.75.")
-    if not pcm or len(pcm) % 2 or duration_ms <= 0:
-        return None
-    target_bytes = round(duration_ms * DUB_RATE / 1000) * 2
-    if len(pcm) > target_bytes:
-        tempo = len(pcm) / target_bytes
-        if tempo > max_tempo:
-            return None
-        pcm, _ = _capture([
-            *_FFMPEG, "-loglevel", "error", "-f", "s16le", "-ar", str(DUB_RATE),
-            "-ac", "1", "-i", "pipe:0", "-af", f"atempo={min(max_tempo, tempo * 1.015):.6f}",
-            "-f", "s16le", "pipe:1",
-        ], cancel, input_data=pcm)
-        if not pcm or len(pcm) > target_bytes:
-            return None
-    return pcm + bytes(target_bytes - len(pcm))
-
-
-def dub_voice_bounds(start_ms: int, end_ms: int, previous_end_ms: int, next_start_ms: int) -> tuple[int, int]:
-    """Outer bounds available to a cue without extending an existing overlap."""
-    earliest = min(start_ms, max(0, previous_end_ms))
-    latest = end_ms if previous_end_ms > end_ms else max(end_ms, next_start_ms)
-    return earliest, latest
-
-
-def fit_dub_voice(
-    pcm: bytes, start_ms: int, end_ms: int, previous_end_ms: int, next_start_ms: int,
-    cancel: threading.Event | None, *, max_tempo: float = DEFAULT_DUB_TEMPO,
-    max_gap_ms: int | None = _DEFAULT_MAX_GAP_MS,
+def place_dub_voice(
+    pcm: bytes, start_ms: int, latest_end_ms: int, cancel: threading.Event | None,
 ) -> tuple[int, int, bytes] | None:
-    """Fit a cue inside its neighbors. None allows the available pauses on the timeline."""
+    """Anchor natural speech to its source onset and leave any unused time silent."""
     _check_cancel(cancel)
-    if max_gap_ms is not None and not 0 <= max_gap_ms <= _MAX_GAP_MS:
-        raise ValueError("Maximum voice gap must be between 0 and 1500 milliseconds.")
-    if not 1 <= max_tempo <= MAX_DUB_TEMPO:
-        raise ValueError("Maximum voice tempo must be between 1.0 and 1.75.")
-    if not pcm or len(pcm) % 2 or start_ms < 0 or end_ms <= start_ms:
-        return None
-
-    def fit(start: int, end: int, tempo_limit: float = max_tempo) -> tuple[int, int, bytes] | None:
-        fitted = fit_voice(pcm, end - start, cancel, max_tempo=tempo_limit)
-        return (start, end, fitted) if fitted is not None else None
-
-    preferred_tempo = min(DEFAULT_DUB_TEMPO, max_tempo) if max_gap_ms is None else max_tempo
-    if (fitted := fit(start_ms, end_ms, preferred_tempo)) is not None:
-        return fitted
-
-    earliest, latest = dub_voice_bounds(start_ms, end_ms, previous_end_ms, next_start_ms)
-    natural_ms = math.ceil(len(pcm) * 1000 / (2 * DUB_RATE))
-    # Allow for atempo's frame rounding when the onset has to move earlier.
-    needed_ms = min(natural_ms, math.ceil(natural_ms / max_tempo) + 20)
-    if max_gap_ms is None:
-        # Keep the onset first, using only as much following space as this recording needs.
-        latest = min(latest, start_ms + natural_ms)
-        earliest = max(earliest, latest - natural_ms)
-        right = latest
-    else:
-        earliest = max(earliest, start_ms - max_gap_ms)
-        latest = min(latest, end_ms + max_gap_ms)
-        right = min(latest, max(end_ms + 1, start_ms + needed_ms))
-    if (right > end_ms or preferred_tempo < max_tempo) and (fitted := fit(start_ms, right)) is not None:
-        return fitted
-    if latest > right and (fitted := fit(start_ms, latest)) is not None:
-        return fitted
-
-    left = max(earliest, min(start_ms - 1, latest - needed_ms))
-    if left < start_ms and (fitted := fit(left, latest)) is not None:
-        return fitted
-    if earliest < left:
-        return fit(earliest, latest)
-    return None
+    if start_ms < 0 or latest_end_ms <= start_ms:
+        raise ValueError("Invalid dubbing window")
+    trimmed = trim_voice_edges(pcm)
+    samples = len(trimmed) // 2
+    end_ms = start_ms + (samples * 1000 + DUB_RATE - 1) // DUB_RATE
+    return (start_ms, end_ms, trimmed) if end_ms <= latest_end_ms else None
 
 
 def _write_dub(
@@ -576,9 +544,50 @@ def _write_dub(
             output.writeframesraw(np.clip(mix, -32768, 32767).astype("<i2").tobytes())
 
 
+def _write_original_dialogue(
+    path: Path, segments: list[tuple[int, OriginalDialogue]], duration_ms: int,
+    cancel: threading.Event | None,
+) -> None:
+    """Copy the union of fallback intervals at the stem's native rate and channel layout."""
+    _check_cancel(cancel)
+    stem = segments[0][1].audio
+    with wave.open(str(stem), "rb") as source, wave.open(str(path), "wb") as output:
+        rate, channels = source.getframerate(), source.getnchannels()
+        output.setparams(source.getparams())
+        if source.getsampwidth() != 2 or channels not in (1, 2):
+            raise ValueError("Original dialogue requires mono or stereo PCM16")
+        frame_bytes = channels * 2
+        silence = bytes(rate * frame_bytes)
+        source_end_ms = round(source.getnframes() * 1000 / rate)
+        cursor = 0
+        for start_ms, segment in sorted(segments, key=lambda item: item[0]):
+            if segment.audio != stem:
+                raise ValueError("Fallback intervals must use the selected dialogue track")
+            if not 0 <= start_ms < segment.end_ms <= min(source_end_ms, duration_ms):
+                raise ValueError("The fallback interval exceeds the selected dialogue timeline")
+            first = max(cursor, round(start_ms * rate / 1000))
+            end = min(source.getnframes(), round(segment.end_ms * rate / 1000))
+            if end <= cursor:
+                continue
+            while cursor < first:
+                _check_cancel(cancel)
+                frames = min(rate, first - cursor)
+                output.writeframesraw(silence[:frames * frame_bytes])
+                cursor += frames
+            source.setpos(first)
+            while cursor < end:
+                _check_cancel(cancel)
+                frames = min(rate, end - cursor)
+                pcm = source.readframes(frames)
+                if len(pcm) != frames * frame_bytes:
+                    raise ValueError("The separated dialogue is incomplete")
+                output.writeframesraw(pcm)
+                cursor += frames
+
+
 def render_dub(
-    source: Path, background: Path, segments: list[tuple[int, bytes]], duration_ms: int,
-    output: Path, cancel: threading.Event | None,
+    source: Path, background: Path, segments: list[DubClip], duration_ms: int,
+    output: Path, cancel: threading.Event | None, *, fallback_subtitles: Path | None = None,
 ) -> None:
     _check_cancel(cancel)
     source_duration, video_stream = _source_details(run_ffprobe(source))
@@ -590,19 +599,37 @@ def render_dub(
         raise ValueError("The separated background does not match the source video duration")
     with tempfile.TemporaryDirectory(dir=output.parent) as staging:
         voice, candidate = Path(staging) / "voice.wav", Path(staging) / "dub.mp4"
-        _write_dub(voice, segments, duration_ms, cancel)
+        synthesized, originals = [], []
+        for start, clip in segments:
+            if isinstance(clip, OriginalDialogue):
+                originals.append((start, clip))
+            else:
+                synthesized.append((start, clip))
+        _write_dub(voice, synthesized, duration_ms, cancel)
+        original_input = []
+        mix_inputs = "[bg][voice]"
+        if originals:
+            dialogue = Path(staging) / "original-dialogue.wav"
+            _write_original_dialogue(dialogue, originals, duration_ms, cancel)
+            original_input = ["-i", str(dialogue)]
+            mix_inputs += "[3:a]"
         duration = duration_ms / 1000
         filters = (
             f"[1:a]aresample=48000,apad,atrim=duration={duration:.3f}[bg];"
             "[2:a]aresample=48000,pan=stereo|c0=c0|c1=c0[voice];"
-            "[bg][voice]amix=inputs=2:duration=first:normalize=0,"
+            f"{mix_inputs}amix=inputs={3 if originals else 2}:duration=first:normalize=0,"
             f"alimiter=limit=0.95:level=0:latency=1,apad,atrim=duration={duration:.3f}[dub]"
         )
         tag = ["-tag:v", "hvc1"] if video_stream.get("codec_name") == "hevc" else []
+        subtitle_input, subtitle_map = [], []
+        if fallback_subtitles:
+            subtitle_input = ["-f", "srt", "-i", str(fallback_subtitles)]
+            subtitle_index = 4 if originals else 3
+            subtitle_map = ["-map", f"{subtitle_index}:s:0", "-c:s", "mov_text", "-disposition:s:0", "default+forced"]
         _run_ffmpeg([
             *_FFMPEG, "-loglevel", "error", "-i", str(source), "-i", str(background), "-i", str(voice),
-            "-filter_complex", filters, "-map", f"0:{video_stream['index']}", "-map", "[dub]",
-            "-c:v", "copy", *tag, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            *original_input, *subtitle_input, "-filter_complex", filters, "-map", f"0:{video_stream['index']}", "-map", "[dub]",
+            *subtitle_map, "-c:v", "copy", *tag, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
             str(candidate),
         ], cancel=cancel)
         _check_cancel(cancel)
@@ -612,6 +639,8 @@ def render_dub(
             stream.get("codec_type") == "audio" for stream in probe.get("streams", [])
         ):
             raise RuntimeError("The rendered dubbing video has an incompatible duration or missing audio")
+        if fallback_subtitles and not any(s.get("codec_name") == "mov_text" for s in probe["streams"]):
+            raise RuntimeError("The rendered video is missing the fallback subtitles")
         candidate.replace(output)
 
 

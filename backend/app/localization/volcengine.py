@@ -374,15 +374,14 @@ def volc_asr(
                     speaker = previous.get("speaker")
                 if speaker is not None:
                     segment["speaker"] = speaker
-                if diarize:
-                    raw_words = utterance.get("words")
-                    words = _asr_timed_words(raw_words, start, end)
-                    if raw_words is None and previous and (
-                        previous["end_ms"] == end and previous["text"] == segment["text"]
-                    ):
-                        words = previous.get("words")
-                    if words is not None:
-                        segment["words"] = words
+                raw_words = utterance.get("words")
+                words = _asr_timed_words(raw_words, start, end)
+                if raw_words is None and previous and (
+                    previous["end_ms"] == end and previous["text"] == segment["text"]
+                ):
+                    words = previous.get("words")
+                if words is not None:
+                    segment["words"] = words
                 segments[start] = segment
         return final
 
@@ -446,9 +445,9 @@ def volc_tts(text: str, language: str, style: dict, cfg: dict, cancel: Event) ->
         "X-Api-Resource-Id": _resource_id(cfg, "volc_tts_model", VOLC_TTS_MODEL),
         "X-Api-Request-Id": str(uuid.uuid4()),
     }
-    speed = float(style.get("speed", 1.0)) * float(cfg.get("volc_tts_speed", 1.0))
+    speed = float(cfg.get("volc_tts_speed", 1.0))
     volume = float(style.get("volume", 1.0)) * float(cfg.get("volc_tts_volume", 1.0))
-    pitch = int(style.get("pitch", 0)) + int(cfg.get("volc_tts_pitch", 0))
+    pitch = int(cfg.get("volc_tts_pitch", 0))
     additions: dict = {"explicit_language": locale, "post_process": {"pitch": min(12, max(-12, pitch))}}
     if style.get("instructions"):
         additions["context_texts"] = [str(style["instructions"])]

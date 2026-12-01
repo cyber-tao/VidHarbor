@@ -98,8 +98,8 @@ watch(() => events.latestLocalization, task => { if (task) mergeTask(task) })
 watch(() => events.connected, connected => { if (connected) refreshLocalizations() })
 
 const versions = computed(() => localizations.value.filter(task => task.mp4_url))
-const playerSrc = computed(() => versions.value.find(task => String(task.id) === activeVersion.value)?.mp4_url
-  || '/api/videos/' + video.value?.id + '/file')
+const activeDub = computed(() => versions.value.find(task => String(task.id) === activeVersion.value))
+const playerSrc = computed(() => activeDub.value?.mp4_url || '/api/videos/' + video.value?.id + '/file')
 const subList = computed(() => {
   const original = (video.value?.subtitles ?? []).map(s => ({
     ...s, label: languageLabel(s.lang) + (s.auto_generated ? t('videoDetail.autoTag') : ''),
@@ -174,11 +174,25 @@ function restorePlayback() {
 function applySubtitles() {
   const el = videoEl.value
   if (!el) return
-  el.querySelectorAll('track').forEach((tr, i) => {
+  const externalTracks = Array.from(el.querySelectorAll('track'), element => element.track)
+  if (activeDub.value?.fallback_ranges?.length) {
+    // The downloaded MP4 also carries subtitles for the original-dialogue intervals.
+    for (const track of Array.from(el.textTracks)) {
+      if (!externalTracks.includes(track) && ['subtitles', 'captions', 'forced'].includes(track.kind)) {
+        track.mode = 'disabled'
+      }
+    }
+  }
+  externalTracks.forEach((track, i) => {
     const sub = subList.value[i]
-    tr.track.mode = sub && sub.id === activeSubId.value ? 'showing' : 'disabled'
+    track.mode = sub && sub.id === activeSubId.value ? 'showing' : 'disabled'
   })
 }
+watch(videoEl, (el, _, onCleanup) => {
+  if (!el) return
+  el.textTracks.addEventListener('addtrack', applySubtitles)
+  onCleanup(() => el.textTracks.removeEventListener('addtrack', applySubtitles))
+})
 async function selectSub(s) {
   activeSubId.value = activeSubId.value === s.id ? 0 : s.id
   applySubtitles()

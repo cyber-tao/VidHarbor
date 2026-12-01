@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from threading import Event
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -85,6 +87,7 @@ def test_failed_language_retry_reuses_shared_work_and_removes_stale_attempt(sett
         config = {}
         recognized = True
         source_language = "en"
+        fallback_ranges = []
 
         def __init__(self, folder):
             assert folder == work
@@ -141,6 +144,28 @@ def test_failed_language_retry_reuses_shared_work_and_removes_stale_attempt(sett
     assert not work.exists()
     assert old_result.read_text(encoding="utf-8") == "es"
     assert (worker.artifact_dir(settings, failed) / "subtitles.srt").read_text(encoding="utf-8") == "fr"
+
+
+def test_original_dialogue_ranges_are_published_with_completed_result(settings, monkeypatch, tmp_path):
+    _, (task,) = _make_batch("en", status="running")
+    ranges = [{"start_ms": 56_350, "end_ms": 56_470}]
+    pipeline = SimpleNamespace(source_language="zh", recognized=True, fallback_ranges=ranges)
+    events = []
+    monkeypatch.setattr(worker.bus, "publish", lambda _, payload: events.append(payload))
+    with get_sessionmaker()() as session:
+        row = session.get(LocalizationTask, task.id)
+        row.options = json.dumps({"mode": "dub"})
+        assert worker.task_snapshot(row)["fallback_ranges"] == []
+        session.commit()
+    output = tmp_path / "dub-output"
+    output.mkdir()
+    worker.LocalizationWorker._finish(settings, task.id, output, pipeline, False, Event())
+    with get_sessionmaker()() as session:
+        row = session.get(LocalizationTask, task.id)
+        assert row.activity["fallback_ranges"] == ranges
+        assert worker.task_snapshot(row)["fallback_ranges"] == ranges
+    assert events[-1]["status"] == "completed"
+    assert events[-1]["fallback_ranges"] == ranges
 
 
 def test_start_retains_retryable_scratch_and_cleans_finished_unreferenced_batches(settings, monkeypatch):

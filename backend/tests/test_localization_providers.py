@@ -140,8 +140,10 @@ def test_volc_translation_rejects_extras_without_fallback(mock_volc_stream):
     assert requests == ["https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions"]
 
 
-def test_shorten_sends_measured_speech_and_available_time(mock_volc_stream):
-    cue = dict(CUES[0], shorten=True, spoken_ms=4300, available_ms=2150)
+@pytest.mark.parametrize("revision", [{}, {"shorten": True, "spoken_ms": 4300, "text": "Hello there!"}])
+def test_dub_translation_sends_source_context_and_timing_budget(mock_volc_stream, revision):
+    cue = dict(CUES[0], source_text="Bonjour !", context_before="Ça va ?", context_after="Oui.", available_ms=2150)
+    cue.update(revision)
 
     def handle(request):
         body = json.loads(request.content)
@@ -334,9 +336,11 @@ def test_realtime_speech_uses_approved_voice_and_validates_readback(mock_socket,
             providers.openai_tts("Hallo, Welt!", "de", style, config, Event())
     assert [event["type"] for event in socket.sent] == ["session.update", "conversation.item.create", "response.create"]
     assert socket.sent[0]["session"]["audio"]["output"] == {
-        "format": {"type": "audio/pcm", "rate": 24_000}, "voice": {"id": "voice_approved"}, "speed": 0.95,
+        "format": {"type": "audio/pcm", "rate": 24_000}, "voice": {"id": "voice_approved"}, "speed": 1.0,
     }
     assert "Sound curious." in socket.sent[0]["session"]["instructions"]
+    assert "higher" not in socket.sent[0]["session"]["instructions"]
+    assert "lower" not in socket.sent[0]["session"]["instructions"]
     assert socket.sent[1]["item"]["content"][0]["text"] == "Hallo, Welt!"
 
 
@@ -576,11 +580,13 @@ def test_chat_audio_translation_uses_configured_host_and_reads_streaming_wav(
         prompt, audio = message["content"]
         assert prompt["type"] == "text"
         assert "ISO code zh" in prompt["text"]
-        assert "pace" in prompt["text"] and "tone" in prompt["text"]
+        assert "natural conversational pace" in prompt["text"] and "tone" in prompt["text"]
+        assert "short replies" in prompt["text"]
         if max_duration_ms is None:
-            assert "for a timed dub" not in prompt["text"]
+            assert "shorter equivalent wording" not in prompt["text"]
         else:
-            assert "naturally in at most 15.08 seconds. Preserve key meaning and names." in prompt["text"]
+            assert "shorter equivalent wording that would take about 15.08 seconds" in prompt["text"]
+            assert "Never rush" in prompt["text"]
         assert audio["type"] == "input_audio"
         assert audio["input_audio"]["format"] == "wav"
         assert base64.b64decode(audio["input_audio"]["data"]) == clip.read_bytes()

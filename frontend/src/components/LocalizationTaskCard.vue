@@ -45,6 +45,12 @@ function duration(start, end) {
   return seconds ? fmtDuration(seconds) : '00:00'
 }
 
+function mediaTime(ms) {
+  const wholeSeconds = Math.floor(ms / 1000)
+  const minutes = Math.floor(wholeSeconds / 60)
+  return minutes + ':' + String(wholeSeconds % 60).padStart(2, '0') + '.' + String(ms % 1000).padStart(3, '0')
+}
+
 const elapsed = computed(() => duration(props.task.started_at || props.task.created_at,
   active.value ? props.now : props.task.finished_at))
 
@@ -165,6 +171,17 @@ const stateClasses = {
           </div>
         </dl>
       </div>
+    </details>
+
+    <details v-if="completed && task.fallback_ranges?.length" class="mt-3 rounded-lg border border-zinc-800 px-3">
+      <summary class="min-h-11 cursor-pointer py-3 text-xs font-medium text-zinc-300">
+        {{ t('localization.originalDialogueRanges', { count: task.fallback_ranges.length }) }}
+      </summary>
+      <ul class="flex flex-wrap gap-x-4 gap-y-1 border-t border-zinc-800 py-3 font-mono text-xs text-zinc-300">
+        <li v-for="range in task.fallback_ranges" :key="range.start_ms + '-' + range.end_ms">
+          {{ mediaTime(range.start_ms) }} – {{ mediaTime(range.end_ms) }}
+        </li>
+      </ul>
     </details>
 
     <div v-if="!active" class="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-zinc-500">

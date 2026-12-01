@@ -8,17 +8,18 @@ import json
 import logging
 import re
 import wave
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from ..config import Settings
 from ..downloader.postprocess import _run_ffmpeg, run_ffprobe
 from ..downloader.ytdlp import DownloadCancelled
 from . import media, providers, speaker_diarization, volcengine
-from .speaker_alignment import align_timed_cues, reconcile_speaker_turns
+from .speaker_alignment import align_timed_cues, reconcile_speaker_turns, speech_bounds
 from .timeline import (
     base_language, format_subtitles, has_repeated_micro_cues, language_tag, order_cues, parse_subtitles, same_language,
 )
@@ -27,8 +28,9 @@ _TEXT_SUBTITLES = {"ass", "mov_text", "srt", "ssa", "subrip", "text", "webvtt"}
 _TRANSLATION_BATCH = 40
 _VOLC_TRANSLATION_BATCH = 12
 _VOLC_TRANSLATION_CHARACTERS = 2400
-_CHAT_AUDIO_MAX_TEMPO = 1.75
-_CHAT_AUDIO_MAX_GAP_MS = 1200
+# Consecutive lines restored from the same stem should keep the breath between
+# them. Longer gaps can be a separate scene or an uncaptioned passage.
+_ORIGINAL_DIALOGUE_PAUSE_MS = 1200
 _SPEAKER_EXCERPT_MS = 1800
 _SPEAKERS_PER_VOICE_REQUEST = 4
 _TRANSLATION_KEYS = {"openai": "openai_api_key", "volc": "volc_plan_api_key"}
@@ -39,6 +41,55 @@ log = logging.getLogger("vidharbor.localization")
 
 class Progress(Protocol):
     def __call__(self, stage: str, fraction: float, /, **detail: object) -> None: ...
+
+
+@dataclass
+class _DubLine:
+    source: dict
+    full_text: str
+    spoken_text: str
+    placement: tuple[int, int, bytes] | None
+
+
+_Item = TypeVar("_Item")
+
+
+def _overlap_groups(items: list[_Item], bounds: Callable[[_Item], tuple[int, int]]) -> Iterator[list[_Item]]:
+    """An original dialogue stem can only be restored once per overlapping group."""
+    group = []
+    end = 0
+    for item in items:
+        start, stop = bounds(item)
+        if group and start >= end:
+            yield group
+            group = []
+        end = max(end, stop)
+        group.append(item)
+    if group:
+        yield group
+
+
+def _cue_bounds(cue: dict) -> tuple[int, int]:
+    return cue["start_ms"], cue["end_ms"]
+
+
+def _with_word_bounds(cue: dict) -> dict:
+    bounds = speech_bounds(cue)
+    clean = {key: value for key, value in cue.items() if key != "words"}
+    if bounds:
+        clean["speech_start_ms"], clean["speech_end_ms"] = bounds
+    return clean
+
+
+def _brief_response(text: str) -> bool:
+    return _lexical_text(text) in {
+        "嗯", "嗯嗯", "对", "好", "是", "啊", "哦", "不", "mm", "mhm", "uhhuh", "oh",
+        "yes", "no", "ok", "okay", "yeah", "oui", "non", "si", "sí", "ja", "nein", "はい", "うん", "네",
+    }
+
+
+def _lexical_text(text: str) -> str:
+    return "".join(char for char in text.casefold() if char.isalnum())
 
 
 def safe_media_path(root: Path, relative_path: str) -> Path:
@@ -79,7 +130,7 @@ def _translation_batches(cues: list[dict], provider: str) -> Iterator[list[dict]
     batch: list[dict] = []
     characters = 0
     for cue in cues:
-        length = len(cue["text"])
+        length = sum(len(cue.get(key, "")) for key in ("text", "context_before", "context_after"))
         if batch and (len(batch) == _VOLC_TRANSLATION_BATCH or characters + length > _VOLC_TRANSLATION_CHARACTERS):
             yield batch
             batch, characters = [], 0
@@ -117,6 +168,9 @@ def _valid_cues(cues: object, duration: int) -> bool:
         and type(cue.get("start_ms")) is int and type(cue.get("end_ms")) is int
         and 0 <= cue["start_ms"] < cue["end_ms"] <= duration
         and isinstance(cue.get("text"), str) and bool(cue["text"].strip())
+        and type(cue.get("speech_start_ms", cue["start_ms"])) is int
+        and type(cue.get("speech_end_ms", cue["end_ms"])) is int
+        and 0 <= cue.get("speech_start_ms", cue["start_ms"]) < cue.get("speech_end_ms", cue["end_ms"]) <= duration
         and ("speaker" not in cue or isinstance(cue["speaker"], str) and bool(cue["speaker"]))
         for cue in cues
     )
@@ -126,12 +180,13 @@ def _label_subtitle_speakers(cues: list[dict], recognized: list[dict]) -> list[d
     labeled = [cue for cue in recognized if cue.get("speaker")]
     first = 0
     result = []
-    for cue in cues:
+    for position, cue in enumerate(cues):
         start, end = cue["start_ms"], cue["end_ms"]
         while first < len(labeled) and labeled[first]["end_ms"] <= start:
             first += 1
         overlaps: dict[str, int] = {}
         excerpts: dict[str, tuple[int, int]] = {}
+        fragments = []
         for index in range(first, len(labeled)):
             segment = labeled[index]
             if segment["start_ms"] >= end:
@@ -140,6 +195,7 @@ def _label_subtitle_speakers(cues: list[dict], recognized: list[dict]) -> list[d
             if right <= left:
                 continue
             speaker = segment["speaker"]
+            fragments.append(segment)
             overlaps[speaker] = overlaps.get(speaker, 0) + right - left
             previous = excerpts.get(speaker)
             if previous is None or right - left > previous[1] - previous[0]:
@@ -148,6 +204,17 @@ def _label_subtitle_speakers(cues: list[dict], recognized: list[dict]) -> list[d
             speaker = max(overlaps, key=overlaps.__getitem__)
             if overlaps[speaker] * 2 > sum(overlaps.values()):
                 cue = dict(cue, speaker=speaker, speaker_sample=excerpts[speaker])
+            # A representative speaker sample can be just part of a line. Use ASR
+            # boundaries for placement only when the recognized text covers it.
+            if len(overlaps) == 1 and _lexical_text(cue["text"]) and (
+                _lexical_text(cue["text"]) == _lexical_text(" ".join(fragment["text"] for fragment in fragments))
+            ):
+                onset = min(f.get("speech_start_ms", f["start_ms"]) for f in fragments)
+                offset = max(f.get("speech_end_ms", f["end_ms"]) for f in fragments)
+                previous_end = cues[position - 1]["end_ms"] if position else 0
+                next_start = cues[position + 1]["start_ms"] if position + 1 < len(cues) else offset
+                if (onset >= start or onset >= previous_end) and (offset <= end or offset <= next_start):
+                    cue = dict(cue, speech_start_ms=onset, speech_end_ms=offset)
         result.append(cue)
     return result
 
@@ -166,7 +233,11 @@ def _bounded_fragments(fragments: list[dict], start: int, end: int) -> Iterator[
         cue_start = start + max(0, fragment["start_ms"])
         cue_end = min(end, start + fragment["end_ms"])
         if fragment["text"].strip() and cue_start < cue_end:
-            yield dict(fragment, start_ms=cue_start, end_ms=cue_end)
+            cue = dict(fragment, start_ms=cue_start, end_ms=cue_end)
+            if start and "words" in fragment:
+                cue["words"] = [dict(word, start_ms=start + word["start_ms"], end_ms=start + word["end_ms"])
+                                for word in fragment["words"]]
+            yield cue
 
 
 def _speaker_excerpt(cue: dict) -> tuple[int, int]:
@@ -256,6 +327,9 @@ class Pipeline:
         self.speaker_method: str | None = None
         self.prepared = False
         self.source_signature = ""
+        self.silences: list[tuple[int, int]] | None = None
+        self.fallback_ranges: list[dict] = []
+        self.fallback_cues: list[dict] = []
 
     def _use_volc_speakers(self) -> bool:
         return self.options.get("mode") == "interpret" and self.options.get("interpret_provider") == "volc"
@@ -538,7 +612,7 @@ class Pipeline:
             # An identity from a separate ASR request is never a global person ID.
             for cue in _bounded_fragments(fragments, start, end):
                 cue.pop("speaker", None)
-                results.append(cue)
+                results.append(_with_word_bounds(cue))
             progress("recognize", 0.22 + 0.14 * index / len(windows),
                      current=index, total=len(windows), unit="segments")
         if not results:
@@ -565,9 +639,11 @@ class Pipeline:
             if aligned != cues:
                 self.speaker_method = "local_audio"
         # Only the aligned dialogue is needed for translation, synthesis and retries.
-        return order_cues([{key: value for key, value in cue.items() if key != "words"} for cue in aligned])
+        return order_cues([_with_word_bounds(cue) for cue in aligned])
 
     def run(self, target: str, output: Path, cancel: Event, progress: Progress) -> bool:
+        self.fallback_ranges = []
+        self.fallback_cues = []
         mode = self.options["mode"]
         direct = mode == "interpret" and self.options["interpret_provider"] == "openai"
         if direct:
@@ -585,7 +661,13 @@ class Pipeline:
         if mode != "subtitle":
             assert self.background is not None
             progress("mix", 0.94)
-            media.render_dub(self.path, self.background, clips, self.duration, output / "dub.mp4", cancel)
+            with TemporaryDirectory(prefix="mux-", dir=self.work) as directory:
+                fallback_srt = None
+                if self.fallback_cues:
+                    fallback_srt = Path(directory) / "original-dialogue.srt"
+                    fallback_srt.write_text(format_subtitles(_nonoverlapping_captions(self.fallback_cues)), encoding="utf-8")
+                media.render_dub(self.path, self.background, clips, self.duration, output / "dub.mp4", cancel,
+                                 fallback_subtitles=fallback_srt)
         check_cancel(cancel)
         progress("export", 0.98)
         (output / "subtitles.srt").write_text(format_subtitles(cues), encoding="utf-8")
@@ -594,6 +676,28 @@ class Pipeline:
             (output / "source.srt").write_text(format_subtitles(self.source_cues), encoding="utf-8")
             (output / "source.vtt").write_text(format_subtitles(self.source_cues, vtt=True), encoding="utf-8")
         return direct
+
+    def _timed_cues(self, cancel: Event) -> list[dict]:
+        assert self.dialogue is not None
+        if self.silences is None:
+            self.silences = media.dialogue_silences(self.dialogue, self.duration, cancel)
+        cues = sorted((
+            dict(cue, start_ms=cue.get("speech_start_ms", cue["start_ms"]),
+                 end_ms=cue.get("speech_end_ms", cue["end_ms"]))
+            for cue in self.source_cues
+        ), key=_cue_bounds)
+        previous_end = 0
+        for index, cue in enumerate(cues):
+            start, end = _cue_bounds(cue)
+            next_start = cues[index + 1]["start_ms"] if index + 1 < len(cues) else self.duration
+            latest = end if previous_end > end else media.dub_window_end(end, next_start, self.silences)
+            cue["available_ms"] = latest - start
+            if index:
+                cue["context_before"] = cues[index - 1]["text"]
+            if index + 1 < len(cues):
+                cue["context_after"] = cues[index + 1]["text"]
+            previous_end = max(previous_end, end)
+        return cues
 
     def _translate(self, target: str, cancel: Event, progress: Progress) -> list[dict]:
         total = len(self.source_cues)
@@ -604,7 +708,12 @@ class Pipeline:
         settings_fields = ("openai_base_url", "openai_llm_model", "openai_llm_protocol") if provider == "openai" else (
             "volc_llm_model", "volc_llm_protocol", "volc_llm_temperature",
         )
-        signature = _fingerprint((self.source_signature, target, provider, [self.config[key] for key in settings_fields]))
+        identity = (self.source_signature, target, provider, [self.config[key] for key in settings_fields])
+        source = self.source_cues
+        if self.options.get("mode") != "subtitle":
+            source = self._timed_cues(cancel)
+            identity += ("natural-dub-v1", source)
+        signature = _fingerprint(identity)
         checkpoint = self.work / f"translated-{target}.json"
         if (record := _read_checkpoint(checkpoint, signature)) and _valid_cues(record.get("cues"), self.duration):
             progress("translate", 0.55, current=total, total=total, unit="cues", reused=True)
@@ -612,7 +721,7 @@ class Pipeline:
         require_translation_key(self.config, provider)
         translated = []
         progress("translate", 0.38, current=0, total=total, unit="cues")
-        for batch in _translation_batches(self.source_cues, provider):
+        for batch in _translation_batches(source, provider):
             check_cancel(cancel)
             result = providers.translate(batch, target, provider, self.config, cancel)
             translated.extend(dict(cue, text=result[cue["id"]]) for cue in batch)
@@ -714,171 +823,119 @@ class Pipeline:
                          current=len(result), total=len(speakers), unit="speakers", reused=cached_assignment, phase=None)
         return result, reused
 
+    def _finish_lines(
+        self, lines: list[_DubLine], cancel: Event, *, estimated: bool = False,
+    ) -> tuple[list[dict], list[media.DubClip]]:
+        assert self.dialogue is not None
+        captions, clips = [], []
+        for group in _overlap_groups(lines, lambda line: _cue_bounds(line.source)):
+            check_cancel(cancel)
+            if any(line.placement is None for line in group):
+                start = group[0].source["start_ms"]
+                end = max(line.source["end_ms"] for line in group)
+                previous = clips[-1][1] if clips else None
+                if isinstance(previous, media.OriginalDialogue) and start - previous.end_ms <= _ORIGINAL_DIALOGUE_PAUSE_MS:
+                    clips[-1] = clips[-1][0], media.OriginalDialogue(self.dialogue, end)
+                    self.fallback_ranges[-1]["end_ms"] = end
+                else:
+                    clips.append((start, media.OriginalDialogue(self.dialogue, end)))
+                    self.fallback_ranges.append({"start_ms": start, "end_ms": end})
+                for line in group:
+                    caption = dict(line.source, text=line.full_text)
+                    self.fallback_cues.append(caption)
+                    captions.append(caption)
+                continue
+            for line in group:
+                assert line.placement is not None
+                start, end, pcm = line.placement
+                clips.append((start, pcm))
+                if estimated:
+                    captions.extend(_approximate_captions(line.spoken_text, start, end))
+                else:
+                    captions.append(dict(line.source, start_ms=start, end_ms=end, text=line.spoken_text))
+        return captions, clips
+
     def _synthesize(
         self, cues: list[dict], target: str, cancel: Event, progress: Progress, *,
         voices: dict[str, str] | None = None,
-    ) -> list[tuple[int, bytes]]:
+    ) -> list[media.DubClip]:
         assert self.dialogue is not None
         service = self.options["tts_provider"]
         generate = providers.openai_tts if service == "openai" else volcengine.volc_tts
         config = self.config.copy()
         if service == "volc" and voices is None:
             config["volc_voice"] = volcengine.volc_voice_override(target, config) or config["volc_voice"]
-        clips = []
-        rendered = []
-        rendered_end = 0
-        pending_audio: dict[int, tuple[bytes, dict]] = {}
+        llm = self.options["llm_provider"]
+        translated = {cue["id"]: cue["text"] for cue in cues}
         synthesis_start = 0.65 if voices is not None else 0.56
         progress("synthesize", synthesis_start, current=0, total=len(cues), unit="cues")
-
-        def synthesis_config(index: int) -> dict:
-            if voices is None:
-                return config
-            return dict(config, volc_voice=voices[cues[index]["id"]])
-
-        def get_audio(index: int) -> tuple[bytes, dict]:
-            if index in pending_audio:
-                return pending_audio[index]
-            source, cue = self.source_cues[index], cues[index]
-            style = media.voice_style(self.dialogue, source["start_ms"], source["end_ms"], source["text"], cancel)
-            pending_audio[index] = generate(cue["text"], target, style, synthesis_config(index), cancel), style
-            return pending_audio[index]
-
-        def window(first: int, last: int) -> tuple[int, int, int, int]:
-            next_start = cues[last + 1]["start_ms"] if last + 1 < len(cues) else self.duration
-            end = max(cues[position]["end_ms"] for position in range(first, last + 1))
-            return cues[first]["start_ms"], end, rendered_end, next_start
-
-        def fit(pcm: bytes, first: int, last: int) -> tuple[int, int, bytes] | None:
-            return media.fit_dub_voice(
-                pcm, *window(first, last), cancel, max_tempo=media.MAX_DUB_TEMPO, max_gap_ms=None,
-            )
-
-        def fit_with_trim(pcm: bytes, position: int) -> tuple[bytes, tuple[int, int, bytes] | None]:
-            start, end = cues[position]["start_ms"], cues[position]["end_ms"]
-            original_slot = media.fit_voice(pcm, end - start, cancel)
-            if original_slot is not None:
-                return pcm, (start, end, original_slot)
-            trimmed = media.trim_voice_edges(pcm)
-            return trimmed, fit(trimmed, position, position)
-
-        def shorten(text: str, pcm: bytes, first: int, last: int) -> str:
-            slot = window(first, last)
-            left, right = media.dub_voice_bounds(*slot)
-            request = dict(
-                cues[first], text=text, end_ms=slot[1], shorten=True,
-                available_ms=right - left, spoken_ms=len(pcm) * 1000 // (2 * media.DUB_RATE),
-            )
-            return providers.translate([request], target, self.options["llm_provider"], config, cancel)[request["id"]]
-
-        index = 0
-        while index < len(cues):
+        lines = []
+        for index, source in enumerate(self._timed_cues(cancel), 1):
             check_cancel(cancel)
-            cue = cues[index]
-            pcm, style = get_audio(index)
-            pcm, fitted = fit_with_trim(pcm, index)
-            text = cue["text"]
-            last = index
-            llm = self.options["llm_provider"]
-            if fitted is None and config[_TRANSLATION_KEYS[llm]]:
-                shorter = shorten(text, pcm, index, index)
-                if shorter.strip() != text.strip():
-                    shortened_pcm = generate(shorter, target, style, synthesis_config(index), cancel)
-                    shortened_pcm, shortened_fit = fit_with_trim(shortened_pcm, index)
-                    if shortened_fit is not None or len(shortened_pcm) < len(pcm):
-                        pcm, text, fitted = shortened_pcm, shorter, shortened_fit
-            # Tight adjacent cues can share a playback slot rather than cutting a syllable.
-            joined = pcm
-            texts = [text]
-            group_last = index
-            for neighbor in range(index + 1, min(index + 3, len(cues))):
-                if fitted is not None:
-                    break
-                gap = cues[neighbor]["start_ms"] - cues[neighbor - 1]["end_ms"]
-                if gap > 900 or cues[neighbor]["end_ms"] - cue["start_ms"] > 10000:
-                    break
-                following, _ = get_audio(neighbor)
-                pause = max(0, min(gap, 100))
-                joined += bytes(pause * media.DUB_RATE * 2 // 1000) + following
-                texts.append(cues[neighbor]["text"])
-                group_last = neighbor
-                fitted = fit(joined, index, neighbor)
-                if fitted is not None:
-                    text = "\n".join(texts)
-                    last = neighbor
-            same_voice = voices is None or len({
-                voices[cues[position]["id"]] for position in range(index, group_last + 1)
-            }) == 1
-            if fitted is None and group_last > index and same_voice and config[_TRANSLATION_KEYS[llm]]:
-                compact = shorten("\n".join(texts), joined, index, group_last)
-                compact_pcm = generate(compact, target, style, synthesis_config(index), cancel)
-                fitted = fit(compact_pcm, index, group_last)
-                if fitted is not None:
-                    text, last = compact, group_last
-            if fitted is None:
-                start, end = cue["start_ms"], cue["end_ms"]
-                left, right = media.dub_voice_bounds(*window(index, index))
-                speech_ms = len(pcm) * 1000 // (2 * media.DUB_RATE)
-                raise ValueError(
-                    f"Cue {cue['id']} at {start / 1000:.2f}s exceeds its available time "
-                    f"({end - start} ms in the source, {right - left} ms including pauses, {speech_ms} ms of speech)."
-                )
-            start, end, aligned_pcm = fitted
-            rendered.append(dict(cue, start_ms=start, end_ms=end, text=text))
-            rendered_end = max(rendered_end, end)
-            clips.append((start, aligned_pcm))
-            for position in range(index, last + 1):
-                pending_audio.pop(position, None)
-            index = last + 1
+            start, end = _cue_bounds(source)
+            budget = source["available_ms"]
+            full_text = text = translated[source["id"]]
+            style = media.voice_style(self.dialogue, start, end, source["text"], cancel)
+            voice_config = dict(config, volc_voice=voices[source["id"]]) if voices is not None else config
+            pcm = generate(text, target, style, voice_config, cancel)
+            placed = media.place_dub_voice(pcm, start, start + budget, cancel)
+            if placed is None and _brief_response(text):
+                short_style = dict(style, instructions=style.get("instructions", "") +
+                                   " Read this as one natural brief response, without drawing it out.")
+                pcm = generate(text, target, short_style, voice_config, cancel)
+                placed = media.place_dub_voice(pcm, start, start + budget, cancel)
+            elif placed is None and config[_TRANSLATION_KEYS[llm]]:
+                tried = {text.strip()}
+                for _ in range(2):
+                    trimmed = media.trim_voice_edges(pcm)
+                    request = dict(source, text=text, source_text=source["text"], shorten=True,
+                                   spoken_ms=(len(trimmed) * 1000 + 2 * media.DUB_RATE - 1) // (2 * media.DUB_RATE))
+                    candidate = providers.translate([request], target, llm, config, cancel)[source["id"]]
+                    if candidate.strip() in tried:
+                        break
+                    tried.add(candidate.strip())
+                    text = candidate
+                    pcm = generate(text, target, style, voice_config, cancel)
+                    placed = media.place_dub_voice(pcm, start, start + budget, cancel)
+                    if placed is not None:
+                        break
+            lines.append(_DubLine(source, full_text, text, placed))
             progress("synthesize", synthesis_start + (0.92 - synthesis_start) * index / len(cues),
                      current=index, total=len(cues), unit="cues")
-        cues[:] = rendered
+        captions, clips = self._finish_lines(lines, cancel)
+        cues[:] = captions
         return clips
 
-    def _interpret(self, target: str, cancel: Event, progress: Progress) -> tuple[list[dict], list[tuple[int, bytes]]]:
-        assert self.dialogue is not None
+    def _interpret(self, target: str, cancel: Event, progress: Progress) -> tuple[list[dict], list[media.DubClip]]:
         chat_audio = self.config["openai_interpret_protocol"] == "chat_audio"
-        windows = _interpret_windows(self.source_cues)
-        if chat_audio:
-            windows = _join_short_interpret_windows(windows)
+        groups = list(_overlap_groups(self._timed_cues(cancel), _cue_bounds))
         clip = self.work / "interpret.wav"
-        clips = []
-        cues = []
-        previous_end = 0
-        progress("interpret", 0.40, current=0, total=len(windows), unit="segments")
-        for index, (start, end) in enumerate(windows, 1):
+        lines = []
+        progress("interpret", 0.40, current=0, total=len(groups), unit="segments")
+        for index, group in enumerate(groups, 1):
             check_cancel(cancel)
-            next_start = windows[index][0] if index < len(windows) else self.duration
-            clip_end = min(end + 250, next_start)
-            pcm, text = self._interpreted_audio(clip, target, index, start, clip_end, cancel)
-            fitted = media.fit_dub_voice(pcm, start, end, previous_end, next_start, cancel) if pcm and text.strip() else None
-            if fitted is None and chat_audio and pcm and text.strip():
-                fitted = media.fit_dub_voice(
-                    pcm, start, end, previous_end, next_start, cancel,
-                    max_tempo=_CHAT_AUDIO_MAX_TEMPO, max_gap_ms=_CHAT_AUDIO_MAX_GAP_MS,
-                )
-                if fitted is None:
-                    compact, compact_text = self._interpreted_audio(
-                        clip, target, index, start, clip_end, cancel, max_duration_ms=end - start,
-                    )
-                    if compact and compact_text.strip():
-                        pcm, text = compact, compact_text
-                        fitted = media.fit_dub_voice(
-                            pcm, start, end, previous_end, next_start, cancel,
-                            max_tempo=_CHAT_AUDIO_MAX_TEMPO, max_gap_ms=_CHAT_AUDIO_MAX_GAP_MS,
-                        )
-            if fitted is None:
-                speech_ms = len(pcm) * 1000 // (2 * media.DUB_RATE)
-                raise ValueError(
-                    f"Speech translation could not be aligned at {start / 1000:.2f}s "
-                    f"({end - start} ms for {speech_ms} ms of speech)."
-                )
-            fitted_start, previous_end, audio = fitted
-            clips.append((fitted_start, audio))
-            cues.extend(_approximate_captions(text.strip(), fitted_start, previous_end))
-            progress("interpret", 0.40 + 0.52 * index / len(windows),
-                     current=index, total=len(windows), unit="segments")
-        return order_cues(cues), clips
+            start = group[0]["start_ms"]
+            end = max(cue["end_ms"] for cue in group)
+            pcm, full_text = self._interpreted_audio(clip, target, index, start, end, cancel)
+            if not full_text.strip():
+                raise ValueError(f"Speech translation returned no translation at {start / 1000:.2f}s.")
+            text = full_text
+            # One direct translation of the shared recording avoids sending the
+            # same overlapping speech twice. Its inner captions remain estimated.
+            next_start = groups[index][0]["start_ms"] if index < len(groups) else self.duration
+            budget = media.dub_window_end(end, next_start, self.silences) - start
+            placed = media.place_dub_voice(pcm, start, start + budget, cancel)
+            if placed is None and chat_audio:
+                pcm, text = self._interpreted_audio(clip, target, index, start, end, cancel, max_duration_ms=budget)
+                if not text.strip():
+                    raise ValueError(f"Speech translation returned no translation at {start / 1000:.2f}s.")
+                placed = media.place_dub_voice(pcm, start, start + budget, cancel)
+            source = dict(group[0], end_ms=end)
+            lines.append(_DubLine(source, full_text, text, placed))
+            progress("interpret", 0.40 + 0.52 * index / len(groups),
+                     current=index, total=len(groups), unit="segments")
+        captions, clips = self._finish_lines(lines, cancel, estimated=True)
+        return order_cues(captions), clips
 
     def _interpreted_audio(
         self, clip: Path, target: str, index: int, start: int, end: int, cancel: Event, *,
@@ -886,6 +943,8 @@ class Pipeline:
     ) -> tuple[bytes, str]:
         fields = ("openai_base_url", "openai_interpret_protocol", "openai_interpret_model", "openai_chat_audio_model")
         identity = (self.source_signature, target, start, end, [self.config[key] for key in fields])
+        if self.config["openai_interpret_protocol"] == "chat_audio":
+            identity += ("natural-delivery-v1",)
         if max_duration_ms is not None:
             identity += (max_duration_ms,)
         signature = _fingerprint(identity)
@@ -895,7 +954,7 @@ class Pipeline:
         if record and isinstance(record.get("pcm"), str) and isinstance(record.get("text"), str):
             try:
                 pcm = base64.b64decode(record["pcm"], validate=True)
-                if pcm and len(pcm) % 2 == 0 and record["text"].strip():
+                if record["text"].strip() and media.trim_voice_edges(pcm):
                     return pcm, record["text"]
             except (ValueError, binascii.Error):
                 pass
@@ -908,39 +967,31 @@ class Pipeline:
                 clip, target, self.config, cancel, max_duration_ms=max_duration_ms,
             )
         check_cancel(cancel)
-        if pcm and len(pcm) % 2 == 0 and text.strip():
+        if text.strip() and media.trim_voice_edges(pcm):
             _write_checkpoint(checkpoint, signature, pcm=base64.b64encode(pcm).decode("ascii"), text=text)
         return pcm, text
 
 
-def _interpret_windows(cues: list[dict]) -> list[tuple[int, int]]:
-    """Join overlapping and nearly adjacent subtitle cues to keep spoken context."""
-    windows: list[tuple[int, int]] = []
-    for cue in cues:
-        start, end = cue["start_ms"], cue["end_ms"]
-        if windows:
-            previous_start, previous_end = windows[-1]
-            if start < previous_end or (start <= previous_end + 300 and end - previous_start <= 16000):
-                windows[-1] = previous_start, max(previous_end, end)
-                continue
-        windows.append((start, end))
-    return windows
-
-
-def _join_short_interpret_windows(windows: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Give Chat Audio enough nearby speech context to translate very short turns."""
-    joined: list[tuple[int, int]] = []
-    for start, end in windows:
-        if joined:
-            previous_start, previous_end = joined[-1]
-            if (
-                min(previous_end - previous_start, end - start) < 2000
-                and start - previous_end <= 600 and end - previous_start <= 16000
-            ):
-                joined[-1] = (previous_start, end)
-                continue
-        joined.append((start, end))
-    return joined
+def _nonoverlapping_captions(cues: list[dict]) -> list[dict]:
+    """mov_text can display one sample at a time. Show simultaneous lines together."""
+    events = {}
+    for index, cue in enumerate(cues):
+        events.setdefault(cue["start_ms"], []).append((index, True))
+        events.setdefault(cue["end_ms"], []).append((index, False))
+    active = set()
+    previous = 0
+    result = []
+    for stamp, changes in sorted(events.items()):
+        if active:
+            text = "\n".join(cues[index]["text"] for index in sorted(active))
+            result.append(dict(start_ms=previous, end_ms=stamp, text=text))
+        for index, starts in changes:
+            if starts:
+                active.add(index)
+            else:
+                active.remove(index)
+        previous = stamp
+    return result
 
 
 def _approximate_captions(text: str, start: int, end: int) -> list[dict]:

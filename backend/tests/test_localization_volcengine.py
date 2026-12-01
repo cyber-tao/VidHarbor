@@ -155,7 +155,8 @@ def test_plan_asr_uses_official_protocol_and_combines_updated_cues(monkeypatch, 
     monkeypatch.setattr(volcengine, "connect", connect)
     cfg = {"volc_plan_api_key": "plan-test-key", "volc_asr_model": "doubao-seed-asr-2.0", **options}
     assert volcengine.volc_asr(wav, "auto", cfg, Event()) == ([
-        {"start_ms": 30, "end_ms": 125, "text": "One"}, {"start_ms": 150, "end_ms": 245, "text": "Two"},
+        {"start_ms": 30, "end_ms": 125, "text": "One"},
+        {"start_ms": 150, "end_ms": 245, "text": "Two", "words": [{"start_ms": 150, "end_ms": 245, "text": "Two"}]},
     ], "en")
 
 
@@ -213,7 +214,7 @@ def test_diarization_support_checks_selected_plan_resource_and_language():
 
 
 @pytest.mark.parametrize("diarize", [False, True])
-def test_asr_retains_complete_word_timings_only_for_speaker_alignment(monkeypatch, tmp_path, diarize):
+def test_asr_retains_complete_word_timings_with_or_without_diarization(monkeypatch, tmp_path, diarize):
     wav = _speech_wav(tmp_path / "speech.wav", 4_000)
     original = {
         "start_time": 20, "end_time": 120, "text": "Pick up.", "definite": True,
@@ -251,23 +252,20 @@ def test_asr_retains_complete_word_timings_only_for_speaker_alignment(monkeypatc
     monkeypatch.setattr(volcengine, "connect", lambda *_args, **_kwargs: nullcontext(socket))
     cfg = {"volc_plan_api_key": "plan-test-key"}
     cues, _ = volcengine.volc_asr(wav, "en", cfg, Event(), diarize=diarize)
-    first = {"start_ms": 20, "end_ms": 120, "text": "Pick up."}
-    if diarize:
-        first["words"] = [
+    assert cues == [
+        {"start_ms": 20, "end_ms": 120, "text": "Pick up.", "words": [
             {"start_ms": 20, "end_ms": 50, "text": "Pick"},
             {"start_ms": 60, "end_ms": 110, "text": " up"},
-        ]
-    assert cues == [
-        first,
+        ]},
         {"start_ms": 125, "end_ms": 180, "text": "This"},
         {"start_ms": 190, "end_ms": 240, "text": "Incomplete"},
     ]
 
 
 @pytest.mark.parametrize(("terminal", "options", "prosody", "resource_id"), [
-    (True, {}, (20, -25, -2), "seed-tts-2.0"),
-    (False, {}, (20, -25, -2), "seed-tts-2.0"),
-    (True, {"volc_tts_speed": 1.25, "volc_tts_volume": 1.2, "volc_tts_pitch": 5}, (50, -10, 3), "seed-tts-2.0"),
+    (True, {}, (0, -25, 0), "seed-tts-2.0"),
+    (False, {}, (0, -25, 0), "seed-tts-2.0"),
+    (True, {"volc_tts_speed": 1.25, "volc_tts_volume": 1.2, "volc_tts_pitch": 5}, (25, -10, 5), "seed-tts-2.0"),
     (True, {"volc_tts_speed": 2.0, "volc_tts_volume": 0.5, "volc_tts_pitch": -12,
             "volc_tts_model": "seed-TTS-custom-X"}, (100, -50, -12), "seed-TTS-custom-X"),
 ])

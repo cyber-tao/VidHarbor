@@ -175,6 +175,7 @@ def task_snapshot(task: LocalizationTask) -> dict:
         "failed_stage": failed_stage, "stage_plan": _stage_plan(options), "steps": steps,
         "progress_detail": steps.get(failed_stage or task.stage, {}),
         "speakers": activity.get("speakers", []), "speaker_detection": activity.get("speaker_detection"),
+        "fallback_ranges": activity.get("fallback_ranges", []),
         "source_language": task.source_language, "estimated_subtitle_timing": task.estimated_subtitle_timing,
         "mp4_url": f"{base}/dub.mp4" if finished and mode != "subtitle" else None,
         "srt_url": f"{base}/subtitles.srt" if finished else None,
@@ -371,6 +372,7 @@ class LocalizationWorker:
             output.replace(destination)
             try:
                 finish_activity(task)
+                task.activity = dict(task.activity, fallback_ranges=pipeline.fallback_ranges)
                 task.status, task.stage, task.progress = "completed", "completed", 1.0
                 task.source_language = pipeline.source_language
                 task.source_subtitle = pipeline.recognized
