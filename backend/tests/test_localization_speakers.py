@@ -4,7 +4,7 @@ import wave
 from threading import Event
 
 from app.config import Settings
-from app.localization import media, providers, volcengine
+from app.localization import media, providers, speaker_diarization, volcengine
 from app.localization.pipeline import Pipeline, _label_subtitle_speakers
 from app.localization.timeline import order_cues
 
@@ -74,6 +74,35 @@ def test_existing_subtitle_text_and_timing_survive_asr_alignment():
         dict(subtitles[0], speaker="a", speaker_sample=(200, 1700)), subtitles[1],
         dict(subtitles[2], speaker="b", speaker_sample=(4100, 4950)),
     ]
+
+
+def test_long_asr_utterance_is_split_at_verified_local_speaker_changes(monkeypatch, tmp_path):
+    pipeline = _pipeline(tmp_path)
+    long = _cue(4000, 9600, "host", "First host. Guest turn. Last host.")
+    long["words"] = [
+        dict(start_ms=start, end_ms=end, text=text)
+        for start, end, text in [
+            (4100, 4500, "First"), (4600, 4900, " host"),
+            (5250, 5600, "Guest"), (5750, 6050, " turn"),
+            (7300, 7700, "Last"), (7900, 8200, " host"),
+        ]
+    ]
+    cues = order_cues([_cue(0, 1800, "host"), _cue(2000, 3700, "guest"), long])
+    turns = [
+        (0, 1800, "1"), (2000, 3700, "9"), (4000, 5100, "1"),
+        (5100, 6500, "9"), (6500, 9600, "1"),
+    ]
+    monkeypatch.setattr(speaker_diarization, "diarize_file", lambda *args: turns)
+    events = []
+    result = pipeline._refine_speaker_timing(
+        cues, tmp_path / "speech.wav", Event(), lambda stage, fraction, **detail: events.append((stage, detail)),
+    )
+    assert [cue["speaker"] for cue in result] == ["host", "guest", "host", "guest", "host"]
+    assert [(cue["start_ms"], cue["end_ms"]) for cue in result[2:]] == [(4000, 5250), (5250, 7300), (7300, 9600)]
+    assert "".join(cue["text"] for cue in result[2:]) == long["text"]
+    assert not any("words" in cue for cue in result)
+    assert pipeline.speaker_method == "local_audio"
+    assert events == [("identify_speakers", {"phase": "local_diarization"})]
 
 
 def test_audio_fallback_groups_across_the_video_when_asr_gives_one_label(monkeypatch, tmp_path):

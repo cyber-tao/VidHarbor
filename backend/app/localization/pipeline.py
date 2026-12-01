@@ -17,7 +17,8 @@ from typing import Protocol
 from ..config import Settings
 from ..downloader.postprocess import _run_ffmpeg, run_ffprobe
 from ..downloader.ytdlp import DownloadCancelled
-from . import media, providers, volcengine
+from . import media, providers, speaker_diarization, volcengine
+from .speaker_alignment import align_timed_cues, reconcile_speaker_turns
 from .timeline import base_language, format_subtitles, language_tag, order_cues, parse_subtitles, same_language
 
 _TEXT_SUBTITLES = {"ass", "mov_text", "srt", "ssa", "subrip", "text", "webvtt"}
@@ -267,7 +268,7 @@ class Pipeline:
             settings_fields += ("volc_voice_match_model",)
         options_fields = ("mode", "audio_stream", "subtitle_id", "subtitle_stream", "source_language", "asr_provider")
         return _fingerprint({
-            "schema": 3 if self._use_volc_speakers() else 1,
+            "schema": 5 if self._use_volc_speakers() else 1,
             "media": (str(self.path), info.st_size, info.st_mtime_ns),
             "subtitles": self.subtitles,
             "options": {key: self.options[key] for key in options_fields},
@@ -298,7 +299,8 @@ class Pipeline:
         self.dialogue, self.background = files.get("dialogue"), files.get("background")
         self.duration, self.source_cues = duration, cues
         self.source_language, self.recognized = language, recognized
-        self.speaker_method = "volc_audio" if record.get("speaker_method") == "volc_audio" else None
+        method = record.get("speaker_method")
+        self.speaker_method = method if method in ("volc_audio", "local_audio") else None
         return True
 
     def prepare(self, cancel: Event, progress: Progress) -> None:
@@ -500,7 +502,7 @@ class Pipeline:
                 raise ValueError("No intelligible dialogue was found in the source audio.")
             if not language and detected and detected != "auto":
                 self.source_language = language_tag(detected)
-            return cues
+            return self._refine_speaker_timing(cues, clip, cancel, progress)
 
         windows = media.speech_windows(self.dialogue, self.duration, cancel,
                                        max_ms=9000 if service == "openai" else 20000)
@@ -528,6 +530,26 @@ class Pipeline:
         if not language and detected_languages:
             self.source_language = max(dict.fromkeys(detected_languages), key=detected_languages.count)
         return order_cues(results)
+
+    def _refine_speaker_timing(
+        self, cues: list[dict], clip: Path, cancel: Event, progress: Progress,
+    ) -> list[dict]:
+        if not any(cue.get("words") for cue in cues):
+            return cues
+        progress("identify_speakers", 0.36, phase="local_diarization")
+        try:
+            turns = speaker_diarization.diarize_file(clip, self.settings.data_dir / "models", cancel)
+        except (OSError, RuntimeError, ValueError):
+            log.warning("Local dialogue alignment was unavailable; retaining Volcengine ASR speaker labels.")
+            aligned = cues
+        else:
+            check_cancel(cancel)
+            mapped_turns = reconcile_speaker_turns(cues, turns)
+            aligned = align_timed_cues(cues, mapped_turns)
+            if aligned != cues:
+                self.speaker_method = "local_audio"
+        # Only the aligned dialogue is needed for translation, synthesis and retries.
+        return order_cues([{key: value for key, value in cue.items() if key != "words"} for cue in aligned])
 
     def run(self, target: str, output: Path, cancel: Event, progress: Progress) -> bool:
         mode = self.options["mode"]

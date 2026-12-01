@@ -300,6 +300,7 @@ const MESSAGES = {
         waiting_model: '等待模型返回分析结果…',
         uploading_audio: '正在发送对白音频…',
         waiting_recognition: '等待语音识别返回结果…',
+        local_diarization: '正在本地核对说话人切换位置…',
       },
       failedAt: '{stage}失败',
       processingDetails: '处理明细',
@@ -315,6 +316,7 @@ const MESSAGES = {
       speakerMethods: {
         volc_asr: '按语音识别返回的说话人分配音色。',
         volc_audio: '按模型从原声辨别的说话人分配音色。',
+        local_audio: '按本地核对的说话人时间段分配音色。',
         single_voice: '此任务使用单一音色。',
         manual: '使用设置中指定的音色。',
       },
@@ -715,6 +717,7 @@ const MESSAGES = {
         waiting_model: 'Waiting for the audio model…',
         uploading_audio: 'Sending dialogue audio…',
         waiting_recognition: 'Waiting for transcription results…',
+        local_diarization: 'Checking speaker changes in the source audio locally…',
       },
       failedAt: '{stage} failed',
       processingDetails: 'Processing details',
@@ -730,6 +733,7 @@ const MESSAGES = {
       speakerMethods: {
         volc_asr: 'Voices are assigned using speaker labels from transcription.',
         volc_audio: 'Voices are assigned using speakers identified by the audio model.',
+        local_audio: 'Voices are assigned using locally aligned speaker turns.',
         single_voice: 'This task uses one voice.',
         manual: 'This task uses the configured voice.',
       },

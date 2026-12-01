@@ -180,7 +180,7 @@ def test_plan_asr_diarization_normalizes_utterance_ids_and_preserves_existing_tr
             body = json.loads(gzip.decompress(packet[12:]))
             assert body["audio"].get("language") == wire_language
             assert body["request"]["show_utterances"] is True
-            assert body["request"]["enable_auto_lang"] is (source == "auto")
+            assert body["request"]["enable_auto_lang"] is False
             assert body["request"].get("enable_speaker_info", False) is enable_speaker_info
             assert body["request"].get("ssd_version") == ("200" if enable_speaker_info else None)
             return [_asr_response({})]
@@ -210,6 +210,58 @@ def test_diarization_support_checks_selected_plan_resource_and_language():
     assert volcengine.volc_asr_supports_diarization("zh-TW", {})
     assert not volcengine.volc_asr_supports_diarization("zh", {"volc_asr_model": "volc.SeedASR.custom-X"})
     assert not volcengine.volc_asr_supports_diarization("fr", {})
+
+
+@pytest.mark.parametrize("diarize", [False, True])
+def test_asr_retains_complete_word_timings_only_for_speaker_alignment(monkeypatch, tmp_path, diarize):
+    wav = _speech_wav(tmp_path / "speech.wav", 4_000)
+    original = {
+        "start_time": 20, "end_time": 120, "text": "Pick up.", "definite": True,
+        "words": [
+            {"start_time": 20, "end_time": 50, "text": "Pick"},
+            {"start_time": 0, "end_time": 0, "text": " "},
+            {"start_time": 60, "end_time": 110, "text": " up"},
+        ],
+    }
+    revised = {
+        "start_time": 125, "end_time": 180, "text": "That", "definite": True,
+        "words": [{"start_time": 125, "end_time": 180, "text": "That"}],
+    }
+    faulty = {
+        "start_time": 190, "end_time": 240, "text": "Incomplete", "definite": True,
+        "words": [
+            {"start_time": 190, "end_time": 215, "text": "In"},
+            {"start_time": 215, "end_time": 215, "text": "complete"},
+        ],
+    }
+    first_final = dict(original)
+    first_final.pop("words")
+    second_final = {"start_time": 125, "end_time": 180, "text": "This"}
+
+    def respond(packet):
+        sequence = struct.unpack_from(">i", packet, 4)[0]
+        if sequence == 1:
+            return [_asr_response({})]
+        if sequence == 2:
+            return [_asr_response({"result": {"utterances": [original, revised]}}, 2)]
+        assert sequence == -3
+        return [_asr_response({"result": {"utterances": [first_final, second_final, faulty]}}, 3, True)]
+
+    socket = _Socket(respond)
+    monkeypatch.setattr(volcengine, "connect", lambda *_args, **_kwargs: nullcontext(socket))
+    cfg = {"volc_plan_api_key": "plan-test-key"}
+    cues, _ = volcengine.volc_asr(wav, "en", cfg, Event(), diarize=diarize)
+    first = {"start_ms": 20, "end_ms": 120, "text": "Pick up."}
+    if diarize:
+        first["words"] = [
+            {"start_ms": 20, "end_ms": 50, "text": "Pick"},
+            {"start_ms": 60, "end_ms": 110, "text": " up"},
+        ]
+    assert cues == [
+        first,
+        {"start_ms": 125, "end_ms": 180, "text": "This"},
+        {"start_ms": 190, "end_ms": 240, "text": "Incomplete"},
+    ]
 
 
 @pytest.mark.parametrize(("terminal", "options", "prosody", "resource_id"), [

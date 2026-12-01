@@ -240,6 +240,31 @@ def _asr_word_timestamp_range(words: object) -> tuple[int, int] | None:
     return min(start for start, _ in valid), max(end for _, end in valid)
 
 
+def _asr_timed_words(words: object, start: int, end: int) -> list[dict] | None:
+    if not isinstance(words, list) or not words:
+        return None
+    timed = []
+    previous_start = start
+    for word in words:
+        if not isinstance(word, dict):
+            return None
+        text = word.get("text")
+        if not isinstance(text, str):
+            return None
+        # SAUC can include zero-timestamp whitespace entries between spoken tokens.
+        if not text.strip():
+            continue
+        bounds = _asr_timestamp_range(word)
+        if bounds is None:
+            return None
+        left, right = bounds
+        if left < previous_start or right > end:
+            return None
+        timed.append({"start_ms": left, "end_ms": right, "text": text})
+        previous_start = left
+    return timed or None
+
+
 def volc_asr_supports_diarization(language: str, cfg: dict) -> bool:
     """The 2.0 diarization model uses the default Chinese/English recognition path."""
     code = language.strip().lower()
@@ -293,7 +318,8 @@ def volc_asr(
             "enable_punc": cfg.get("volc_asr_punctuation", True),
             "enable_itn": cfg.get("volc_asr_normalize_numbers", True),
             "enable_ddc": cfg.get("volc_asr_smooth", False),
-            "enable_auto_lang": auto_language,
+            # Speaker separation uses the default Chinese/English model.
+            "enable_auto_lang": auto_language and not speaker_info,
             "show_utterances": True,
             "show_speech_rate": True,
             "show_volume": True,
@@ -348,6 +374,15 @@ def volc_asr(
                     speaker = previous.get("speaker")
                 if speaker is not None:
                     segment["speaker"] = speaker
+                if diarize:
+                    raw_words = utterance.get("words")
+                    words = _asr_timed_words(raw_words, start, end)
+                    if raw_words is None and previous and (
+                        previous["end_ms"] == end and previous["text"] == segment["text"]
+                    ):
+                        words = previous.get("words")
+                    if words is not None:
+                        segment["words"] = words
                 segments[start] = segment
         return final
 

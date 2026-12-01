@@ -299,7 +299,7 @@ WantedBy=default.target
 
 选择「原声传译」后，可切换火山原声参考配音或 OpenAI 原声直译。字幕翻译、识别和合成均选用火山时，默认使用火山，其余情况默认使用 OpenAI。API 可省略 `interpret_provider` 以自动选择，也可明确传入 `volc` 或 `openai`。指定 `volc` 时，未指定的环节使用 Agent Plan，显式冲突的选择会被拒绝。
 
-火山原声参考配音先对原声对白按说话人分组。支持时使用同一个 ASR 会话返回的说话人编号，ASR 未分开时可让 `doubao-seed-2.1-lite` 对代表性片段重新分组。音色匹配为每位说话人选一个目标语种预设，并在整条视频里复用。未能归属的对白会沿用已分配的音色，无法可靠分组时整条视频使用一个稳定音色。为目标语种指定的音色优先生效，自定义 TTS 资源使用配置的音色。可通过 `[localization].volc_voice_match_model` 选择套餐支持的音频理解模型。 [豆包说话人分离](https://docs.volcengine.com/docs/doubao-voice/speaker-separation?lang=zh) · [方舟音频理解](https://docs.volcengine.com/docs/ark/audio-understanding?lang=zh)
+火山原声参考配音先对原声对白按说话人分组。VidHarbor 使用同一 ASR 会话的说话人编号，取得逐词时间戳时，还会在本地核对换人位置，在可验证的词边界拆开混合对白并保留原文。首次本地对齐会下载约 34 MB 的固定版本模型。仍未取得分组时，可让 `doubao-seed-2.1-lite` 对代表性片段分组。音色匹配为每位说话人选一个目标语种预设，并在整条视频里复用。未能归属的对白会沿用已分配的音色。为目标语种指定的音色优先生效，自定义 TTS 资源使用配置的音色。 [豆包说话人分离](https://docs.volcengine.com/docs/doubao-voice/speaker-separation?lang=zh) · [Sherpa-ONNX 说话人分离](https://k2-fsa.github.io/sherpa/onnx/speaker-diarization/index.html)
 
 保存后，点击「音色匹配模型 → 测试」，用内置短样本检查选音色和语音合成。也可请求 `POST /api/settings/localization/test`，传入 `{"provider":"volc","capability":"interpret"}`。
 
