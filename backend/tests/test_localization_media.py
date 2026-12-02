@@ -122,6 +122,48 @@ def test_placement_preserves_voice_samples_pauses_and_fixed_onset():
 
 
 @_NEEDS_FFMPEG
+@pytest.mark.parametrize("tempo", [1.15, 1.35])
+def test_changing_tempo_preserves_the_rising_and_falling_voiced_frequencies(tempo):
+    rate = media.DUB_RATE
+    frequencies = [160, 260, 190]
+    voiced = [
+        _tone(rate, 0.6, f, 0.15) + _tone(rate, 0.6, 2 * f, 0.07)
+        for f in frequencies
+    ]
+    adjusted = media.adjust_voice_tempo(np.concatenate(voiced).tobytes(), tempo, None)
+    samples = np.frombuffer(adjusted, dtype="<i2")
+    assert len(samples) / rate == pytest.approx(1.8 / tempo, abs=0.025)
+    for index, frequency in enumerate(frequencies):
+        midpoint = round((index + 0.5) * 0.6 / tempo * rate)
+        section = samples[midpoint - rate // 12:midpoint + rate // 12]
+        spectrum = abs(np.fft.rfft(section * np.hanning(len(section)), n=8192))
+        first = int(np.argmax(spectrum))
+        assert first * rate / 8192 == pytest.approx(frequency, abs=2)
+        harmonic = 2 * first
+        assert max(spectrum[harmonic - 3:harmonic + 4]) / spectrum[first] == pytest.approx(0.07 / 0.15, abs=0.08)
+
+
+def test_tempo_adjustment_keeps_unity_exact_and_rejects_invalid_requests():
+    pcm = _tone(media.DUB_RATE, 0.2, 180).tobytes()
+    assert media.adjust_voice_tempo(pcm, 1.0, None) == pcm
+    for multiplier in [0.99, 1.351, float("nan")]:
+        with pytest.raises(ValueError, match="Dubbing tempo"):
+            media.adjust_voice_tempo(pcm, multiplier, None)
+    with pytest.raises(ValueError, match="invalid PCM"):
+        media.adjust_voice_tempo(b"x", 1.35, None)
+    canceled = threading.Event()
+    canceled.set()
+    with pytest.raises(DownloadCancelled):
+        media.adjust_voice_tempo(pcm, 1.2, canceled)
+
+
+def test_tempo_adjustment_preserves_interjections_too_short_for_the_filter(monkeypatch):
+    pcm = _tone(media.DUB_RATE, 0.02, 180).tobytes()
+    monkeypatch.setattr(media, "_capture", lambda *args, **kwargs: (b"", ""))
+    assert media.adjust_voice_tempo(pcm, 1.35, None) == pcm
+
+
+@_NEEDS_FFMPEG
 def test_english_speech_fixture_keeps_every_sample_in_the_following_pause():
     fixture = Path(media.__file__).parent / "fixtures" / "check-en.wav"
     pcm = subprocess.check_output([

@@ -51,7 +51,7 @@ Configure `[localization]` in `config.toml` or use **Settings → Subtitles and 
 | `volc_llm_model`, `volc_llm_protocol`, `volc_llm_temperature` | `ark-code-latest`, `chat_completions`, and the model default. `responses` is also selectable. When the selected model supports temperature, set a value from 0 to 2. |
 | `volc_asr_model`, `volc_asr_punctuation`, `volc_asr_normalize_numbers`, `volc_asr_smooth` | `doubao-seed-asr-2.0` maps to `volc.seedasr.sauc.duration`. Punctuation and number normalization are enabled and transcript smoothing is disabled by default. |
 | `volc_tts_model`, `volc_voice`, `volc_voices` | `doubao-seed-tts-2.0` maps to `seed-tts-2.0`. The default voice is `zh_female_vv_uranus_bigtts`. A matching language voice overrides the default. |
-| `volc_tts_speed`, `volc_tts_pitch`, `volc_tts_volume` | Every utterance uses the configured speed (0.5–2.0×, default 1.0×) and pitch shift (−12 to 12 semitones, default 0). Volume (0.5–2.0×, default 1.0×) scales the loudness estimated from the source. |
+| `volc_tts_speed`, `volc_tts_pitch`, `volc_tts_volume` | Sets the base speed (0.5–2.0×, default 1.0×) and fixed pitch shift (−12 to 12 semitones, default 0). A translated line that exceeds its timing budget can use local pitch-preserving tempo adjustment. Volume (0.5–2.0×, default 1.0×) scales the loudness estimated from the source. |
 | `separator_model_path` | Server path to the pinned MRX ONNX model. Leave empty to download and verify it under `data/models/` when dubbing first needs it. |
 
 Enter any model ID supported by your provider or choose a preset. For Volcengine speech models, you can enter a Resource ID available to your Agent Plan account. Save your changes before running a model test. Tests use short built-in samples.

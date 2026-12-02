@@ -51,7 +51,7 @@ config.toml  <  环境变量 (VIDHARBOR_<SECTION>__<FIELD>)  <  Web 设置页覆
 | `volc_llm_model`、`volc_llm_protocol`、`volc_llm_temperature` | 默认 `ark-code-latest`、`chat_completions` 和模型默认采样温度。协议还可选择 `responses`。模型支持时可设置 0 至 2 的采样温度。 |
 | `volc_asr_model`、`volc_asr_punctuation`、`volc_asr_normalize_numbers`、`volc_asr_smooth` | `doubao-seed-asr-2.0` 映射到 `volc.seedasr.sauc.duration`。默认开启标点和数字规范化，关闭语义顺滑。 |
 | `volc_tts_model`、`volc_voice`、`volc_voices` | `doubao-seed-tts-2.0` 映射到 `seed-tts-2.0`。默认音色为 `zh_female_vv_uranus_bigtts`，语种匹配的音色优先使用。 |
-| `volc_tts_speed`、`volc_tts_pitch`、`volc_tts_volume` | 所有对白使用设定的语速（0.5 至 2.0 倍，默认 1.0 倍）和音高偏移（−12 至 12 个半音，默认 0）。音量倍率作用于从原声估算的响度，范围是 0.5 至 2.0 倍，默认 1.0 倍。 |
+| `volc_tts_speed`、`volc_tts_pitch`、`volc_tts_volume` | 设定基础语速（0.5 至 2.0 倍，默认 1.0 倍）和固定音高偏移（−12 至 12 个半音，默认 0）。跨语种配音超时的台词可在本机对合成结果做保音高调速。音量倍率作用于从原声估算的响度，范围是 0.5 至 2.0 倍，默认 1.0 倍。 |
 | `separator_model_path` | 固定版本的 MRX ONNX 权重在服务器上的路径。留空时首次配音按需下载并校验权重，保存到 `data/models/`。 |
 
 模型可选预置或手动输入。火山语音模型也接受账号已开通的 Resource ID。保存设置后可分别用内置短样本测试模型。

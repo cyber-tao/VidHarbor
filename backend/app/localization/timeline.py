@@ -80,6 +80,39 @@ def order_cues(cues: list[dict]) -> list[dict]:
     return ordered
 
 
+def schedule_spoken_cues(source_ranges: list[tuple[int, int]], durations_ms: list[int]) -> list[tuple[int, int]]:
+    """Place natural takes in source order, borrowing only overlap the source turns already share."""
+    scheduled = []
+    active = []
+    disjoint_end = 0
+    previous_source_start = -1
+    for (source_start, source_end), duration in zip(source_ranges, durations_ms, strict=True):
+        if source_start < 0 or source_end <= source_start or duration <= 0:
+            raise ValueError("Source intervals and spoken durations must have positive lengths")
+        if source_start < previous_source_start:
+            raise ValueError("Source intervals must be ordered by start time")
+        previous_source_start = source_start
+        start = max(source_start, scheduled[-1][0]) if scheduled else source_start
+        continuing = []
+        for item in active:
+            original_end, spoken_start, spoken_end = item
+            if original_end <= source_start:
+                # All subsequent turns must also follow this take.
+                disjoint_end = max(disjoint_end, spoken_end)
+                continue
+            continuing.append(item)
+            allowed_overlap = min(original_end, source_end) - source_start
+            # If either take fits entirely inside the original overlap, no delay is needed.
+            if min(duration, spoken_end - spoken_start) > allowed_overlap:
+                start = max(start, spoken_end - allowed_overlap)
+        start = max(start, disjoint_end)
+        end = start + duration
+        scheduled.append((start, end))
+        continuing.append((source_end, start, end))
+        active = continuing
+    return scheduled
+
+
 def has_repeated_micro_cues(cues: list[dict]) -> bool:
     """Detect a run of repeated, implausibly short phrases in time-ordered ASR cues."""
     previous_key = None

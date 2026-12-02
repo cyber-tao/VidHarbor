@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import shutil
 import subprocess
 import time
@@ -639,14 +640,14 @@ def _timed_pipeline(tmp_path, cues, **options):
 @pytest.mark.parametrize("protocol,compact_fits", [
     ("realtime_translate", False), ("chat_audio", False), ("chat_audio", True),
 ])
-def test_direct_interpretation_preserves_the_first_translation_when_natural_audio_cannot_fit(
+def test_direct_interpretation_keeps_the_target_audio_and_matches_its_captions(
     monkeypatch, tmp_path, protocol, compact_fits,
 ):
     source = [{"id": "1", "start_ms": 200, "end_ms": 1000, "text": "Original"}]
     pipeline = _timed_pipeline(tmp_path, source, mode="interpret", interpret_protocol=protocol)
+    pipeline.duration = 1200
     requests = []
-    original = media.OriginalDialogue(audio=pipeline.dialogue, end_ms=1000)
-    compact = _tone_pcm(600 if compact_fits else 1010)
+    compact = _tone_pcm(600 if compact_fits else 1200)
 
     def interpret(*args, max_duration_ms=None):
         requests.append(max_duration_ms)
@@ -654,12 +655,18 @@ def test_direct_interpretation_preserves_the_first_translation_when_natural_audi
 
     monkeypatch.setattr(pipeline, "_interpreted_audio", interpret)
     cues, clips = pipeline._interpret("fr", Event(), lambda *args, **kwargs: None)
-    assert requests == ([None, 800] if protocol == "chat_audio" else [None])
-    assert clips == [(200, compact if compact_fits else original)]
-    assert [(cue["start_ms"], cue["end_ms"], cue["text"]) for cue in cues] == [
-        (200, 800, "Shorter wording") if compact_fits else (200, 1000, "Full translation")
+    assert requests == ([None, 1000] if protocol == "chat_audio" else [None])
+    [(start, audio)] = clips
+    assert start == 200 and isinstance(audio, bytes)
+    if compact_fits:
+        assert audio == compact
+    else:
+        assert len(audio) >= len(compact) / 1.4
+    assert [(cue["start_ms"], cue["end_ms"]) for cue in cues] == [
+        (start, start + math.ceil(len(audio) * 1000 / (2 * media.DUB_RATE))),
     ]
-    assert pipeline.fallback_ranges == ([] if compact_fits else [{"start_ms": 200, "end_ms": 1000}])
+    assert cues[0]["text"] == ("Shorter wording" if protocol == "chat_audio" else "Full translation")
+    assert pipeline.fallback_ranges == []
 
 
 def test_chat_audio_keeps_adjacent_speaker_turns_at_their_source_starts(tmp_path, monkeypatch):
@@ -710,7 +717,6 @@ def test_realtime_treats_overlapping_speech_as_a_single_recording(tmp_path, monk
     ]
     pipeline = _timed_pipeline(tmp_path, source, mode="interpret", interpret_protocol="realtime_translate")
     translated = _tone_pcm(translated_ms)
-    original = media.OriginalDialogue(audio=pipeline.dialogue, end_ms=1250)
     calls = []
 
     def interpret(clip, target, index, start, end, cancel):
@@ -720,11 +726,14 @@ def test_realtime_treats_overlapping_speech_as_a_single_recording(tmp_path, monk
     monkeypatch.setattr(pipeline, "_interpreted_audio", interpret)
     cues, clips = pipeline._interpret("fr", Event(), lambda *args, **kwargs: None)
     assert calls == [(300, 1250)]
-    assert clips == [(300, translated if translated_ms == 820 else original)]
+    [(start, audio)] = clips
+    assert start == 300 and isinstance(audio, bytes)
+    if translated_ms == 820:
+        assert audio == translated
     assert [(c["start_ms"], c["end_ms"], c["text"]) for c in cues] == [
-        (300, 1120 if translated_ms == 820 else 1250, "Both speakers")
+        (300, 300 + math.ceil(len(audio) * 1000 / (2 * media.DUB_RATE)), "Both speakers")
     ]
-    assert pipeline.fallback_ranges == ([] if translated_ms == 820 else [{"start_ms": 300, "end_ms": 1250}])
+    assert pipeline.fallback_ranges == []
 
 
 @pytest.mark.parametrize("mode,oversize", [("subtitle", False), ("dub", False), ("dub", True)])
@@ -777,7 +786,7 @@ def test_agent_plan_alone_transcribes_and_dubs_the_source_language(
     assert bool(result["mp4_url"]) == (mode == "dub")
 
 
-def test_partial_dub_embeds_only_the_original_audio_intervals_with_their_full_translations(
+def test_same_language_partial_dub_embeds_only_the_original_dialogue_intervals(
     client, source_video, monkeypatch, dubbing_audio, tmp_path,
 ):
     url = source_video()
@@ -796,7 +805,7 @@ def test_partial_dub_embeds_only_the_original_audio_intervals_with_their_full_tr
     monkeypatch.setattr(volcengine, "volc_asr", lambda *args: (source, "en"))
     monkeypatch.setattr(providers, "translate", translate)
     monkeypatch.setattr(providers, "openai_tts", synthesize)
-    [task] = _submit(client, url, ["fr"], mode="dub", asr_provider="volc", tts_provider="openai")
+    [task] = _submit(client, url, ["en"], mode="dub", asr_provider="volc", tts_provider="openai")
     result = _wait(client, url, [task], "completed")[task["id"]]
     assert [(r["start_ms"], r["end_ms"]) for r in result["fallback_ranges"]] == [(300, 850)]
     output = tmp_path / "partial.mp4"
@@ -808,9 +817,9 @@ def test_partial_dub_embeds_only_the_original_audio_intervals_with_their_full_tr
         "ffmpeg", "-loglevel", "error", "-i", str(output), "-map", "0:s:0", "-f", "srt", "pipe:1",
     ]).decode("utf-8")
     full, vtt = client.get(result["srt_url"]).text, client.get(result["vtt_url"]).text
-    assert embedded.splitlines()[1:3] == ["00:00:00,300 --> 00:00:00,850", "Full translation of A fact about 17 people"]
+    assert embedded.splitlines()[1:3] == ["00:00:00,300 --> 00:00:00,850", "A fact about 17 people"]
     assert "A separate thought" not in embedded and "Short" not in full
-    assert "00:00:01,250 --> 00:00:02,000" in full and "Full translation of A separate thought" in vtt
+    assert "00:00:01,250 --> 00:00:02,000" in full and "A separate thought" in vtt
     decoded = subprocess.check_output([
         "ffmpeg", "-loglevel", "error", "-i", str(output), "-vn", "-map", "0:a:0", "-ar", "24000",
         "-ac", "1", "-f", "s16le", "pipe:1",
@@ -899,19 +908,20 @@ def test_translation_batches_keep_cue_order_and_limit_agent_plan_payloads(provid
 def test_two_timed_rewrites_use_the_measured_duration_and_play_the_final_pcm(monkeypatch, tmp_path):
     cues = [{"id": "57", "start_ms": 44_220, "end_ms": 45_380, "text": "The complete target dialogue"}]
     pipeline = _timed_pipeline(tmp_path, cues)
+    pipeline.duration = 45_380
     pipeline.source_cues[0]["text"] = "The source statement"
-    scripts = {"The complete target dialogue": _tone_pcm(2216), "First rewrite": _tone_pcm(1450),
+    scripts = {"The complete target dialogue": _tone_pcm(2216), "First rewrite": _tone_pcm(2320),
                "Final wording": _tone_pcm(1070)}
     spoken, rewrites = [], []
 
-    def generate(text, language, style, config, cancel):
+    def generate(text, language, style, config, cancel, **kwargs):
         spoken.append((text, config["volc_voice"]))
         return scripts[text]
 
     def translate(batch, *args):
         [cue] = batch
         assert cue["shorten"] and cue["source_text"] == "The source statement"
-        rewrites.append((cue["spoken_ms"], cue["available_ms"]))
+        rewrites.append((cue["text"], cue["spoken_ms"], cue["available_ms"]))
         return {"57": ["First rewrite", "Final wording"][len(rewrites) - 1]}
 
     monkeypatch.setattr(media, "voice_style", lambda *args: {})
@@ -919,7 +929,7 @@ def test_two_timed_rewrites_use_the_measured_duration_and_play_the_final_pcm(mon
     monkeypatch.setattr(providers, "translate", translate)
     clips = pipeline._synthesize(cues, "fr", Event(), lambda *args, **kwargs: None, voices={"57": "voice-b"})
     assert spoken == [(text, "voice-b") for text in scripts]
-    assert rewrites == [(2216, 1160), (1450, 1160)]
+    assert rewrites == [("The complete target dialogue", 2216, 1160), ("First rewrite", 2320, 1160)]
     assert clips == [(44_220, scripts["Final wording"])]
     assert [(cue["start_ms"], cue["end_ms"], cue["text"]) for cue in cues] == [(44_220, 45_290, "Final wording")]
     assert not pipeline.fallback_ranges
@@ -934,11 +944,10 @@ def test_short_acknowledgement_rerecords_once_without_merging_its_neighbor(tmp_p
     pipeline = _timed_pipeline(tmp_path, cues)
     pipeline.silences = [(56_470, 57_590)]
     calls = []
-    original = media.OriginalDialogue(audio=pipeline.dialogue, end_ms=56_470)
     next_voice = _tone_pcm(400)
     compact = _tone_pcm(second_ms)
 
-    def synthesize(text, target, style, config, cancel):
+    def synthesize(text, target, style, config, cancel, **kwargs):
         calls.append((text, config["volc_voice"]))
         if text == "Mm.":
             return _tone_pcm(1963) if len(calls) == 1 else compact
@@ -949,12 +958,133 @@ def test_short_acknowledgement_rerecords_once_without_merging_its_neighbor(tmp_p
     monkeypatch.setattr(providers, "translate", lambda *args: pytest.fail("A short acknowledgement was rewritten"))
     clips = pipeline._synthesize(cues, "fr", Event(), lambda *args, **kwargs: None, voices={"18": "a", "19": "b"})
     assert calls == [("Mm.", "a"), ("Mm.", "a"), ("Still want a raise?", "b")]
-    assert clips == [(56_350, compact if second_ms == 180 else original), (57_590, next_voice)]
+    assert clips == [(56_350, compact), (57_590, next_voice)]
     assert [cue["start_ms"] for cue in cues] == [56_350, 57_590]
-    assert bool(pipeline.fallback_ranges) == (second_ms == 760)
+    assert pipeline.fallback_ranges == []
 
 
-def test_overlapping_speakers_revert_as_one_group_with_complete_translations(tmp_path, monkeypatch):
+@pytest.mark.parametrize("service", ["volc", "openai"])
+def test_translated_dub_adjusts_only_the_overflowing_take_locally(tmp_path, monkeypatch, service):
+    cues = [
+        {"id": "1", "start_ms": 0, "end_ms": 800, "text": "First line"},
+        {"id": "2", "start_ms": 1200, "end_ms": 2200, "text": "Second line"},
+    ]
+    pipeline = _timed_pipeline(tmp_path, cues, tts_provider=service)
+    pipeline.duration = 2200
+    pipeline.config["volc_tts_pitch"] = 3
+    normal = _tone_pcm(600, 220)
+    too_long = _tone_pcm(1200, 330)
+    sped = _tone_pcm(1000, 330)
+    calls = []
+
+    def generate(text, target, style, config, cancel):
+        calls.append(text)
+        assert target == "fr" and config["volc_tts_pitch"] == 3 and "pitch" not in style
+        return normal if text == "First line" else too_long
+
+    multipliers = []
+
+    def adjust(pcm, multiplier, cancel):
+        assert pcm == too_long
+        multipliers.append(multiplier)
+        return sped
+
+    monkeypatch.setattr(media, "voice_style", lambda *args: {})
+    monkeypatch.setattr(volcengine if service == "volc" else providers, service + "_tts", generate)
+    monkeypatch.setattr(providers, "translate", lambda *args: pytest.fail("This line needs only a tempo adjustment"))
+    monkeypatch.setattr(media, "adjust_voice_tempo", adjust)
+    clips = pipeline._synthesize(cues, "fr", Event(), lambda *args, **kwargs: None)
+    assert calls == ["First line", "Second line"] and multipliers == [1.2]
+    assert clips == [(0, normal), (1200, sped)]
+    assert [(c["start_ms"], c["end_ms"]) for c in cues] == [(0, 600), (1200, 2200)]
+    assert not pipeline.fallback_ranges
+
+
+def test_dense_chinese_to_english_turns_use_target_audio_through_the_following_pause(tmp_path, monkeypatch):
+    # Source timings from six consecutive turns, followed by a 6.58-second gap.
+    # Text, voices and generated durations are synthetic.
+    timings = [(57_590, 58_590), (59_110, 62_550), (63_030, 63_710),
+               (63_990, 67_350), (67_550, 71_790), (72_310, 73_270)]
+    texts = ["Here's the first thought.", "The answer has two parts.", "Mm.",
+             "We can make time for it.", "The next station is across the street.", "I understand."]
+    durations = [2250, 4900, 1550, 4630, 5550, 1500]
+    pitches = [200, 260, 320, 380, 440, 500]
+    cues = [dict(id=str(i), start_ms=a, end_ms=b, text=texts[i]) for i, (a, b) in enumerate(timings)]
+    pipeline = _timed_pipeline(tmp_path, cues)
+    pipeline.source_language = ""  # Auto detection can leave the source language unspecified.
+    pipeline.duration = 79_850
+    for cue in pipeline.source_cues:
+        cue["text"] = "源台词" + cue["id"]
+    recordings = {text: _tone_pcm(ms, frequency) for text, ms, frequency in zip(texts, durations, pitches, strict=True)}
+    monkeypatch.setattr(media, "voice_style", lambda *args: {})
+    monkeypatch.setattr(volcengine, "volc_tts", lambda text, *args, **kwargs: recordings[text])
+    monkeypatch.setattr(providers, "translate", lambda batch, *args: {c["id"]: c["text"] for c in batch})
+
+    clips = pipeline._synthesize(cues, "en", Event(), lambda *args, **kwargs: None)
+    assert not pipeline.fallback_ranges and len(clips) == len(cues) == len(texts)
+    assert [c["text"] for c in cues] == texts
+    previous_end = 0
+    for (start, pcm), cue, (anchor, _), hz in zip(clips, cues, timings, pitches, strict=True):
+        assert isinstance(pcm, bytes)
+        assert start == cue["start_ms"] == max(anchor, previous_end)
+        previous_end = start + math.ceil(len(pcm) * 1000 / (2 * media.DUB_RATE))
+        assert cue["end_ms"] == previous_end
+        samples = np.frombuffer(pcm, dtype="<i2")
+        dominant = np.argmax(np.abs(np.fft.rfft(samples * np.hanning(len(samples))))) * media.DUB_RATE / len(samples)
+        assert dominant == pytest.approx(hz, abs=2)
+    assert cues[1]["start_ms"] > timings[1][0]
+    assert timings[-1][1] < previous_end <= pipeline.duration
+
+
+def test_translated_speech_beyond_the_picture_reports_overflow_without_using_source_audio(tmp_path, monkeypatch):
+    cues = [{"id": "1", "text": "The last line", "start_ms": 1000, "end_ms": 1300}]
+    pipeline = _timed_pipeline(tmp_path, cues)
+    pipeline.duration = 1400
+    pcm = _tone_pcm(1400)
+    monkeypatch.setattr(media, "voice_style", lambda *args: {})
+    monkeypatch.setattr(volcengine, "volc_tts", lambda *args, **kwargs: pcm)
+    monkeypatch.setattr(providers, "translate", lambda batch, *args: {c["id"]: c["text"] for c in batch})
+    with pytest.raises(ValueError, match="beyond the end of the video"):
+        pipeline._synthesize(cues, "fr", Event(), lambda *args, **kwargs: None)
+    assert not pipeline.fallback_ranges
+
+
+@pytest.mark.parametrize("tail_ms", [1000, 1100])
+def test_last_line_uses_available_tail_and_recovers_a_small_picture_overrun(tmp_path, monkeypatch, tail_ms):
+    cues = [
+        {"id": "1", "text": "First thought", "start_ms": 0, "end_ms": 400},
+        {"id": "2", "text": "Final thought", "start_ms": 1000, "end_ms": 1900},
+    ]
+    pipeline = _timed_pipeline(tmp_path, cues)
+    pipeline.duration = 1000 + tail_ms
+    first, last = _tone_pcm(300, 220), _tone_pcm(1040, 440)
+    monkeypatch.setattr(media, "voice_style", lambda *args: {})
+    monkeypatch.setattr(volcengine, "volc_tts", lambda text, *args: first if text == "First thought" else last)
+    adjust = media.adjust_voice_tempo
+    multipliers = []
+
+    def fit_original(pcm, multiplier, cancel):
+        assert pcm == last
+        multipliers.append(multiplier)
+        return adjust(pcm, multiplier, cancel)
+
+    monkeypatch.setattr(media, "adjust_voice_tempo", fit_original)
+    clips = pipeline._synthesize(cues, "fr", Event(), lambda *args, **kwargs: None)
+    assert clips[0] == (0, first)
+    start, pcm = clips[1]
+    assert start == cues[1]["start_ms"] == 1000
+    assert cues[1]["end_ms"] == start + math.ceil(len(pcm) * 1000 / (2 * media.DUB_RATE)) <= pipeline.duration
+    assert not pipeline.fallback_ranges
+    if tail_ms == 1100:
+        assert not multipliers and pcm == last
+    else:
+        assert multipliers and all(1 < multiplier <= media.MAX_DUB_TEMPO for multiplier in multipliers)
+        samples = np.frombuffer(pcm, dtype="<i2")
+        peak_bin = np.argmax(abs(np.fft.rfft(samples * np.hanning(len(samples)))))
+        assert peak_bin * media.DUB_RATE / len(samples) == pytest.approx(440, abs=2)
+
+
+def test_same_language_overlapping_speakers_revert_as_one_group_with_complete_text(tmp_path, monkeypatch):
     cues = [
         {"id": "a", "speaker": "a", "start_ms": 200, "end_ms": 1100, "text": "Complete first translation"},
         {"id": "b", "speaker": "b", "start_ms": 800, "end_ms": 1400, "text": "Complete second translation"},
@@ -979,7 +1109,7 @@ def test_overlapping_speakers_revert_as_one_group_with_complete_translations(tmp
     monkeypatch.setattr(volcengine, "volc_tts", generate)
     monkeypatch.setattr(providers, "translate", translate)
     voices = {cue["id"]: cue["speaker"] for cue in cues}
-    clips = pipeline._synthesize(cues, "fr", Event(), lambda *args, **kwargs: None, voices=voices)
+    clips = pipeline._synthesize(cues, "en", Event(), lambda *args, **kwargs: None, voices=voices)
     assert rewrites == ["b", "b"]
     assert clips == [(200, original), (1420, normal)]
     assert [(cue["start_ms"], cue["end_ms"], cue["text"]) for cue in cues] == [
@@ -1021,6 +1151,7 @@ def test_consecutive_original_lines_keep_breaths_but_not_an_uncaptioned_scene(tm
 def test_cancel_during_timed_rewrite_does_not_generate_fallback(tmp_path, monkeypatch):
     cues = [{"id": "1", "start_ms": 0, "end_ms": 800, "text": "Original wording"}]
     pipeline = _timed_pipeline(tmp_path, cues)
+    pipeline.duration = 800
     monkeypatch.setattr(media, "voice_style", lambda *args: {})
     monkeypatch.setattr(volcengine, "volc_tts", lambda *args: _tone_pcm(1500))
 

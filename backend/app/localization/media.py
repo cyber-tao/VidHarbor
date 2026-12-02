@@ -24,6 +24,7 @@ from ..downloader.ytdlp import DownloadCancelled
 
 SOURCE_RATE = 44_100
 DUB_RATE = 24_000
+MAX_DUB_TEMPO = 1.35
 _MAX_DUB_OVERRUN_MS = 300
 _MRX_BYTES = 31_287_081
 _MRX_SHA256 = "d876c92d224f5d8cd2207d528b23369da895a6de71fb24132416fcb16f9f8424"
@@ -511,6 +512,25 @@ def place_dub_voice(
     samples = len(trimmed) // 2
     end_ms = start_ms + (samples * 1000 + DUB_RATE - 1) // DUB_RATE
     return (start_ms, end_ms, trimmed) if end_ms <= latest_end_ms else None
+
+
+def adjust_voice_tempo(pcm: bytes, multiplier: float, cancel: threading.Event | None) -> bytes:
+    """Change the tempo of mono PCM16 while preserving pitch and the 24 kHz timebase."""
+    _check_cancel(cancel)
+    if not 1 <= multiplier <= MAX_DUB_TEMPO:
+        raise ValueError(f"Dubbing tempo must be between 1 and {MAX_DUB_TEMPO}")
+    if not pcm or len(pcm) % 2:
+        raise ValueError("The synthesized dialogue contains invalid PCM")
+    if multiplier == 1:
+        return pcm
+    output, _ = _capture([
+        *_FFMPEG, "-loglevel", "error", "-f", "s16le", "-ar", str(DUB_RATE), "-ac", "1", "-i", "pipe:0",
+        "-af", f"atempo={multiplier:.6f}", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
+    ], cancel, input_data=pcm)
+    # Very short interjections may not fill one analysis window. Keep the original take.
+    if not output or len(output) >= len(pcm):
+        return pcm
+    return output
 
 
 def _write_dub(

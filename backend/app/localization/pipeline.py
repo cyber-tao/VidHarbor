@@ -22,6 +22,7 @@ from . import media, providers, speaker_diarization, volcengine
 from .speaker_alignment import align_timed_cues, reconcile_speaker_turns, speech_bounds
 from .timeline import (
     base_language, format_subtitles, has_repeated_micro_cues, language_tag, order_cues, parse_subtitles, same_language,
+    schedule_spoken_cues,
 )
 
 _TEXT_SUBTITLES = {"ass", "mov_text", "srt", "ssa", "subrip", "text", "webvtt"}
@@ -31,6 +32,9 @@ _VOLC_TRANSLATION_CHARACTERS = 2400
 # Consecutive lines restored from the same stem should keep the breath between
 # them. Longer gaps can be a separate scene or an uncaptioned passage.
 _ORIGINAL_DIALOGUE_PAUSE_MS = 1200
+_DUB_CUE_SLACK_MS = 1200
+_DUB_REWRITE_THRESHOLD = 1.25
+_DUB_RATE_TOLERANCE = 1.05
 _SPEAKER_EXCERPT_MS = 1800
 _SPEAKERS_PER_VOICE_REQUEST = 4
 _TRANSLATION_KEYS = {"openai": "openai_api_key", "volc": "volc_plan_api_key"}
@@ -48,7 +52,55 @@ class _DubLine:
     source: dict
     full_text: str
     spoken_text: str
-    placement: tuple[int, int, bytes] | None
+    pcm: bytes
+    unadjusted_pcm: bytes
+
+
+def _spoken_ms(pcm: bytes) -> int:
+    samples = len(pcm) // 2
+    return (samples * 1000 + media.DUB_RATE - 1) // media.DUB_RATE
+
+
+def _dub_tempo(pcm: bytes, budget: int, cancel: Event) -> bytes:
+    needed = _spoken_ms(pcm) / budget
+    if needed <= _DUB_RATE_TOLERANCE:
+        return pcm
+    return media.adjust_voice_tempo(pcm, min(media.MAX_DUB_TEMPO, needed), cancel)
+
+
+def _schedule_with_tail_fit(
+    lines: list[_DubLine], duration: int, cancel: Event,
+) -> list[tuple[int, int]]:
+    bounds = [_cue_bounds(line.source) for line in lines]
+    lengths = [_spoken_ms(line.pcm) for line in lines]
+    schedule = schedule_spoken_cues(bounds, lengths)
+    ending = 0
+    tail = 0
+    for index, (start, end) in enumerate(schedule):
+        if start > ending:
+            tail = index
+        ending = max(ending, end)
+    # The initial per-line budgets tolerate a small shift. Reclaim time from
+    # the queued dialogue at the end before treating the video as too short.
+    for index in range(len(lines) - 1, tail - 1, -1):
+        if ending <= duration:
+            break
+        line = lines[index]
+        target_ms = max(1, lengths[index] - (ending - duration) - 8)
+        multiplier = min(media.MAX_DUB_TEMPO, _spoken_ms(line.unadjusted_pcm) / target_ms)
+        candidate = media.adjust_voice_tempo(line.unadjusted_pcm, multiplier, cancel)
+        # FFmpeg's frame boundaries can yield a few more samples than the
+        # nominal ratio predicts.
+        if _spoken_ms(candidate) > target_ms + 8 and multiplier < media.MAX_DUB_TEMPO:
+            scaled = media.adjust_voice_tempo(line.unadjusted_pcm, media.MAX_DUB_TEMPO, cancel)
+            if len(scaled) < len(candidate):
+                candidate = scaled
+        if _spoken_ms(candidate) < lengths[index]:
+            line.pcm = candidate
+            lengths[index] = _spoken_ms(candidate)
+            schedule = schedule_spoken_cues(bounds, lengths)
+            ending = max(end for _, end in schedule)
+    return schedule
 
 
 _Item = TypeVar("_Item")
@@ -677,7 +729,7 @@ class Pipeline:
             (output / "source.vtt").write_text(format_subtitles(self.source_cues, vtt=True), encoding="utf-8")
         return direct
 
-    def _timed_cues(self, cancel: Event) -> list[dict]:
+    def _timed_cues(self, cancel: Event, *, translated_dub: bool = False) -> list[dict]:
         assert self.dialogue is not None
         if self.silences is None:
             self.silences = media.dialogue_silences(self.dialogue, self.duration, cancel)
@@ -691,6 +743,10 @@ class Pipeline:
             start, end = _cue_bounds(cue)
             next_start = cues[index + 1]["start_ms"] if index + 1 < len(cues) else self.duration
             latest = end if previous_end > end else media.dub_window_end(end, next_start, self.silences)
+            if translated_dub and previous_end <= end:
+                # All the source dialogue will be replaced. The next line's
+                # onset is the boundary even if the stem has room tone or breaths.
+                latest = max(latest, min(next_start, end + _DUB_CUE_SLACK_MS))
             cue["available_ms"] = latest - start
             if index:
                 cue["context_before"] = cues[index - 1]["text"]
@@ -711,8 +767,8 @@ class Pipeline:
         identity = (self.source_signature, target, provider, [self.config[key] for key in settings_fields])
         source = self.source_cues
         if self.options.get("mode") != "subtitle":
-            source = self._timed_cues(cancel)
-            identity += ("natural-dub-v1", source)
+            source = self._timed_cues(cancel, translated_dub=True)
+            identity += ("natural-dub-v2", source)
         signature = _fingerprint(identity)
         checkpoint = self.work / f"translated-{target}.json"
         if (record := _read_checkpoint(checkpoint, signature)) and _valid_cues(record.get("cues"), self.duration):
@@ -823,14 +879,17 @@ class Pipeline:
                          current=len(result), total=len(speakers), unit="speakers", reused=cached_assignment, phase=None)
         return result, reused
 
-    def _finish_lines(
-        self, lines: list[_DubLine], cancel: Event, *, estimated: bool = False,
-    ) -> tuple[list[dict], list[media.DubClip]]:
+    def _finish_lines(self, lines: list[_DubLine], cancel: Event) -> tuple[list[dict], list[media.DubClip]]:
         assert self.dialogue is not None
         captions, clips = [], []
         for group in _overlap_groups(lines, lambda line: _cue_bounds(line.source)):
             check_cancel(cancel)
-            if any(line.placement is None for line in group):
+            placements = [
+                media.place_dub_voice(line.pcm, line.source["start_ms"],
+                                      line.source["start_ms"] + line.source["available_ms"], cancel)
+                for line in group
+            ]
+            if any(placement is None for placement in placements):
                 start = group[0].source["start_ms"]
                 end = max(line.source["end_ms"] for line in group)
                 previous = clips[-1][1] if clips else None
@@ -845,14 +904,31 @@ class Pipeline:
                     self.fallback_cues.append(caption)
                     captions.append(caption)
                 continue
-            for line in group:
-                assert line.placement is not None
-                start, end, pcm = line.placement
+            for line, placement in zip(group, placements, strict=True):
+                assert placement is not None
+                start, end, pcm = placement
                 clips.append((start, pcm))
-                if estimated:
-                    captions.extend(_approximate_captions(line.spoken_text, start, end))
-                else:
-                    captions.append(dict(line.source, start_ms=start, end_ms=end, text=line.spoken_text))
+                captions.append(dict(line.source, start_ms=start, end_ms=end, text=line.spoken_text))
+        return captions, clips
+
+    def _schedule_translation(
+        self, lines: list[_DubLine], cancel: Event, *, estimated: bool = False,
+    ) -> tuple[list[dict], list[media.DubClip]]:
+        schedule = _schedule_with_tail_fit(lines, self.duration, cancel)
+        ending = max((end for _, end in schedule), default=0)
+        if ending > self.duration:
+            raise ValueError(
+                f"Translated speech needs {(ending - self.duration) / 1000:.2f}s beyond the end of the video. "
+                "It could not be aligned within the supported speaking rate."
+            )
+        captions, clips = [], []
+        for line, (start, end) in zip(lines, schedule, strict=True):
+            check_cancel(cancel)
+            clips.append((start, line.pcm))
+            if estimated:
+                captions.extend(_approximate_captions(line.spoken_text, start, end))
+            else:
+                captions.append(dict(line.source, start_ms=start, end_ms=end, text=line.spoken_text))
         return captions, clips
 
     def _synthesize(
@@ -866,49 +942,56 @@ class Pipeline:
         if service == "volc" and voices is None:
             config["volc_voice"] = volcengine.volc_voice_override(target, config) or config["volc_voice"]
         llm = self.options["llm_provider"]
+        translated_dub = not self.source_language or not same_language(self.source_language, target)
         translated = {cue["id"]: cue["text"] for cue in cues}
         synthesis_start = 0.65 if voices is not None else 0.56
         progress("synthesize", synthesis_start, current=0, total=len(cues), unit="cues")
         lines = []
-        for index, source in enumerate(self._timed_cues(cancel), 1):
+        for index, source in enumerate(self._timed_cues(cancel, translated_dub=translated_dub), 1):
             check_cancel(cancel)
             start, end = _cue_bounds(source)
             budget = source["available_ms"]
             full_text = text = translated[source["id"]]
             style = media.voice_style(self.dialogue, start, end, source["text"], cancel)
             voice_config = dict(config, volc_voice=voices[source["id"]]) if voices is not None else config
-            pcm = generate(text, target, style, voice_config, cancel)
-            placed = media.place_dub_voice(pcm, start, start + budget, cancel)
-            if placed is None and _brief_response(text):
+            pcm = media.trim_voice_edges(generate(text, target, style, voice_config, cancel))
+            rewrite_at = budget * (_DUB_REWRITE_THRESHOLD if translated_dub else 1.0)
+            if _spoken_ms(pcm) > rewrite_at and _brief_response(text):
                 short_style = dict(style, instructions=style.get("instructions", "") +
                                    " Read this as one natural brief response, without drawing it out.")
-                pcm = generate(text, target, short_style, voice_config, cancel)
-                placed = media.place_dub_voice(pcm, start, start + budget, cancel)
-            elif placed is None and config[_TRANSLATION_KEYS[llm]]:
+                short = media.trim_voice_edges(generate(text, target, short_style, voice_config, cancel))
+                if len(short) < len(pcm):
+                    pcm, style = short, short_style
+            elif _spoken_ms(pcm) > rewrite_at and config[_TRANSLATION_KEYS[llm]]:
                 tried = {text.strip()}
+                attempt_text, attempt_ms = text, _spoken_ms(pcm)
                 for _ in range(2):
-                    trimmed = media.trim_voice_edges(pcm)
-                    request = dict(source, text=text, source_text=source["text"], shorten=True,
-                                   spoken_ms=(len(trimmed) * 1000 + 2 * media.DUB_RATE - 1) // (2 * media.DUB_RATE))
+                    request = dict(source, text=attempt_text, source_text=source["text"], shorten=True,
+                                   spoken_ms=attempt_ms)
                     candidate = providers.translate([request], target, llm, config, cancel)[source["id"]]
                     if candidate.strip() in tried:
                         break
                     tried.add(candidate.strip())
-                    text = candidate
-                    pcm = generate(text, target, style, voice_config, cancel)
-                    placed = media.place_dub_voice(pcm, start, start + budget, cancel)
-                    if placed is not None:
+                    take = media.trim_voice_edges(generate(candidate, target, style, voice_config, cancel))
+                    attempt_text, attempt_ms = candidate, _spoken_ms(take)
+                    if len(take) < len(pcm):
+                        pcm, text = take, candidate
+                    if _spoken_ms(pcm) <= rewrite_at:
                         break
-            lines.append(_DubLine(source, full_text, text, placed))
+            unadjusted = pcm
+            if translated_dub:
+                # Adjust this recording so its pitch contour is retained.
+                pcm = _dub_tempo(pcm, budget, cancel)
+            lines.append(_DubLine(source, full_text, text, pcm, unadjusted))
             progress("synthesize", synthesis_start + (0.92 - synthesis_start) * index / len(cues),
                      current=index, total=len(cues), unit="cues")
-        captions, clips = self._finish_lines(lines, cancel)
+        captions, clips = self._schedule_translation(lines, cancel) if translated_dub else self._finish_lines(lines, cancel)
         cues[:] = captions
         return clips
 
     def _interpret(self, target: str, cancel: Event, progress: Progress) -> tuple[list[dict], list[media.DubClip]]:
         chat_audio = self.config["openai_interpret_protocol"] == "chat_audio"
-        groups = list(_overlap_groups(self._timed_cues(cancel), _cue_bounds))
+        groups = list(_overlap_groups(self._timed_cues(cancel, translated_dub=True), _cue_bounds))
         clip = self.work / "interpret.wav"
         lines = []
         progress("interpret", 0.40, current=0, total=len(groups), unit="segments")
@@ -923,18 +1006,22 @@ class Pipeline:
             # One direct translation of the shared recording avoids sending the
             # same overlapping speech twice. Its inner captions remain estimated.
             next_start = groups[index][0]["start_ms"] if index < len(groups) else self.duration
-            budget = media.dub_window_end(end, next_start, self.silences) - start
-            placed = media.place_dub_voice(pcm, start, start + budget, cancel)
-            if placed is None and chat_audio:
-                pcm, text = self._interpreted_audio(clip, target, index, start, end, cancel, max_duration_ms=budget)
-                if not text.strip():
+            budget_end = media.dub_window_end(end, next_start, self.silences)
+            budget_end = max(budget_end, min(next_start, end + _DUB_CUE_SLACK_MS))
+            budget = budget_end - start
+            pcm = media.trim_voice_edges(pcm)
+            if chat_audio and _spoken_ms(pcm) > budget * _DUB_REWRITE_THRESHOLD:
+                candidate, compact_text = self._interpreted_audio(clip, target, index, start, end, cancel, max_duration_ms=budget)
+                if not compact_text.strip():
                     raise ValueError(f"Speech translation returned no translation at {start / 1000:.2f}s.")
-                placed = media.place_dub_voice(pcm, start, start + budget, cancel)
+                candidate = media.trim_voice_edges(candidate)
+                if len(candidate) < len(pcm):
+                    pcm, text = candidate, compact_text
             source = dict(group[0], end_ms=end)
-            lines.append(_DubLine(source, full_text, text, placed))
+            lines.append(_DubLine(source, full_text, text, _dub_tempo(pcm, budget, cancel), pcm))
             progress("interpret", 0.40 + 0.52 * index / len(groups),
                      current=index, total=len(groups), unit="segments")
-        captions, clips = self._finish_lines(lines, cancel, estimated=True)
+        captions, clips = self._schedule_translation(lines, cancel, estimated=True)
         return order_cues(captions), clips
 
     def _interpreted_audio(
