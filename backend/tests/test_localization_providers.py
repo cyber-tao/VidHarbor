@@ -90,6 +90,7 @@ def test_volc_translation_uses_agent_plan_key_and_endpoint(protocol, temperature
         assert {k: request.extensions["timeout"][k] for k in ("connect", "read")} == {"connect": 10, "read": 120}
         assert "store" not in body and "response_format" not in body and "text" not in body
         assert body["model"] == "ark-code-latest"
+        assert body["thinking"] == {"type": "disabled"}
         assert body.get("temperature") == temperature
         output = json.dumps({"translations": [{"id": "one", "text": "Hello!"}]})
         if protocol == "responses":
@@ -686,3 +687,132 @@ def test_canceled_request_does_not_open_network(monkeypatch):
         providers.translate(CUES, "en", "openai", CONFIG, cancel)
     with pytest.raises(DownloadCancelled):
         providers.openai_tts("hello", "en", {}, CONFIG, cancel)
+
+
+def test_volc_profile_speakers_unified_and_decoupled_paths(mock_volc_stream, tmp_path):
+    wav = tmp_path / "speaker-1.wav"
+    wav.write_bytes(_pcm_wav(b"\x01\x00" * 1600, rate=16_000))
+    speaker_input = [{
+        "id": "speaker-1",
+        "audio_path": wav,
+        "image_bytes": b"\xff\xd8\xff\xe0test-jpeg",
+        "cues": [{"id": "1", "start_ms": 0, "end_ms": 1500, "text": "同学们好"}],
+        "cue_count": 1,
+        "total_duration_ms": 1500,
+    }]
+
+    # 1. Unified single-request fast path when vision == voice_match model
+    seen = []
+
+    def handle_unified(request):
+        body = json.loads(request.content)
+        seen.append(body)
+        assert body["model"] == "doubao-seed-2.1-lite"
+        assert body["thinking"] == {"type": "disabled"}
+        types = [part["type"] for part in body["messages"][1]["content"]]
+        assert "image_url" in types and "input_audio" in types
+        reply = json.dumps({"speakers": [{
+            "id": "speaker-1", "role_label": "男教师", "gender": "male", "gender_confidence": "high",
+            "age_group": "middle_aged", "approximate_age": "40岁左右", "accent_or_dialect": "普通话",
+            "pitch": "low", "timbre": "浑厚", "speaking_style": "讲授", "on_screen_speaker": True,
+            "visual_evidence": "讲台男教师", "audio_evidence": "男中低音", "asr_evidence": "同学们好",
+        }]})
+        return _sse_response({"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]}, "[DONE]")
+
+    mock_volc_stream(handle_unified)
+    profiles = providers.volc_profile_speakers(
+        speaker_input,
+        {**VOLC_CONFIG, "volc_vision_model": "doubao-seed-2.1-lite", "volc_voice_match_model": "doubao-seed-2.1-lite"},
+        Event(),
+        video_title="课堂讲解",
+        use_vision=True,
+    )
+    assert len(seen) == 1 and profiles["speaker-1"]["gender"] == "male" and profiles["speaker-1"]["age_group"] == "middle_aged"
+
+    # 2. Decoupled parallel path when vision != voice_match model (boy visual + ambiguous audio)
+    models_called = []
+
+    def handle_decoupled(request):
+        body = json.loads(request.content)
+        models_called.append(body["model"])
+        if body["model"] == "vision-custom":
+            reply = json.dumps({"speakers": [{
+                "id": "speaker-1", "role_label": "小男孩", "gender": "male", "gender_confidence": "high",
+                "age_group": "child", "approximate_age": "8岁", "on_screen_speaker": True,
+                "visual_evidence": "小男孩画面", "asr_evidence": "我要上学",
+            }]})
+        else:
+            reply = json.dumps({"speakers": [{
+                "id": "speaker-1", "role_label": "童声", "gender": "female", "gender_confidence": "medium",
+                "age_group": "child", "approximate_age": "8岁", "accent_or_dialect": "无口音",
+                "pitch": "high", "timbre": "稚嫩", "speaking_style": "活泼",
+                "audio_evidence": "童声高音", "asr_evidence": "我要上学",
+            }]})
+        return _sse_response({"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]}, "[DONE]")
+
+    mock_volc_stream(handle_decoupled)
+    merged = providers.volc_profile_speakers(
+        speaker_input,
+        {**VOLC_CONFIG, "volc_vision_model": "vision-custom", "volc_voice_match_model": "audio-custom"},
+        Event(),
+        use_vision=True,
+    )
+    assert set(models_called) == {"vision-custom", "audio-custom"}
+    assert merged["speaker-1"]["gender"] == "male" and merged["speaker-1"]["age_group"] == "child"
+
+
+def test_volc_select_voices_from_profiles_enforces_gender_and_distinctness(mock_volc_stream):
+    profiles = [
+        {"id": "speaker-1", "role_label": "男主角", "gender": "male", "gender_confidence": "high",
+         "age_group": "young_adult", "cue_count": 10},
+        {"id": "speaker-2", "role_label": "男配角", "gender": "male", "gender_confidence": "high",
+         "age_group": "middle_aged", "cue_count": 4},
+        {"id": "speaker-3", "role_label": "女主角", "gender": "female", "gender_confidence": "high",
+         "age_group": "young_adult", "cue_count": 8},
+    ]
+    candidates = {
+        "ja_female_1": {"name": "F1", "gender": "female", "native": True, "age_hint": "young_adult", "style": "", "traits": []},
+        "ja_male_1": {"name": "M1", "gender": "male", "native": True, "age_hint": "young_adult", "style": "", "traits": []},
+        "ja_male_2": {"name": "M2", "gender": "male", "native": True, "age_hint": "mature", "style": "", "traits": []},
+    }
+
+    def handle(request):
+        # Deliberately return wrong gender for speaker-1 (voice-1=female) and duplicate voice for speaker-2
+        reply = json.dumps({"matches": [
+            {"id": "speaker-1", "voice": "voice-1", "reason": "错配测试"},
+            {"id": "speaker-2", "voice": "voice-2", "reason": "重复测试"},
+            {"id": "speaker-3", "voice": "voice-1", "reason": "女声"},
+        ]})
+        return _sse_response({"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]}, "[DONE]")
+
+    mock_volc_stream(handle)
+    selected = providers.volc_select_voices_from_profiles(profiles, candidates, "ja", VOLC_CONFIG, Event())
+    assert selected["speaker-1"]["voice_id"] in {"ja_male_1", "ja_male_2"}
+    assert selected["speaker-2"]["voice_id"] in {"ja_male_1", "ja_male_2"}
+    assert selected["speaker-3"]["voice_id"] == "ja_female_1"
+    assert len({v["voice_id"] for v in selected.values()}) == 3
+
+
+def test_volc_check_vision(mock_volc_stream):
+    def handle(request):
+        body = json.loads(request.content)
+        assert body["model"] == "doubao-seed-2.1-lite"
+        assert body["messages"][1]["content"][1]["type"] == "image_url"
+        return _sse_response({"choices": [{"delta": {"content": "solid blue rectangle"}, "finish_reason": "stop"}]}, "[DONE]")
+
+    mock_volc_stream(handle)
+    assert providers.volc_check_vision(b"\xff\xd8\xff\xe0", VOLC_CONFIG, Event()) == "solid blue rectangle"
+
+
+def test_volc_translation_custom_model_omits_thinking(mock_volc_stream):
+    def handle(request):
+        body = json.loads(request.content)
+        assert body["model"] == "custom-plan-llm"
+        assert "thinking" not in body
+        output = json.dumps({"translations": [{"id": "one", "text": "Hello!"}]})
+        return _sse_response({"choices": [{"delta": {"content": output}, "finish_reason": "stop"}]}, "[DONE]")
+
+    mock_volc_stream(handle)
+    assert providers.translate(CUES, "en", "volc", {**VOLC_CONFIG, "volc_llm_model": "custom-plan-llm"}, Event()) == {
+        "one": "Hello!",
+    }

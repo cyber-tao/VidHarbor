@@ -64,6 +64,18 @@ export const api = {
   deleteLocalizationResult: (videoId, id) => api.del(`/api/videos/${videoId}/localizations/${id}/result`),
   retryLocalization: (videoId, id) => api.post(`/api/videos/${videoId}/localizations/${id}/retry`),
 
+  // first-level localization workbench
+  listLocalizations: (params = {}) => {
+    const clean = Object.fromEntries(Object.entries(params).filter(([, v]) => v !== '' && v != null))
+    return api.get('/api/localizations?' + new URLSearchParams(clean).toString())
+  },
+  createGlobalLocalization: (data) => api.post('/api/localizations', data),
+  getLocalizationBatch: (batchId) => api.get(`/api/localizations/${batchId}`),
+  deleteLocalizationBatch: (batchId) => api.del(`/api/localizations/${batchId}`),
+  retryLocalizationBatch: (batchId, body = undefined) => api.post(`/api/localizations/${batchId}/retry`, body),
+  getSharedStageDetail: (batchId, stage) => api.get(`/api/localizations/${batchId}/stages/${stage}`),
+  getLanguageStageDetail: (batchId, taskId, stage) => api.get(`/api/localizations/${batchId}/languages/${taskId}/stages/${stage}`),
+
   // auth / cookies
   cookiesStatus: () => api.get('/api/auth/cookies'),
   createBiliQR: () => api.post('/api/auth/bilibili/qr'),

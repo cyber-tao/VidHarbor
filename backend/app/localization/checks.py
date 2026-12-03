@@ -1,6 +1,7 @@
 """Small live capability checks using saved localization configuration."""
 from __future__ import annotations
 
+import base64
 import logging
 import re
 import struct
@@ -14,7 +15,11 @@ from ..config import LocalizationCfg
 from . import media, providers, volcengine
 
 Provider = Literal["openai", "volc"]
-Capability = Literal["llm", "asr", "tts", "interpret"]
+Capability = Literal["llm", "asr", "tts", "interpret", "vision"]
+
+_VISION_TEST_JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAwAP/bAEMACBAQExATFhYWFhYWGhgaGxsbGhoaGhsbGx0dHSIiIh0dHRsbHR0gICIiJSYlIyMiIyYmKCgoMDAuLjg4OkVFU//EAE0AAQEAAAAAAAAAAAAAAAAAAAAFAQEBAQAAAAAAAAAAAAAAAAAABQcQAQAAAAAAAAAAAAAAAAAAAAARAQAAAAAAAAAAAAAAAAAAAAD/wAARCAAgACADASIAAhEAAxEA/9oADAMBAAIRAxEAPwCUA0NBAAAAAAf/2Q=="
+)
 
 _SPEECH_SAMPLE = Path(__file__).with_name("fixtures") / "check-en.wav"
 _SPEECH_TEXT = "Hello, this is a speech test."
@@ -171,7 +176,19 @@ def _check_interpret(provider: Provider, settings: dict, cancel: Event) -> tuple
     return True, "Returned audible translated speech and a Chinese transcript."
 
 
-_RUNNERS = {"llm": _check_llm, "asr": _check_asr, "tts": _check_tts, "interpret": _check_interpret}
+def _check_vision(provider: Provider, settings: dict, cancel: Event) -> tuple[bool, str]:
+    if provider != "volc":
+        return False, "Vision speaker analysis check is only supported for Volcengine Agent Plan."
+    description = providers.volc_check_vision(_VISION_TEST_JPEG, settings, cancel)
+    if not description.strip():
+        return False, "The vision model did not return a usable visual description."
+    return True, "Verified vision model image input and response."
+
+
+_RUNNERS = {
+    "llm": _check_llm, "asr": _check_asr, "tts": _check_tts,
+    "interpret": _check_interpret, "vision": _check_vision,
+}
 
 
 def check_model(
@@ -184,6 +201,8 @@ def check_model(
             model_field = "volc_voice_match_model"
         elif config.openai_interpret_protocol == "chat_audio":
             model_field = "openai_chat_audio_model"
+    elif capability == "vision":
+        model_field = "volc_vision_model" if provider == "volc" else "openai_llm_model"
     model = settings[model_field] or LocalizationCfg.model_fields[model_field].default
     api_key = config.openai_api_key if provider == "openai" else config.volc_plan_api_key
     if not api_key:

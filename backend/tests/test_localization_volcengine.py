@@ -319,3 +319,41 @@ def test_cancelled_speech_never_connects(tmp_path):
     cancel.set()
     with pytest.raises(DownloadCancelled):
         volcengine.volc_asr(tmp_path / "does-not-exist.wav", "auto", {}, cancel)
+
+
+def test_voice_traits_and_profile_candidates_prefer_native_voices():
+    info = volcengine.volc_voice_info("zh_female_vv_uranus_bigtts")
+    assert info is not None and info["gender"] == "female"
+
+    en_candidates = volcengine.volc_voice_candidates_for_profiles(
+        "en", {},
+        [
+            {"id": "speaker-1", "gender": "male", "age_group": "young_adult", "cue_count": 5},
+            {"id": "speaker-2", "gender": "female", "age_group": "young_adult", "cue_count": 5},
+        ],
+    )
+    assert "en_male_jamie_uranus_bigtts" in en_candidates
+    assert "en_female_jane_uranus_bigtts" in en_candidates
+    assert all(c["native"] for c in en_candidates.values())
+
+    ja_candidates = volcengine.volc_voice_candidates_for_profiles(
+        "ja", {},
+        [
+            {"id": "speaker-1", "gender": "male", "age_group": "young_adult", "cue_count": 5},
+            {"id": "speaker-2", "gender": "female", "age_group": "young_adult", "cue_count": 5},
+        ],
+    )
+    assert "ja_male_bv524_uranus_bigtts" in ja_candidates and ja_candidates["ja_male_bv524_uranus_bigtts"]["native"]
+    assert "ja_female_bv520_uranus_bigtts" in ja_candidates and ja_candidates["ja_female_bv520_uranus_bigtts"]["native"]
+    assert all(c["native"] for c in ja_candidates.values() if c["gender"] == "female")
+
+    # Supplement with multilingual voices only when child/senior archetype is requested
+    with_child = volcengine.volc_voice_candidates_for_profiles(
+        "ja", {},
+        [
+            {"id": "speaker-1", "gender": "male", "age_group": "child", "cue_count": 5},
+            {"id": "speaker-2", "gender": "female", "age_group": "young_adult", "cue_count": 5},
+        ],
+    )
+    assert any(c["age_hint"] == "child" for c in with_child.values())
+    assert any(not c["native"] for c in with_child.values())

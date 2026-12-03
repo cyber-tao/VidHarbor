@@ -81,8 +81,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="VidHarbor", version=VERSION, lifespan=lifespan)
 
-for r in (tasks.router, videos.router, localizations.router, charts.router, stats.router, events.router,
-          settings_api.router, auth.router, schedules.router):
+for r in (tasks.router, videos.router, localizations.router, localizations.global_router,
+          charts.router, stats.router, events.router, settings_api.router, auth.router, schedules.router):
     app.include_router(r, dependencies=[Depends(access.require_token)])
 # 换取会话的接口本身不能要求已登录
 app.include_router(access.router)

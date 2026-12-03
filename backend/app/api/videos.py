@@ -14,8 +14,8 @@ from ..config import get_settings
 from ..db import get_sessionmaker
 from ..downloader.postprocess import srt_to_vtt
 from ..events import bus
-from ..localization.worker import artifact_dir, mutation_lock
-from ..models import DownloadTask, LocalizationTask, Subtitle, Tag, Video, iso_utc
+from ..localization.worker import artifact_dir, mutation_lock, shared_artifact_dir
+from ..models import DownloadTask, LocalizationBatch, LocalizationTask, Subtitle, Tag, Video, iso_utc
 
 log = logging.getLogger("vidharbor.api.videos")
 router = APIRouter()
@@ -209,7 +209,18 @@ def delete_video(video_id: int, request: Request, delete_files: bool = True):
             raise HTTPException(status_code=404, detail="视频不存在")
         rel_files = [v.video_path, v.thumbnail_path] + [s.file_path for s in v.subtitles]
         jobs = session.query(LocalizationTask).filter_by(video_id=video_id).all()
+        batches = session.query(LocalizationBatch).filter_by(video_id=video_id).all()
         worker = getattr(request.app.state, "localization_worker", None)
+        for batch in batches:
+            if worker is not None:
+                worker.cancel_batch(batch.id)
+            if delete_files:
+                shared = shared_artifact_dir(settings, video_id, batch.id)
+                rel_files += [
+                    str(path.relative_to(settings.library_root))
+                    for path in shared.rglob("*")
+                    if path.is_file() and path.resolve().is_relative_to(settings.library_root)
+                ]
         for job in jobs:
             if worker is not None and job.status == "running":
                 worker.cancel(job.id)
@@ -221,11 +232,17 @@ def delete_video(video_id: int, request: Request, delete_files: bool = True):
                     if path.is_file() and path.resolve().is_relative_to(settings.library_root)
                 ]
         title = v.title
+        batch_ids = [b.id for b in batches]
         session.query(DownloadTask).filter(DownloadTask.video_id == v.id).update(
             {"video_id": None}
         )
+        session.query(LocalizationBatch).filter(LocalizationBatch.video_id == v.id).delete(
+            synchronize_session=False
+        )
         session.delete(v)
         session.commit()
+    for bid in batch_ids:
+        bus.publish("localization_batch", {"id": bid, "video_id": video_id, "deleted": True})
     removed = 0
     failed: list[str] = []
     if delete_files:
@@ -242,6 +259,12 @@ def delete_video(video_id: int, request: Request, delete_files: bool = True):
                 log.warning("删除文件失败（可能仍被占用）: %s", p)
         # 清理空目录
         directories = {str(Path(r).parent) for r in rel_files if r}
+        for batch in batches:
+            shared = shared_artifact_dir(settings, video_id, batch.id)
+            directories.update(
+                str(p.relative_to(settings.library_root))
+                for p in (shared / "speakers", shared, shared.parent, shared.parent.parent)
+            )
         for job in jobs:
             generated = artifact_dir(settings, job)
             directories.update(

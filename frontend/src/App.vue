@@ -19,6 +19,8 @@ onMounted(async () => {
     }
   } catch { /* 状态接口不可用时照常连接，SSE 自带重连 */ }
   events.connect()
+  events.loadTasks()
+  events.loadLocalizations()
 })
 
 const tokenInput = ref('')
@@ -88,6 +90,7 @@ const nav = computed(() => [
   { path: '/charts', label: t('app.nav.charts'), icon: 'M5 20V9m7 11V4m7 16v-7' },
   { path: '/tasks', label: t('app.nav.tasks'), icon: 'M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2' },
   { path: '/library', label: t('app.nav.library'), icon: 'M4 5h16v14H4zM4 9h16M9 9v10' },
+  { path: '/localizations', label: t('app.nav.localizations'), icon: 'M3 5h12M9 3v2m1.048 9.5A18.022 18.022 0 016.412 9m6.088 9h7M11 21l5-10 5 10M12.751 5C11.783 10.77 8.07 15.61 3 18.129' },
   { path: '/schedules', label: t('app.nav.schedules'), icon: 'M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0zM12 2v2' },
   { path: '/settings', label: t('app.nav.settings'), icon: 'M12 15a3 3 0 100-6 3 3 0 000 6z M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06a1.65 1.65 0 001.82.33h0a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51h0a1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82v0a1.65 1.65 0 001.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z' },
 ])
@@ -101,7 +104,7 @@ const nav = computed(() => [
     class="h-full"
   >
     <NMessageProvider placement="top-right">
-      <div class="flex h-full min-h-0" :class="{ 'compact-video-layout': route.name === 'video' }">
+      <div class="flex h-full min-h-0" :class="{ 'compact-video-layout': route.name === 'video' || route.path.startsWith('/localizations') }">
         <!-- Sidebar -->
         <aside class="fixed inset-y-0 left-0 z-30 flex w-52 flex-col border-r border-zinc-800 bg-zinc-900/80 backdrop-blur">
           <div class="shell-brand flex items-center gap-2.5 px-5 py-5">
@@ -115,14 +118,18 @@ const nav = computed(() => [
           <nav class="mt-2 flex-1 space-y-1 px-3">
             <router-link v-for="item in nav" :key="item.path" :to="item.path"
               class="shell-nav-link group flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors"
-              :class="route.path === item.path
+              :class="(item.path === '/' ? route.path === '/' : route.path.startsWith(item.path))
                 ? 'bg-indigo-500/15 text-indigo-300 font-medium'
                 : 'text-zinc-400 hover:bg-zinc-800/70 hover:text-zinc-200'">
-              <svg class="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path :d="item.icon" /></svg>
+              <svg class="h-[18px] w-[18px] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path :d="item.icon" /></svg>
               <span class="shell-nav-label">{{ item.label }}</span>
               <span v-if="item.path === '/tasks' && events.activeCount > 0"
                 class="shell-nav-count ml-auto rounded-full bg-indigo-500 px-1.5 py-0.5 text-[10px] font-semibold text-white">
                 {{ events.activeCount }}
+              </span>
+              <span v-else-if="item.path === '/localizations' && events.activeLocalizationCount > 0"
+                class="shell-nav-count ml-auto rounded-full bg-fuchsia-500 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                {{ events.activeLocalizationCount }}
               </span>
             </router-link>
           </nav>
@@ -248,7 +255,7 @@ const nav = computed(() => [
         </main>
       </div>
 
-      <LogDrawer :class="route.name === 'video' ? 'max-sm:!left-14' : ''" />
+      <LogDrawer :class="route.name === 'video' || route.path.startsWith('/localizations') ? 'max-sm:!left-14' : ''" />
 
       <!-- Access Token Modal -->
       <div v-if="access.denied" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-6">

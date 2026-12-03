@@ -252,3 +252,23 @@ def test_blank_manual_volc_models_are_rejected(client):
     for field in ("volc_asr_model", "volc_tts_model"):
         response = client.put("/api/settings", json={"localization": {field: "   "}})
         assert response.status_code == 400
+
+
+def test_volc_vision_check_verifies_image_understanding(client, monkeypatch):
+    _save(client, volc_plan_api_key="saved-plan-key", volc_vision_model="doubao-seed-2.1-lite")
+    seen = []
+
+    def check_vision(img, cfg, cancel):
+        assert img.startswith(b"\xff\xd8\xff")
+        assert cfg["volc_vision_model"] == "doubao-seed-2.1-lite"
+        seen.append(len(img))
+        return "Dark blue square"
+
+    monkeypatch.setattr(providers, "volc_check_vision", check_vision)
+    resp = client.post(_ENDPOINT, json={"provider": "volc", "capability": "vision"})
+    assert resp.status_code == 200 and resp.json()["ok"]
+    assert resp.json()["model"] == "doubao-seed-2.1-lite"
+    assert len(seen) == 1 and "saved-plan-key" not in resp.text
+
+    openai_resp = client.post(_ENDPOINT, json={"provider": "openai", "capability": "vision"}).json()
+    assert not openai_resp["ok"]

@@ -41,7 +41,7 @@ const planModels = [
   'ark-code-latest', 'doubao-seed-2.1-pro', 'doubao-seed-2.1-lite', 'doubao-seed-evolving',
   'glm-5.4', 'kimi-k3.1-pro', 'deepseek-v4.1-flash',
 ]
-const capabilities = ['llm', 'asr', 'tts', 'interpret']
+const capabilities = ['llm', 'asr', 'tts', 'interpret', 'vision']
 const testCapabilityByScope = { voice: 'tts', voices: 'tts', chat: 'interpret' }
 const providerChoices = computed(() => [
   { key: 'auto', label: zh.value ? '自动选择' : 'Auto' },
@@ -133,9 +133,15 @@ const providerGroups = computed(() => [
       },
       {
         key: 'volc_voice_match_model', label: zh.value ? '音色匹配模型' : 'Voice matching model',
-        capability: 'interpret', suggestions: ['doubao-seed-2.1-lite'],
-        hint: zh.value ? '听取原声对白，为译声选择目标语种的预设音色。'
-          : 'Listens to the source dialogue and chooses a preset voice for the target language.',
+        capability: 'interpret', suggestions: ['doubao-seed-2.1-lite', 'doubao-seed-2.1-pro'],
+        hint: zh.value ? '听取原声对白，并结合角色画像与语言偏好匹配目标语种音色。'
+          : 'Analyzes dialogue audio and matches target-language preset voices to speaker profiles.',
+      },
+      {
+        key: 'volc_vision_model', label: zh.value ? '说话人视觉分析模型' : 'Visual speaker analysis model',
+        capability: 'vision', suggestions: ['doubao-seed-2.1-lite', 'doubao-seed-2.1-pro'],
+        hint: zh.value ? '抽帧识别说话人出镜画面中的性别、年龄与角色，并与音频模型、ASR 上下文融合。'
+          : 'Samples speaking-time frames to identify gender, age, and role alongside audio & ASR context.',
       },
     ],
   },
@@ -192,6 +198,9 @@ function invalidateTestResults(field) {
   if (provider === 'volc' && (
     field === 'volc_llm_protocol' || affectedCapabilities.includes('tts') || affectedCapabilities.includes('interpret')
   )) delete testResults.volc_voice_match_model
+  if (provider === 'volc' && field === 'volc_plan_api_key') {
+    delete testResults.volc_vision_model
+  }
   for (const affected of affectedCapabilities) {
     delete testResults[`${provider}_${affected}_model`]
   }
@@ -377,8 +386,17 @@ watch(() => props.invalidField, async (field) => {
           </div>
 
           <fieldset v-if="provider.key === 'volc'" class="min-w-0 space-y-2 border-t border-zinc-800 pt-2 sm:col-span-2">
-            <legend class="pr-2 text-xs font-medium text-zinc-300">{{ zh ? '语音识别' : 'Speech recognition' }}</legend>
+            <legend class="pr-2 text-xs font-medium text-zinc-300">{{ zh ? '语音识别与角色理解' : 'Speech recognition & speaker profiling' }}</legend>
             <div class="flex flex-wrap gap-x-4 gap-y-1">
+              <div class="flex min-w-0 items-center gap-2">
+                <input :id="`${id}-enable_visual_speaker_analysis`" name="enable_visual_speaker_analysis" type="checkbox"
+                  :checked="draft.enable_visual_speaker_analysis"
+                  @change="edit('enable_visual_speaker_analysis', $event.target.checked)"
+                  class="accent-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400" />
+                <label :for="`${id}-enable_visual_speaker_analysis`" class="flex min-h-7 cursor-pointer items-center text-xs text-zinc-300">
+                  {{ zh ? '默认启用说话时刻视觉抽帧协同识别角色（性别/年龄/出镜判断）' : 'Enable speaking-time frame sampling for multimodal speaker profiling' }}
+                </label>
+              </div>
               <div v-for="option in recognitionOptions" :key="option.key" class="flex min-w-0 items-center gap-2">
                 <input :id="`${id}-${option.key}`" :name="option.key" type="checkbox" :checked="draft[option.key]"
                   @change="edit(option.key, $event.target.checked)" class="accent-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400" />

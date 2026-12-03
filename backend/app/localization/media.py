@@ -140,6 +140,88 @@ def extract_audio(
     _check_cancel(cancel)
 
 
+def transcode_audio_preview(
+    source_wav: Path, output_m4a: Path, cancel: threading.Event | None,
+) -> None:
+    """Transcode a separated stem WAV into a compact faststart AAC preview for browser playback."""
+    _check_cancel(cancel)
+    output_m4a.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_m4a.with_name(f".{output_m4a.stem}.tmp{output_m4a.suffix}")
+    try:
+        _run_ffmpeg([
+            *_FFMPEG, "-loglevel", "error", "-i", str(source_wav),
+            "-c:a", "aac", "-b:a", "112k", "-movflags", "+faststart", str(temporary),
+        ], cancel=cancel)
+        _check_cancel(cancel)
+        temporary.replace(output_m4a)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def extract_video_frame(
+    video_path: Path, timestamp_ms: int, output_jpg: Path, cancel: threading.Event | None, *,
+    width: int = 480, quality: int = 5,
+) -> None:
+    """Extract one scaled JPEG frame near timestamp_ms using fast input seeking."""
+    _check_cancel(cancel)
+    output_jpg.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_jpg.with_name(f".{output_jpg.stem}.tmp{output_jpg.suffix}")
+    clamped = max(0, int(timestamp_ms))
+    candidates = [clamped] if clamped < 500 else [clamped, clamped - 500]
+    try:
+        for stamp in candidates:
+            temporary.unlink(missing_ok=True)
+            _run_ffmpeg([
+                *_FFMPEG, "-loglevel", "error", "-ss", f"{stamp / 1000:.3f}",
+                "-i", str(video_path), "-frames:v", "1",
+                "-vf", f"scale={width}:-2", "-q:v", str(quality), str(temporary),
+            ], cancel=cancel)
+            _check_cancel(cancel)
+            if temporary.is_file() and temporary.stat().st_size > 0:
+                temporary.replace(output_jpg)
+                return
+        raise RuntimeError(f"Could not extract video frame at {clamped} ms")
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def build_frame_strip(
+    video_path: Path, timestamps_ms: list[int], cancel: threading.Event | None, *,
+    tile_width: int = 320, quality: int = 6,
+) -> bytes:
+    """Build a compact single-frame or 2-frame horizontal JPEG strip in memory."""
+    _check_cancel(cancel)
+    if not timestamps_ms:
+        raise ValueError("At least one timestamp is required")
+    stamps = [max(0, int(ts)) for ts in timestamps_ms[:2]]
+    if len(stamps) == 1:
+        for stamp in ([stamps[0]] if stamps[0] < 500 else [stamps[0], stamps[0] - 500]):
+            data, _ = _capture([
+                *_FFMPEG, "-loglevel", "error", "-ss", f"{stamp / 1000:.3f}",
+                "-i", str(video_path), "-frames:v", "1",
+                "-vf", f"scale={tile_width}:-2", "-q:v", str(quality),
+                "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+            ], cancel)
+            if data:
+                return data
+        raise RuntimeError("Could not extract video frame strip")
+    t1, t2 = stamps
+    data, _ = _capture([
+        *_FFMPEG, "-loglevel", "error",
+        "-ss", f"{t1 / 1000:.3f}", "-i", str(video_path),
+        "-ss", f"{t2 / 1000:.3f}", "-i", str(video_path),
+        "-filter_complex", f"[0:v]scale={tile_width}:-2[a];[1:v]scale={tile_width}:-2[b];[a][b]hstack=inputs=2",
+        "-frames:v", "1", "-q:v", str(quality),
+        "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+    ], cancel)
+    if data:
+        return data
+    # Fallback to first timestamp if second timestamp landed past EOF
+    return build_frame_strip(video_path, [t1], cancel, tile_width=tile_width, quality=quality)
+
+
 def cut_audio(
     audio: Path, start_ms: int, end_ms: int, output: Path, rate: int,
     cancel: threading.Event | None,

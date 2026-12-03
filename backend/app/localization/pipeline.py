@@ -4,16 +4,19 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import inspect
 import json
 import logging
 import re
+import time
 import wave
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from typing import Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from ..config import Settings
 from ..downloader.postprocess import _run_ffmpeg, run_ffprobe
@@ -37,6 +40,10 @@ _DUB_REWRITE_THRESHOLD = 1.25
 _DUB_RATE_TOLERANCE = 1.05
 _SPEAKER_EXCERPT_MS = 1800
 _SPEAKERS_PER_VOICE_REQUEST = 4
+_MIN_FRAME_GAP_MS = 3000
+_MAX_TRANSLATE_WORKERS = 2
+_MAX_TTS_WORKERS_VOLC = 3
+_MAX_TTS_WORKERS_OPENAI = 2
 _TRANSLATION_KEYS = {"openai": "openai_api_key", "volc": "volc_plan_api_key"}
 _VOLC_STAGE_KEYS = ("llm_provider", "asr_provider", "tts_provider")
 _TRANSLATION_PROVIDERS = {"openai": "OpenAI translation", "volc": "Volcengine Agent Plan translation"}
@@ -45,6 +52,15 @@ log = logging.getLogger("vidharbor.localization")
 
 class Progress(Protocol):
     def __call__(self, stage: str, fraction: float, /, **detail: object) -> None: ...
+
+
+@dataclass
+class LanguageRunResult:
+    direct: bool
+    fallback_ranges: list[dict]
+    fallback_cues: list[dict]
+    speakers: list[dict]
+    speaker_detection: dict | None
 
 
 @dataclass
@@ -205,6 +221,16 @@ def _read_checkpoint(path: Path, signature: str) -> dict | None:
     return record if isinstance(record, dict) and record.get("signature") == signature else None
 
 
+def _write_json_atomic(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    try:
+        temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(path)
+    except OSError:
+        log.warning("Could not write localization detail file %s.", path.name)
+
+
 def _write_checkpoint(path: Path, signature: str, **values) -> None:
     temporary = path.with_suffix(".tmp")
     try:
@@ -325,6 +351,99 @@ def _write_speaker_sample(
                 sample.writeframes(audio.readframes(audio.getnframes()))
 
 
+def _select_speaker_frame_timestamps(
+    cues: list[dict], all_cues: list[dict] | None, duration_ms: int,
+) -> list[int]:
+    """Select 1-2 clean speaking-time timestamps (in ms) for visual frame sampling."""
+    if not cues or duration_ms <= 0:
+        return []
+    others = [
+        (other["start_ms"], other["end_ms"])
+        for other in (all_cues or [])
+        if other.get("speaker") != cues[0].get("speaker")
+    ]
+
+    def is_clean(cue: dict) -> bool:
+        s, e = cue["start_ms"], cue["end_ms"]
+        return not any(os < e and oe > s for os, oe in others)
+
+    ranked = sorted(
+        cues,
+        key=lambda c: (is_clean(c), c["end_ms"] - c["start_ms"], -c["start_ms"]),
+        reverse=True,
+    )
+    first = ranked[0]
+    dur1 = first["end_ms"] - first["start_ms"]
+    limit = max(0, duration_ms - 100)
+    t1 = min(limit, max(0, first["start_ms"] + round(dur1 * 0.45)))
+
+    # Prefer a second distinct cue at least 3s away from t1
+    t2: int | None = None
+    for cand in ranked[1:]:
+        dur = cand["end_ms"] - cand["start_ms"]
+        mid = min(limit, max(0, cand["start_ms"] + round(dur * 0.45)))
+        if abs(mid - t1) >= _MIN_FRAME_GAP_MS:
+            t2 = mid
+            break
+    if t2 is None and dur1 >= 2500:
+        a = min(limit, max(0, first["start_ms"] + round(dur1 * 0.30)))
+        b = min(limit, max(0, first["start_ms"] + round(dur1 * 0.70)))
+        if b > a:
+            return [a, b]
+    if t2 is not None and t2 != t1:
+        return sorted([t1, t2])
+    return [t1]
+
+
+def _translate_with_optional_speakers(
+    batch: list[dict], target: str, provider: str, config: dict, cancel: Event,
+    speaker_legend: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    if speaker_legend:
+        try:
+            sig = inspect.signature(providers.translate)
+            if "speaker_profiles" in sig.parameters:
+                return providers.translate(batch, target, provider, config, cancel, speaker_profiles=speaker_legend)
+        except (TypeError, ValueError):
+            pass
+    return providers.translate(batch, target, provider, config, cancel)
+
+
+def _is_transient_translate_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("timed out", "connection failed", "did not return", "stream"))
+
+
+def _translate_batch_resilient(
+    batch: list[dict], target: str, provider: str, config: dict, cancel: Event,
+    speaker_legend: Mapping[str, str] | None = None, depth: int = 0,
+) -> dict[str, str]:
+    try:
+        return _translate_with_optional_speakers(batch, target, provider, config, cancel, speaker_legend)
+    except DownloadCancelled:
+        raise
+    except RuntimeError as exc:
+        if provider != "volc" or not _is_transient_translate_error(exc) or cancel.is_set():
+            raise
+        if len(batch) > 1 and depth < 2:
+            mid = len(batch) // 2
+            log.warning(
+                "Retrying Volcengine translation by splitting %d-cue batch after error: %s",
+                len(batch), exc,
+            )
+            left = _translate_batch_resilient(
+                batch[:mid], target, provider, config, cancel, speaker_legend, depth + 1,
+            )
+            right = _translate_batch_resilient(
+                batch[mid:], target, provider, config, cancel, speaker_legend, depth + 1,
+            )
+            return {**left, **right}
+        if len(batch) == 1 and depth == 0:
+            log.warning("Retrying single-cue Volcengine translation after error: %s", exc)
+            return _translate_with_optional_speakers(batch, target, provider, config, cancel, speaker_legend)
+        raise
+
+
 def validate_services(options: dict, languages: list[str], config: dict) -> None:
     mode = options["mode"]
     if mode == "interpret" and options["interpret_provider"] != "volc":
@@ -361,6 +480,7 @@ def validate_services(options: dict, languages: list[str], config: dict) -> None
 class Pipeline:
     def __init__(
         self, settings: Settings, path: Path, subtitles: list[dict], options: dict, work: Path,
+        *, shared_dir: Path | None = None, video_title: str = "",
     ):
         self.settings = settings
         self.path = path
@@ -370,6 +490,8 @@ class Pipeline:
         if options.get("mode") == "interpret" and "interpret_protocol" in options:
             self.config["openai_interpret_protocol"] = options["interpret_protocol"]
         self.work = work
+        self.shared_dir = shared_dir or (work / "shared")
+        self.video_title = video_title
         self.duration = 0
         self.dialogue: Path | None = None
         self.background: Path | None = None
@@ -377,14 +499,34 @@ class Pipeline:
         self.source_language = ""
         self.recognized = False
         self.speaker_method: str | None = None
+        self.speaker_profiles: list[dict] = []
+        self.speaker_key_map: dict[str, str] = {}
+        self.vision_fallback_reason = ""
         self.prepared = False
         self.source_signature = ""
         self.silences: list[tuple[int, int]] | None = None
         self.fallback_ranges: list[dict] = []
         self.fallback_cues: list[dict] = []
+        self._source_detail: dict = {}
+        self._separate_detail: dict = {}
+        self._interpret_preflighted = False
+
+    def preflight_direct_interpret(self, cancel: Event) -> None:
+        if (
+            not self._interpret_preflighted
+            and self.options.get("mode") == "interpret"
+            and self.options.get("interpret_provider", "openai") == "openai"
+        ):
+            providers.preflight_openai_interpret(self.config, cancel)
+            self._interpret_preflighted = True
 
     def _use_volc_speakers(self) -> bool:
         return self.options.get("mode") == "interpret" and self.options.get("interpret_provider") == "volc"
+
+    def _use_vision_for_speakers(self) -> bool:
+        if "visual_speaker_analysis" in self.options and self.options["visual_speaker_analysis"] is not None:
+            return bool(self.options["visual_speaker_analysis"])
+        return bool(self.config.get("enable_visual_speaker_analysis", True))
 
     def _source_signature(self) -> str:
         info = self.path.stat()
@@ -393,15 +535,45 @@ class Pipeline:
             "volc_asr_model", "volc_asr_punctuation", "volc_asr_normalize_numbers", "volc_asr_smooth",
         )
         if self._use_volc_speakers():
-            settings_fields += ("volc_voice_match_model",)
+            settings_fields += ("volc_voice_match_model", "volc_vision_model", "enable_visual_speaker_analysis")
         options_fields = ("mode", "audio_stream", "subtitle_id", "subtitle_stream", "source_language", "asr_provider")
+        opts = {key: self.options[key] for key in options_fields}
+        if "visual_speaker_analysis" in self.options:
+            opts["visual_speaker_analysis"] = self.options["visual_speaker_analysis"]
         return _fingerprint({
-            "schema": 5 if self._use_volc_speakers() else 1,
+            "schema": 6 if self._use_volc_speakers() else 1,
             "media": (str(self.path), info.st_size, info.st_mtime_ns),
             "subtitles": self.subtitles,
-            "options": {key: self.options[key] for key in options_fields},
+            "options": opts,
             "settings": {key: self.config[key] for key in settings_fields},
         })
+
+    def has_valid_checkpoint(self) -> bool:
+        checkpoint = self.work / "prepared.json"
+        if not self.path.is_file():
+            return False
+        signature = self._source_signature()
+        record = _read_checkpoint(checkpoint, signature)
+        if not record:
+            return False
+        duration, cues = record.get("duration"), record.get("cues")
+        if type(duration) is not int or not _valid_cues(cues, duration):
+            return False
+        if self._use_volc_speakers() and record.get("recognized") and has_repeated_micro_cues(cues):
+            return False
+        audio_required = self.options["mode"] != "subtitle"
+        for field in ("dialogue", "background"):
+            name = record.get(field)
+            if name is None:
+                if audio_required:
+                    return False
+                continue
+            if not isinstance(name, str) or Path(name).name != name:
+                return False
+            path = (self.work / name).resolve()
+            if path.parent != self.work.resolve() or not path.is_file():
+                return False
+        return True
 
     def _restore_prepared(self, record: dict) -> bool:
         duration, cues = record.get("duration"), record.get("cues")
@@ -429,17 +601,36 @@ class Pipeline:
         self.source_language, self.recognized = language, recognized
         method = record.get("speaker_method")
         self.speaker_method = method if method in ("volc_audio", "local_audio") else None
+        profiles = record.get("speaker_profiles")
+        self.speaker_profiles = profiles if isinstance(profiles, list) else []
+        key_map = record.get("speaker_key_map")
+        self.speaker_key_map = key_map if isinstance(key_map, dict) else {}
+        self.vision_fallback_reason = str(record.get("vision_fallback_reason") or "")
         return True
 
     def prepare(self, cancel: Event, progress: Progress) -> None:
+        self.prepare_shared(cancel, progress)
+
+    def prepare_shared(self, cancel: Event, progress: Progress) -> None:
+        self.preflight_direct_interpret(cancel)
         if self.prepared:
             self._report_prepared(progress, reused=True)
             return
         self.work.mkdir(parents=True, exist_ok=True)
+        self.shared_dir.mkdir(parents=True, exist_ok=True)
         self.source_signature = self._source_signature()
         checkpoint = self.work / "prepared.json"
         if (record := _read_checkpoint(checkpoint, self.source_signature)) and self._restore_prepared(record):
             if not (self._use_volc_speakers() and self.recognized and has_repeated_micro_cues(self.source_cues)):
+                if (
+                    self.options["mode"] != "subtitle"
+                    and self.dialogue is not None
+                    and self.silences is None
+                    and self.dialogue.is_file()
+                    and self.dialogue.stat().st_size > 44
+                ):
+                    self.silences = media.dialogue_silences(self.dialogue, self.duration, cancel)
+                self._ensure_shared_artifacts(cancel)
                 self.prepared = True
                 self._report_prepared(progress, reused=True)
                 return
@@ -461,10 +652,34 @@ class Pipeline:
             self.source_language = language_tag(track.get("lang", "")) if track else ""
             if self.source_language in {"und", "mul", "zxx"}:
                 self.source_language = ""
+        self._source_detail = {
+            "video_title": self.video_title,
+            "duration_ms": self.duration,
+            "audio_tracks": tracks,
+            "selected_audio_stream": track,
+            "available_subtitles": [
+                {"id": sub["id"], "lang": sub["lang"], "auto_generated": sub["auto_generated"]}
+                for sub in self.subtitles
+            ],
+            "embedded_subtitles": embedded_subtitles(self.path) if self.path.is_file() else [],
+            "source_language": self.source_language or "auto",
+            "mode": self.options["mode"],
+            "providers": {
+                "llm": self.options.get("llm_provider"),
+                "asr": self.options.get("asr_provider"),
+                "tts": self.options.get("tts_provider"),
+                "interpret": self.options.get("interpret_provider"),
+            },
+            "visual_speaker_analysis": self._use_vision_for_speakers() if self._use_volc_speakers() else False,
+        }
+        _write_json_atomic(self.shared_dir / "source.json", self._source_detail)
         progress("source", 0.06)
         self.source_cues = self._find_source_cues(cancel)
         self.recognized = False
         self.speaker_method = None
+        self.speaker_profiles = []
+        self.speaker_key_map = {}
+        self.vision_fallback_reason = ""
         if not self.source_cues or self.options["mode"] != "subtitle":
             if track is None:
                 raise ValueError("This video has no audio track.")
@@ -485,6 +700,17 @@ class Pipeline:
                         ),
                     )
                     self.dialogue, self.background = separated
+                    self._write_separate_artifacts(cancel)
+            elif self.options["mode"] != "subtitle":
+                self._write_separate_artifacts(cancel)
+            if (
+                self.options["mode"] != "subtitle"
+                and self.dialogue is not None
+                and self.silences is None
+                and self.dialogue.is_file()
+                and self.dialogue.stat().st_size > 44
+            ):
+                self.silences = media.dialogue_silences(self.dialogue, self.duration, cancel)
         if not self.source_cues:
             self.source_cues = self._recognize(cancel, progress)
             self.recognized = True
@@ -495,8 +721,10 @@ class Pipeline:
                 log.info("Speaker detection was unavailable for the existing subtitles.")
             else:
                 self.source_cues = _label_subtitle_speakers(self.source_cues, identified)
+        self._write_recognize_artifacts()
         if self._use_volc_speakers():
             self._recover_speaker_groups(cancel, progress)
+            self._build_speaker_profiles(cancel, progress)
         check_cancel(cancel)
         _write_checkpoint(
             checkpoint, self.source_signature, cues=self.source_cues, duration=self.duration,
@@ -504,16 +732,273 @@ class Pipeline:
             dialogue=self.dialogue.name if self.dialogue else None,
             background=self.background.name if self.background else None,
             speaker_method=self.speaker_method,
+            speaker_profiles=self.speaker_profiles,
+            speaker_key_map=self.speaker_key_map,
+            vision_fallback_reason=self.vision_fallback_reason,
         )
         self.prepared = True
         self._report_prepared(progress, reused=False)
+
+    def _write_separate_artifacts(self, cancel: Event) -> None:
+        assert self.dialogue is not None and self.background is not None
+        dialogue_m4a = self.shared_dir / "dialogue.m4a"
+        background_m4a = self.shared_dir / "background.m4a"
+        ready = (
+            self.dialogue.is_file() and self.dialogue.stat().st_size > 44
+            and self.background.is_file() and self.background.stat().st_size > 44
+        )
+        if ready:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(media.transcode_audio_preview, self.dialogue, dialogue_m4a, cancel)
+                f2 = pool.submit(media.transcode_audio_preview, self.background, background_m4a, cancel)
+                f1.result()
+                f2.result()
+        self._separate_detail = {
+            "duration_ms": self.duration,
+            "dialogue_preview": "dialogue.m4a" if dialogue_m4a.is_file() else "",
+            "background_preview": "background.m4a" if background_m4a.is_file() else "",
+            "dialogue_size": dialogue_m4a.stat().st_size if dialogue_m4a.is_file() else 0,
+            "background_size": background_m4a.stat().st_size if background_m4a.is_file() else 0,
+        }
+        _write_json_atomic(self.shared_dir / "separate.json", self._separate_detail)
+
+    def _write_recognize_artifacts(self) -> None:
+        if not self.source_cues:
+            return
+        (self.shared_dir / "source.srt").write_text(format_subtitles(self.source_cues), encoding="utf-8")
+        (self.shared_dir / "source.vtt").write_text(format_subtitles(self.source_cues, vtt=True), encoding="utf-8")
+        service = self.options.get("asr_provider") if self.recognized else "subtitle"
+        model = (
+            self.config.get("volc_asr_model") if service == "volc"
+            else self.config.get("openai_asr_model") if service == "openai"
+            else "subtitle"
+        )
+        total_speech_ms = sum(c["end_ms"] - c["start_ms"] for c in self.source_cues)
+        recognize_detail = {
+            "source_type": "asr" if self.recognized else "subtitle",
+            "provider": service,
+            "model": model,
+            "detected_language": self.source_language,
+            "cue_count": len(self.source_cues),
+            "total_speech_ms": total_speech_ms,
+            "source_srt": "source.srt",
+            "source_vtt": "source.vtt",
+            "cues": [
+                {
+                    "id": cue["id"],
+                    "start_ms": cue["start_ms"],
+                    "end_ms": cue["end_ms"],
+                    "speaker": cue.get("speaker"),
+                    "text": cue["text"],
+                }
+                for cue in self.source_cues
+            ],
+        }
+        _write_json_atomic(self.shared_dir / "recognize.json", recognize_detail)
+
+    def _ensure_shared_artifacts(self, cancel: Event) -> None:
+        if not (self.shared_dir / "source.json").is_file():
+            _write_json_atomic(self.shared_dir / "source.json", {
+                "video_title": self.video_title,
+                "duration_ms": self.duration,
+                "source_language": self.source_language or "auto",
+                "mode": self.options["mode"],
+                "providers": {
+                    "llm": self.options.get("llm_provider"),
+                    "asr": self.options.get("asr_provider"),
+                    "tts": self.options.get("tts_provider"),
+                    "interpret": self.options.get("interpret_provider"),
+                },
+            })
+        if self.options["mode"] != "subtitle" and self.dialogue and self.background:
+            if not (self.shared_dir / "separate.json").is_file():
+                self._write_separate_artifacts(cancel)
+        if self.source_cues and not (self.shared_dir / "recognize.json").is_file():
+            self._write_recognize_artifacts()
+        if self._use_volc_speakers() and not (self.shared_dir / "identify_speakers.json").is_file():
+            detection = _speaker_progress(self.source_cues, self.speaker_method)
+            _write_json_atomic(self.shared_dir / "identify_speakers.json", {
+                **detection,
+                "visual_enabled": self._use_vision_for_speakers(),
+                "vision_model": self.config.get("volc_vision_model"),
+                "audio_model": self.config.get("volc_voice_match_model"),
+                "vision_fallback_reason": self.vision_fallback_reason,
+                "speakers": self.speaker_profiles,
+            })
+
+    def _build_speaker_profiles(self, cancel: Event, progress: Progress) -> None:
+        """Sample representative audio + speaking-time frames per speaker and build multimodal profiles."""
+        assert self.dialogue is not None
+        groups: dict[str, list[dict]] = {}
+        unassigned: list[dict] = []
+        for cue in self.source_cues:
+            if raw_sp := cue.get("speaker"):
+                groups.setdefault(raw_sp, []).append(cue)
+            else:
+                unassigned.append(cue)
+        speakers_map: dict[str, list[dict]] = {}
+        key_map: dict[str, str] = {}
+        for index, (raw_sp, group) in enumerate(groups.items(), 1):
+            sid = f"speaker-{index}"
+            speakers_map[sid] = group
+            key_map[raw_sp] = sid
+        if not speakers_map:
+            speakers_map = {"speaker-1": unassigned}
+            key_map = {}
+        self.speaker_key_map = key_map
+
+        total = len(speakers_map)
+        use_vision = self._use_vision_for_speakers()
+        speakers_dir = self.shared_dir / "speakers"
+        speakers_dir.mkdir(parents=True, exist_ok=True)
+        progress("identify_speakers", 0.36, current=0, total=total, unit="speakers", phase="preparing_samples")
+
+        prepared_items: dict[str, dict] = {}
+        with TemporaryDirectory(prefix="speaker-assets-", dir=self.work) as tmp_dir:
+            tmp_path = Path(tmp_dir)
+
+            def prepare_one(sid: str, cues: list[dict]) -> dict:
+                check_cancel(cancel)
+                wav_path = speakers_dir / f"{sid}.wav"
+                _write_speaker_sample(self.dialogue, cues, wav_path, tmp_path / f"excerpt-{sid}.wav", cancel)
+                timestamps = _select_speaker_frame_timestamps(cues, self.source_cues, self.duration) if use_vision else []
+                frame_rels: list[str] = []
+                strip_bytes: bytes | None = None
+                if timestamps:
+                    try:
+                        for f_idx, ts in enumerate(timestamps, 1):
+                            jpg_name = f"{sid}_frame_{f_idx}.jpg"
+                            media.extract_video_frame(self.path, ts, speakers_dir / jpg_name, cancel)
+                            frame_rels.append(f"speakers/{jpg_name}")
+                        strip_bytes = media.build_frame_strip(self.path, timestamps, cancel)
+                    except (ValueError, RuntimeError, OSError) as exc:
+                        log.info("Visual frame sampling skipped for %s: %s", sid, exc)
+                        frame_rels = []
+                        strip_bytes = None
+                return {
+                    "id": sid,
+                    "audio_path": wav_path,
+                    "image_bytes": strip_bytes,
+                    "cues": cues,
+                    "cue_count": len(cues),
+                    "total_duration_ms": sum(c["end_ms"] - c["start_ms"] for c in cues),
+                    "sample_audio": f"speakers/{sid}.wav",
+                    "sample_frames": frame_rels,
+                    "frame_timestamps_ms": timestamps,
+                    "sample_lines": [
+                        {"id": c["id"], "start_ms": c["start_ms"], "end_ms": c["end_ms"], "text": c["text"]}
+                        for c in cues[:4]
+                    ],
+                }
+
+            try:
+                if total == 1:
+                    sid, cues = next(iter(speakers_map.items()))
+                    prepared_items[sid] = prepare_one(sid, cues)
+                else:
+                    with ThreadPoolExecutor(max_workers=min(4, total)) as pool:
+                        futures = {sid: pool.submit(prepare_one, sid, cues) for sid, cues in speakers_map.items()}
+                        for sid, future in futures.items():
+                            prepared_items[sid] = future.result()
+            except (ValueError, RuntimeError, OSError) as exc:
+                log.info("Skipping speaker sample profiling because dialogue audio could not be sliced: %s", exc)
+                self.speaker_profiles = []
+                return
+
+        progress("identify_speakers", 0.36, current=total, total=total, unit="speakers", phase="waiting_model")
+        ordered_items = [prepared_items[sid] for sid in speakers_map]
+        batches = [
+            ordered_items[offset:offset + providers._MAX_VOLC_VOICE_SAMPLES]
+            for offset in range(0, len(ordered_items), providers._MAX_VOLC_VOICE_SAMPLES)
+        ]
+
+        raw_profiles: dict[str, dict] = {}
+        fallback_failed = False
+
+        def profile_batch(batch_items: list[dict]) -> dict[str, dict]:
+            try:
+                return providers.volc_profile_speakers(
+                    batch_items, self.config, cancel, video_title=self.video_title, use_vision=use_vision,
+                )
+            except DownloadCancelled:
+                raise
+            except (ValueError, RuntimeError, OSError) as exc:
+                if use_vision:
+                    self.vision_fallback_reason = str(exc)[:300]
+                    log.warning("Multimodal vision profiling failed; retrying audio+ASR only: %s", exc)
+                    try:
+                        return providers.volc_profile_speakers(
+                            batch_items, self.config, cancel, video_title=self.video_title, use_vision=False,
+                        )
+                    except DownloadCancelled:
+                        raise
+                    except (ValueError, RuntimeError, OSError) as audio_exc:
+                        log.warning("Audio+ASR speaker profiling unavailable; using fallback: %s", audio_exc)
+                else:
+                    log.warning("Audio+ASR speaker profiling unavailable; using fallback: %s", exc)
+                nonlocal fallback_failed
+                fallback_failed = True
+                return {
+                    item["id"]: {
+                        "id": item["id"],
+                        "role_label": item["id"],
+                        "gender": "unknown",
+                        "gender_confidence": "low",
+                        "age_group": "unknown",
+                        "approximate_age": "未知",
+                        "accent_or_dialect": "未知",
+                        "pitch": "medium",
+                        "timbre": "未知",
+                        "speaking_style": "自然对话",
+                        "on_screen_speaker": bool(item["sample_frames"]),
+                        "visual_evidence": "待匹配",
+                        "audio_evidence": "待匹配",
+                        "asr_evidence": "",
+                    }
+                    for item in batch_items
+                }
+
+        if len(batches) <= 1:
+            if batches:
+                raw_profiles.update(profile_batch(batches[0]))
+        else:
+            with ThreadPoolExecutor(max_workers=min(3, len(batches))) as pool:
+                for res in pool.map(profile_batch, batches):
+                    raw_profiles.update(res)
+
+        profiles: list[dict] = []
+        for item in ordered_items:
+            sid = item["id"]
+            prof = raw_profiles[sid]
+            profiles.append({
+                **prof,
+                "cue_count": item["cue_count"],
+                "total_duration_ms": item["total_duration_ms"],
+                "sample_audio": item["sample_audio"],
+                "sample_frames": item["sample_frames"],
+                "frame_timestamps_ms": item["frame_timestamps_ms"],
+                "sample_lines": item["sample_lines"],
+                **({"_fallback_failed": True} if fallback_failed else {}),
+            })
+        self.speaker_profiles = profiles
+
+        detection = _speaker_progress(self.source_cues, self.speaker_method)
+        _write_json_atomic(self.shared_dir / "identify_speakers.json", {
+            **detection,
+            "visual_enabled": use_vision,
+            "vision_model": self.config.get("volc_vision_model"),
+            "audio_model": self.config.get("volc_voice_match_model"),
+            "vision_fallback_reason": self.vision_fallback_reason,
+            "speakers": profiles,
+        })
 
     def _report_prepared(self, progress: Progress, *, reused: bool) -> None:
         if reused:
             progress("source", 0.36, reused=True)
         if self._use_volc_speakers():
             detail = _speaker_progress(self.source_cues, self.speaker_method)
-            progress("identify_speakers", 0.36, speaker_detection=detail, reused=reused, phase=None)
+            extra = {"speakers": self.speaker_profiles} if self.speaker_profiles else {}
+            progress("identify_speakers", 0.36, speaker_detection=detail, reused=reused, phase=None, **extra)
 
     def _recover_speaker_groups(self, cancel: Event, progress: Progress) -> None:
         """Ask the audio model to group voices only when ASR produced no separation."""
@@ -696,38 +1181,112 @@ class Pipeline:
     def run(self, target: str, output: Path, cancel: Event, progress: Progress) -> bool:
         self.fallback_ranges = []
         self.fallback_cues = []
+        self.preflight_direct_interpret(cancel)
+        self.prepare_shared(cancel, progress)
+        result = self.run_language(target, output, cancel, progress)
+        self.fallback_ranges = result.fallback_ranges
+        self.fallback_cues = result.fallback_cues
+        return result.direct
+
+    def run_language(self, target: str, output: Path, cancel: Event, progress: Progress) -> LanguageRunResult:
         mode = self.options["mode"]
         direct = mode == "interpret" and self.options["interpret_provider"] == "openai"
         if direct:
-            providers.preflight_openai_interpret(self.config, cancel)
-        self.prepare(cancel, progress)
+            self.preflight_direct_interpret(cancel)
         if mode == "interpret" and self.source_language and base_language(self.source_language) == base_language(target):
             raise ValueError("Select a different target language for speech translation.")
-        output.mkdir()
+        output.mkdir(parents=True, exist_ok=True)
+
+        fallback_ranges: list[dict] = []
+        fallback_cues: list[dict] = []
+        speakers_summary: list[dict] = []
+        speaker_detection: dict | None = None
+        translate_detail: dict = {}
+        match_detail: dict = {}
+        synthesize_detail: dict = {}
+        interpret_detail: dict = {}
+
         if direct:
-            cues, clips = self._interpret(target, cancel, progress)
+            cues, clips = self._interpret(
+                target, cancel, progress,
+                fallback_ranges=fallback_ranges, fallback_cues=fallback_cues, stage_detail=interpret_detail,
+            )
+            _write_json_atomic(output / "stage_interpret.json", interpret_detail)
         else:
-            cues = self._translate(target, cancel, progress)
-            voices = self._match_volc_voices(target, cancel, progress) if mode == "interpret" else None
-            clips = self._synthesize(cues, target, cancel, progress, voices=voices) if mode != "subtitle" else []
+            cues = self._translate(target, cancel, progress, stage_detail=translate_detail)
+            _write_json_atomic(output / "stage_translate.json", translate_detail)
+            voices: dict[str, str] | None = None
+            if mode == "interpret":
+                voices = self._match_volc_voices(target, cancel, progress, stage_detail=match_detail)
+                speakers_summary = match_detail.get("speakers", [])
+                speaker_detection = match_detail.get("speaker_detection")
+                _write_json_atomic(output / "stage_match_voice.json", match_detail)
+            if mode != "subtitle":
+                clips = self._synthesize(
+                    cues, target, cancel, progress, voices=voices,
+                    fallback_ranges=fallback_ranges, fallback_cues=fallback_cues, stage_detail=synthesize_detail,
+                )
+                _write_json_atomic(output / "stage_synthesize.json", synthesize_detail)
+            else:
+                clips = []
+
         if mode != "subtitle":
             assert self.background is not None
             progress("mix", 0.94)
+            dub_path = output / "dub.mp4"
             with TemporaryDirectory(prefix="mux-", dir=self.work) as directory:
                 fallback_srt = None
-                if self.fallback_cues:
+                if fallback_cues:
                     fallback_srt = Path(directory) / "original-dialogue.srt"
-                    fallback_srt.write_text(format_subtitles(_nonoverlapping_captions(self.fallback_cues)), encoding="utf-8")
-                media.render_dub(self.path, self.background, clips, self.duration, output / "dub.mp4", cancel,
-                                 fallback_subtitles=fallback_srt)
+                    fallback_srt.write_text(format_subtitles(_nonoverlapping_captions(fallback_cues)), encoding="utf-8")
+                media.render_dub(
+                    self.path, self.background, clips, self.duration, dub_path, cancel,
+                    fallback_subtitles=fallback_srt,
+                )
+            mix_detail = {
+                "duration_ms": self.duration,
+                "clip_count": len(clips),
+                "fallback_ranges": fallback_ranges,
+                "fallback_count": len(fallback_cues),
+                "file_size": dub_path.stat().st_size if dub_path.is_file() else 0,
+            }
+            _write_json_atomic(output / "stage_mix.json", mix_detail)
+
         check_cancel(cancel)
         progress("export", 0.98)
-        (output / "subtitles.srt").write_text(format_subtitles(cues), encoding="utf-8")
-        (output / "subtitles.vtt").write_text(format_subtitles(cues, vtt=True), encoding="utf-8")
+        srt_path = output / "subtitles.srt"
+        vtt_path = output / "subtitles.vtt"
+        srt_path.write_text(format_subtitles(cues), encoding="utf-8")
+        vtt_path.write_text(format_subtitles(cues, vtt=True), encoding="utf-8")
+        files = [
+            {"name": "subtitles.srt", "size": srt_path.stat().st_size},
+            {"name": "subtitles.vtt", "size": vtt_path.stat().st_size},
+        ]
+        if mode != "subtitle" and (output / "dub.mp4").is_file():
+            files.insert(0, {"name": "dub.mp4", "size": (output / "dub.mp4").stat().st_size})
         if self.recognized:
-            (output / "source.srt").write_text(format_subtitles(self.source_cues), encoding="utf-8")
-            (output / "source.vtt").write_text(format_subtitles(self.source_cues, vtt=True), encoding="utf-8")
-        return direct
+            s_srt = output / "source.srt"
+            s_vtt = output / "source.vtt"
+            s_srt.write_text(format_subtitles(self.source_cues), encoding="utf-8")
+            s_vtt.write_text(format_subtitles(self.source_cues, vtt=True), encoding="utf-8")
+            files.extend([
+                {"name": "source.srt", "size": s_srt.stat().st_size},
+                {"name": "source.vtt", "size": s_vtt.stat().st_size},
+            ])
+        _write_json_atomic(output / "stage_export.json", {
+            "language": target,
+            "mode": mode,
+            "cue_count": len(cues),
+            "estimated_subtitle_timing": direct,
+            "files": files,
+        })
+        return LanguageRunResult(
+            direct=direct,
+            fallback_ranges=fallback_ranges,
+            fallback_cues=fallback_cues,
+            speakers=speakers_summary,
+            speaker_detection=speaker_detection,
+        )
 
     def _timed_cues(self, cancel: Event, *, translated_dub: bool = False) -> list[dict]:
         assert self.dialogue is not None
@@ -755,12 +1314,67 @@ class Pipeline:
             previous_end = max(previous_end, end)
         return cues
 
-    def _translate(self, target: str, cancel: Event, progress: Progress) -> list[dict]:
+    def _speaker_legend(self) -> dict[str, str]:
+        if not self.speaker_profiles or any(p.get("_fallback_failed") for p in self.speaker_profiles):
+            return {}
+        by_canonical = {
+            p["id"]: f"{p.get('role_label', p['id'])} ({p.get('gender', 'unknown')}, {p.get('approximate_age', '')})"
+            for p in self.speaker_profiles
+        }
+        legend: dict[str, str] = {}
+        for raw_id, canonical_id in self.speaker_key_map.items():
+            if desc := by_canonical.get(canonical_id):
+                legend[raw_id] = desc
+        if not legend and len(self.speaker_profiles) == 1:
+            p = self.speaker_profiles[0]
+            legend["speaker-1"] = f"{p.get('role_label', 'speaker-1')} ({p.get('gender', 'unknown')})"
+        return legend
+
+    def _translate(
+        self, target: str, cancel: Event, progress: Progress, *, stage_detail: dict | None = None,
+    ) -> list[dict]:
         total = len(self.source_cues)
+        provider = self.options["llm_provider"]
+        model = self.config["openai_llm_model"] if provider == "openai" else self.config["volc_llm_model"]
+        legend = self._speaker_legend()
+        source_by_id = {cue["id"]: cue for cue in self.source_cues}
+        role_by_raw = {
+            raw: prof.get("role_label", prof["id"])
+            for prof in self.speaker_profiles
+            for raw, canon in self.speaker_key_map.items()
+            if canon == prof["id"]
+        }
+
+        def build_detail(translated_cues: list[dict], reused: bool, batches_count: int) -> dict:
+            return {
+                "language": target,
+                "provider": provider,
+                "model": model,
+                "reused": reused,
+                "batch_count": batches_count,
+                "cue_count": len(translated_cues),
+                "cues": [
+                    {
+                        "id": cue["id"],
+                        "start_ms": cue["start_ms"],
+                        "end_ms": cue["end_ms"],
+                        "speaker": self.speaker_key_map.get(cue.get("speaker", ""), cue.get("speaker", "")),
+                        "role_label": role_by_raw.get(cue.get("speaker", ""), ""),
+                        "source_text": source_by_id.get(cue["id"], {}).get("text", ""),
+                        "translated_text": cue["text"],
+                        "available_ms": cue.get("available_ms", cue["end_ms"] - cue["start_ms"]),
+                    }
+                    for cue in translated_cues
+                ],
+            }
+
         if self.source_language and same_language(self.source_language, target):
             progress("translate", 0.55, current=total, total=total, unit="cues", reused=True)
-            return [dict(cue) for cue in self.source_cues]
-        provider = self.options["llm_provider"]
+            copied = [dict(cue) for cue in self.source_cues]
+            if stage_detail is not None:
+                stage_detail.update(build_detail(copied, True, 0))
+            return copied
+
         settings_fields = ("openai_base_url", "openai_llm_model", "openai_llm_protocol") if provider == "openai" else (
             "volc_llm_model", "volc_llm_protocol", "volc_llm_temperature",
         )
@@ -769,27 +1383,66 @@ class Pipeline:
         if self.options.get("mode") != "subtitle":
             source = self._timed_cues(cancel, translated_dub=True)
             identity += ("natural-dub-v2", source)
+        if legend:
+            identity += ("speaker-legend-v1", sorted(legend.items()))
         signature = _fingerprint(identity)
         checkpoint = self.work / f"translated-{target}.json"
         if (record := _read_checkpoint(checkpoint, signature)) and _valid_cues(record.get("cues"), self.duration):
             progress("translate", 0.55, current=total, total=total, unit="cues", reused=True)
-            return record["cues"]
+            cues_cached = record["cues"]
+            if stage_detail is not None:
+                stage_detail.update(build_detail(cues_cached, True, 0))
+            return cues_cached
+
         require_translation_key(self.config, provider)
-        translated = []
+        batches = list(_translation_batches(source, provider))
         progress("translate", 0.38, current=0, total=total, unit="cues")
-        for batch in _translation_batches(source, provider):
-            check_cancel(cancel)
-            result = providers.translate(batch, target, provider, self.config, cancel)
-            translated.extend(dict(cue, text=result[cue["id"]]) for cue in batch)
-            progress("translate", 0.38 + 0.17 * len(translated) / total,
-                     current=len(translated), total=total, unit="cues")
+        batch_results: list[dict[str, str]] = [{} for _ in batches]
+        done_cues = 0
+
+        if len(batches) <= 1:
+            for idx, batch in enumerate(batches):
+                check_cancel(cancel)
+                batch_results[idx] = _translate_batch_resilient(batch, target, provider, self.config, cancel, legend)
+                done_cues += len(batch)
+                progress("translate", 0.38 + 0.17 * done_cues / total,
+                         current=done_cues, total=total, unit="cues")
+        else:
+            pool = ThreadPoolExecutor(max_workers=min(_MAX_TRANSLATE_WORKERS, len(batches)))
+            try:
+                future_map = {
+                    pool.submit(
+                        _translate_batch_resilient, batch, target, provider, self.config, cancel, legend,
+                    ): (idx, batch)
+                    for idx, batch in enumerate(batches)
+                }
+                for future in as_completed(future_map):
+                    check_cancel(cancel)
+                    idx, batch = future_map[future]
+                    batch_results[idx] = future.result()
+                    done_cues += len(batch)
+                    progress("translate", 0.38 + 0.17 * done_cues / total,
+                             current=done_cues, total=total, unit="cues")
+                pool.shutdown(wait=True)
+            except Exception:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+
+        translated = [
+            dict(cue, text=result[cue["id"]])
+            for batch, result in zip(batches, batch_results, strict=True)
+            for cue in batch
+        ]
         check_cancel(cancel)
         _write_checkpoint(checkpoint, signature, cues=translated)
+        if stage_detail is not None:
+            stage_detail.update(build_detail(translated, False, len(batches)))
         return translated
 
-    def _match_volc_voices(self, target: str, cancel: Event, progress: Progress) -> dict[str, str]:
+    def _match_volc_voices(
+        self, target: str, cancel: Event, progress: Progress, *, stage_detail: dict | None = None,
+    ) -> dict[str, str]:
         assert self.dialogue is not None
-        candidates = volcengine.volc_voice_candidates(target, self.config)
         groups: dict[str, list[dict]] = {}
         unassigned = []
         for cue in self.source_cues:
@@ -804,25 +1457,132 @@ class Pipeline:
         primary = max(speakers, key=lambda group: sum(cue["end_ms"] - cue["start_ms"] for cue in speakers[group]))
         detection = _speaker_progress(self.source_cues, self.speaker_method)
         reused = False
+        reasons: dict[str, str] = {}
+
+        use_profiles = (
+            bool(self.speaker_profiles)
+            and not any(p.get("_fallback_failed") for p in self.speaker_profiles)
+            and len(self.speaker_profiles) == len(speakers)
+        )
+        candidates = volcengine.volc_voice_candidates(target, self.config)
         if len(candidates) == 1:
             detection["method"] = "manual"
-            choices = dict.fromkeys(speakers, next(iter(candidates)))
+            only_voice = next(iter(candidates))
+            choices = dict.fromkeys(speakers, only_voice)
+            reasons = dict.fromkeys(speakers, "使用设置中为该语种指定的音色。")
+        elif use_profiles:
+            rich_candidates = volcengine.volc_voice_candidates_for_profiles(target, self.config, self.speaker_profiles)
+            progress("match_voice", 0.56, current=0, total=total, unit="speakers", speaker_detection=detection)
+            choices, reasons, reused = self._match_speakers_with_profiles(
+                rich_candidates, target, cancel, progress,
+            )
         else:
             progress("match_voice", 0.56, current=0, total=total, unit="speakers", speaker_detection=detection)
             choices, reused = self._match_speakers(speakers, candidates, target, cancel, progress)
 
         names = {voice["id"]: voice["name"] for voice in volcengine.volc_voice_catalog()["voices"]}
-        summary = [
-            {"id": speaker, "voice_id": voice, "voice_name": names.get(voice, voice),
-             "cue_count": len(speakers[speaker]) + (len(unassigned) if speaker == primary else 0)}
-            for speaker, voice in choices.items()
-        ]
+        catalog_locale = volcengine._language_code(target, volcengine.VOLC_TTS_LANGUAGES)
+        catalog_lang = "zh" if catalog_locale == "zh-cn" else catalog_locale
+        profile_by_id = {p["id"]: p for p in self.speaker_profiles}
+        summary = []
+        for speaker, voice in choices.items():
+            info = volcengine.volc_voice_info(voice) or {}
+            prof = profile_by_id.get(speaker, {})
+            native = catalog_lang in info.get("primary_languages", []) if info else True
+            summary.append({
+                "id": speaker,
+                "role_label": prof.get("role_label", ""),
+                "gender": prof.get("gender", ""),
+                "age_group": prof.get("age_group", ""),
+                "approximate_age": prof.get("approximate_age", ""),
+                "accent_or_dialect": prof.get("accent_or_dialect", ""),
+                "voice_id": voice,
+                "voice_name": names.get(voice, voice),
+                "voice_gender": info.get("gender", ""),
+                "voice_native": native,
+                "voice_style": info.get("style", ""),
+                "match_reason": reasons.get(speaker, ""),
+                "sample_audio": prof.get("sample_audio", ""),
+                "sample_frames": prof.get("sample_frames", []),
+                "cue_count": len(speakers[speaker]) + (len(unassigned) if speaker == primary else 0),
+            })
+        if stage_detail is not None:
+            stage_detail.update({
+                "language": target,
+                "model": self.config.get("volc_voice_match_model"),
+                "reused": reused,
+                "speaker_detection": detection,
+                "speakers": summary,
+            })
         progress("match_voice", 0.65, current=total, total=total, unit="speakers", reused=reused,
                  speaker_detection=detection, speakers=summary, phase=None)
         return {
             **{cue["id"]: choices[speaker] for speaker, cues in speakers.items() for cue in cues},
             **dict.fromkeys((cue["id"] for cue in unassigned), choices[primary]),
         }
+
+    def _match_speakers_with_profiles(
+        self, rich_candidates: dict[str, dict], target: str, cancel: Event, progress: Progress,
+    ) -> tuple[dict[str, str], dict[str, str], bool]:
+        model = self.config["volc_voice_match_model"]
+        total = len(self.speaker_profiles)
+        if len(rich_candidates) == 1:
+            only = next(iter(rich_candidates))
+            return (
+                {p["id"]: only for p in self.speaker_profiles},
+                {p["id"]: "使用设置中指定的音色。" for p in self.speaker_profiles},
+                False,
+            )
+        compact_profiles = [
+            {
+                key: p[key]
+                for key in (
+                    "id", "role_label", "gender", "gender_confidence", "age_group",
+                    "approximate_age", "accent_or_dialect", "pitch", "timbre", "speaking_style", "cue_count",
+                )
+                if key in p
+            }
+            for p in self.speaker_profiles
+        ]
+        signature = _fingerprint((
+            self.source_signature, target, model, compact_profiles, list(rich_candidates.keys()),
+        ))
+        checkpoint = self.work / f"speaker-voices-{target}-profiles.json"
+        cached = _read_checkpoint(checkpoint, signature)
+        matches = cached.get("matches") if cached else None
+        expected_ids = {p["id"] for p in self.speaker_profiles}
+        if (
+            isinstance(matches, dict)
+            and set(matches) == expected_ids
+            and all(isinstance(v, dict) and v.get("voice_id") in rich_candidates for v in matches.values())
+        ):
+            return (
+                {sid: entry["voice_id"] for sid, entry in matches.items()},
+                {sid: str(entry.get("reason") or "") for sid, entry in matches.items()},
+                True,
+            )
+
+        ambiguous_audio: list[tuple[str, Path]] = []
+        for p in self.speaker_profiles:
+            if p.get("gender") == "unknown" or p.get("gender_confidence") == "low":
+                rel = p.get("sample_audio")
+                if rel:
+                    wav_path = (self.shared_dir / rel).resolve()
+                    if wav_path.is_file():
+                        ambiguous_audio.append((p["id"], wav_path))
+
+        progress("match_voice", 0.58, current=0, total=total, unit="speakers", phase="waiting_model")
+        selected = providers.volc_select_voices_from_profiles(
+            self.speaker_profiles, rich_candidates, target, self.config, cancel,
+            ambiguous_audio=ambiguous_audio[:providers._MAX_VOLC_VOICE_SAMPLES],
+        )
+        _write_checkpoint(checkpoint, signature, matches=selected)
+        progress("match_voice", 0.65, current=total, total=total, unit="speakers", reused=False, phase=None)
+        return (
+            {sid: entry["voice_id"] for sid, entry in selected.items()},
+            {sid: entry.get("reason", "") for sid, entry in selected.items()},
+            False,
+        )
 
     def _match_speakers(
         self, speakers: dict[str, list[dict]], candidates: dict[str, str], target: str, cancel: Event, progress: Progress,
@@ -879,7 +1639,10 @@ class Pipeline:
                          current=len(result), total=len(speakers), unit="speakers", reused=cached_assignment, phase=None)
         return result, reused
 
-    def _finish_lines(self, lines: list[_DubLine], cancel: Event) -> tuple[list[dict], list[media.DubClip]]:
+    def _finish_lines(
+        self, lines: list[_DubLine], cancel: Event,
+        fallback_ranges: list[dict], fallback_cues: list[dict],
+    ) -> tuple[list[dict], list[media.DubClip]]:
         assert self.dialogue is not None
         captions, clips = [], []
         for group in _overlap_groups(lines, lambda line: _cue_bounds(line.source)):
@@ -895,13 +1658,13 @@ class Pipeline:
                 previous = clips[-1][1] if clips else None
                 if isinstance(previous, media.OriginalDialogue) and start - previous.end_ms <= _ORIGINAL_DIALOGUE_PAUSE_MS:
                     clips[-1] = clips[-1][0], media.OriginalDialogue(self.dialogue, end)
-                    self.fallback_ranges[-1]["end_ms"] = end
+                    fallback_ranges[-1]["end_ms"] = end
                 else:
                     clips.append((start, media.OriginalDialogue(self.dialogue, end)))
-                    self.fallback_ranges.append({"start_ms": start, "end_ms": end})
+                    fallback_ranges.append({"start_ms": start, "end_ms": end})
                 for line in group:
                     caption = dict(line.source, text=line.full_text)
-                    self.fallback_cues.append(caption)
+                    fallback_cues.append(caption)
                     captions.append(caption)
                 continue
             for line, placement in zip(group, placements, strict=True):
@@ -934,8 +1697,13 @@ class Pipeline:
     def _synthesize(
         self, cues: list[dict], target: str, cancel: Event, progress: Progress, *,
         voices: dict[str, str] | None = None,
+        fallback_ranges: list[dict] | None = None,
+        fallback_cues: list[dict] | None = None,
+        stage_detail: dict | None = None,
     ) -> list[media.DubClip]:
         assert self.dialogue is not None
+        out_fallback_ranges = self.fallback_ranges if fallback_ranges is None else fallback_ranges
+        out_fallback_cues = self.fallback_cues if fallback_cues is None else fallback_cues
         service = self.options["tts_provider"]
         generate = providers.openai_tts if service == "openai" else volcengine.volc_tts
         config = self.config.copy()
@@ -945,55 +1713,208 @@ class Pipeline:
         translated_dub = not self.source_language or not same_language(self.source_language, target)
         translated = {cue["id"]: cue["text"] for cue in cues}
         synthesis_start = 0.65 if voices is not None else 0.56
-        progress("synthesize", synthesis_start, current=0, total=len(cues), unit="cues")
-        lines = []
-        for index, source in enumerate(self._timed_cues(cancel, translated_dub=translated_dub), 1):
+        timed_cues = self._timed_cues(cancel, translated_dub=translated_dub)
+        total = len(timed_cues)
+        progress("synthesize", synthesis_start, current=0, total=total, unit="cues")
+
+        def synth_one(source: dict) -> dict:
             check_cancel(cancel)
             start, end = _cue_bounds(source)
-            budget = source["available_ms"]
-            full_text = text = translated[source["id"]]
             style = media.voice_style(self.dialogue, start, end, source["text"], cancel)
             voice_config = dict(config, volc_voice=voices[source["id"]]) if voices is not None else config
-            pcm = media.trim_voice_edges(generate(text, target, style, voice_config, cancel))
-            rewrite_at = budget * (_DUB_REWRITE_THRESHOLD if translated_dub else 1.0)
-            if _spoken_ms(pcm) > rewrite_at and _brief_response(text):
-                short_style = dict(style, instructions=style.get("instructions", "") +
-                                   " Read this as one natural brief response, without drawing it out.")
-                short = media.trim_voice_edges(generate(text, target, short_style, voice_config, cancel))
+            full_text = translated[source["id"]]
+            pcm = media.trim_voice_edges(generate(full_text, target, style, voice_config, cancel))
+            initial_ms = _spoken_ms(pcm)
+            rewrite_at = source["available_ms"] * (_DUB_REWRITE_THRESHOLD if translated_dub else 1.0)
+            if initial_ms > rewrite_at and _brief_response(full_text):
+                short_style = dict(
+                    style,
+                    instructions=style.get("instructions", "") +
+                    " Read this as one natural brief response, without drawing it out.",
+                )
+                short = media.trim_voice_edges(generate(full_text, target, short_style, voice_config, cancel))
                 if len(short) < len(pcm):
-                    pcm, style = short, short_style
-            elif _spoken_ms(pcm) > rewrite_at and config[_TRANSLATION_KEYS[llm]]:
-                tried = {text.strip()}
-                attempt_text, attempt_ms = text, _spoken_ms(pcm)
-                for _ in range(2):
-                    request = dict(source, text=attempt_text, source_text=source["text"], shorten=True,
-                                   spoken_ms=attempt_ms)
-                    candidate = providers.translate([request], target, llm, config, cancel)[source["id"]]
-                    if candidate.strip() in tried:
-                        break
-                    tried.add(candidate.strip())
-                    take = media.trim_voice_edges(generate(candidate, target, style, voice_config, cancel))
-                    attempt_text, attempt_ms = candidate, _spoken_ms(take)
-                    if len(take) < len(pcm):
-                        pcm, text = take, candidate
-                    if _spoken_ms(pcm) <= rewrite_at:
-                        break
-            unadjusted = pcm
-            if translated_dub:
-                # Adjust this recording so its pitch contour is retained.
-                pcm = _dub_tempo(pcm, budget, cancel)
-            lines.append(_DubLine(source, full_text, text, pcm, unadjusted))
-            progress("synthesize", synthesis_start + (0.92 - synthesis_start) * index / len(cues),
-                     current=index, total=len(cues), unit="cues")
-        captions, clips = self._schedule_translation(lines, cancel) if translated_dub else self._finish_lines(lines, cancel)
+                    pcm = short
+                    style = short_style
+            return {
+                "source": source,
+                "style": style,
+                "voice_config": voice_config,
+                "voice_id": voice_config.get("volc_voice") if service == "volc" else voice_config.get("openai_voice"),
+                "full_text": full_text,
+                "text": full_text,
+                "pcm": pcm,
+                "initial_ms": initial_ms,
+                "shortened": False,
+            }
+
+        tts_workers = _MAX_TTS_WORKERS_VOLC if service == "volc" else _MAX_TTS_WORKERS_OPENAI
+        items: list[dict] = []
+        if total <= 2:
+            for index, source in enumerate(timed_cues, 1):
+                items.append(synth_one(source))
+                progress("synthesize", synthesis_start + (0.86 - synthesis_start) * index / max(1, total),
+                         current=index, total=total, unit="cues")
+        else:
+            with ThreadPoolExecutor(max_workers=min(tts_workers, total)) as pool:
+                futures = [pool.submit(synth_one, source) for source in timed_cues]
+                for index, future in enumerate(futures, 1):
+                    check_cancel(cancel)
+                    items.append(future.result())
+                    progress("synthesize", synthesis_start + (0.86 - synthesis_start) * index / total,
+                             current=index, total=total, unit="cues")
+
+        # Batch-shorten remaining overflowing cues (brief responses were handled locally above).
+        rewrite_states: dict[str, dict] = {}
+        for item in items:
+            source = item["source"]
+            budget = source["available_ms"]
+            rewrite_at = budget * (_DUB_REWRITE_THRESHOLD if translated_dub else 1.0)
+            if _spoken_ms(item["pcm"]) <= rewrite_at:
+                continue
+            if not _brief_response(item["text"]) and config[_TRANSLATION_KEYS[llm]]:
+                rewrite_states[source["id"]] = {
+                    "item": item,
+                    "rewrite_at": rewrite_at,
+                    "tried": {item["text"].strip()},
+                    "attempt_text": item["text"],
+                    "attempt_ms": _spoken_ms(item["pcm"]),
+                }
+
+        for _round in range(2):
+            pending = [
+                state for state in rewrite_states.values()
+                if _spoken_ms(state["item"]["pcm"]) > state["rewrite_at"]
+            ]
+            if not pending:
+                break
+            check_cancel(cancel)
+            requests = [
+                dict(
+                    state["item"]["source"],
+                    text=state["attempt_text"],
+                    source_text=state["item"]["source"]["text"],
+                    shorten=True,
+                    spoken_ms=state["attempt_ms"],
+                )
+                for state in pending
+            ]
+            batches = list(_translation_batches(requests, llm))
+            candidates_map: dict[str, str] = {}
+            try:
+                if len(batches) <= 1:
+                    for batch in batches:
+                        check_cancel(cancel)
+                        candidates_map.update(_translate_batch_resilient(batch, target, llm, config, cancel))
+                else:
+                    pool = ThreadPoolExecutor(max_workers=min(_MAX_TRANSLATE_WORKERS, len(batches)))
+                    try:
+                        futures = [pool.submit(_translate_batch_resilient, b, target, llm, config, cancel) for b in batches]
+                        for future in as_completed(futures):
+                            check_cancel(cancel)
+                            candidates_map.update(future.result())
+                        pool.shutdown(wait=True)
+                    except Exception:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        raise
+            except (RuntimeError, ValueError) as exc:
+                log.warning("Shorten rewrite skipped after translation error; using tempo/fallback: %s", exc)
+                break
+
+            to_resynth: list[tuple[dict, str]] = []
+            for state in pending:
+                cid = state["item"]["source"]["id"]
+                candidate = candidates_map[cid]
+                if candidate.strip() in state["tried"]:
+                    continue
+                state["tried"].add(candidate.strip())
+                to_resynth.append((state, candidate))
+            if not to_resynth:
+                break
+
+            def resynth_one(pair: tuple[dict, str]) -> tuple[dict, str, bytes]:
+                check_cancel(cancel)
+                state, cand = pair
+                item = state["item"]
+                take = media.trim_voice_edges(generate(cand, target, item["style"], item["voice_config"], cancel))
+                return state, cand, take
+
+            if len(to_resynth) <= 2:
+                outcomes = [resynth_one(pair) for pair in to_resynth]
+            else:
+                with ThreadPoolExecutor(max_workers=min(tts_workers, len(to_resynth))) as pool:
+                    outcomes = list(pool.map(resynth_one, to_resynth))
+            for state, cand, take in outcomes:
+                item = state["item"]
+                state["attempt_text"], state["attempt_ms"] = cand, _spoken_ms(take)
+                if len(take) < len(item["pcm"]):
+                    item["pcm"] = take
+                    item["text"] = cand
+                    item["shortened"] = True
+
+        lines: list[_DubLine] = []
+        cue_rows: list[dict] = []
+        tempo_adjusted_count = 0
+        shortened_count = 0
+        for item in items:
+            check_cancel(cancel)
+            source = item["source"]
+            budget = source["available_ms"]
+            unadjusted = item["pcm"]
+            pcm = _dub_tempo(unadjusted, budget, cancel) if translated_dub else unadjusted
+            unadjusted_ms = _spoken_ms(unadjusted)
+            final_ms = _spoken_ms(pcm)
+            tempo = round(unadjusted_ms / max(1, final_ms), 2) if final_ms < unadjusted_ms else 1.0
+            if tempo > 1.01:
+                tempo_adjusted_count += 1
+            if item["shortened"]:
+                shortened_count += 1
+            lines.append(_DubLine(source, item["full_text"], item["text"], pcm, unadjusted))
+            cue_rows.append({
+                "id": source["id"],
+                "speaker": self.speaker_key_map.get(source.get("speaker", ""), source.get("speaker", "")),
+                "voice_id": item["voice_id"],
+                "text": item["text"],
+                "budget_ms": budget,
+                "initial_spoken_ms": item["initial_ms"],
+                "final_spoken_ms": final_ms,
+                "tempo": tempo,
+                "shortened": item["shortened"],
+            })
+
+        progress("synthesize", 0.92, current=total, total=total, unit="cues")
+        if translated_dub:
+            captions, clips = self._schedule_translation(lines, cancel)
+        else:
+            captions, clips = self._finish_lines(lines, cancel, out_fallback_ranges, out_fallback_cues)
         cues[:] = captions
+        fallback_ids = {c["id"] for c in out_fallback_cues}
+        for row in cue_rows:
+            row["fallback"] = row["id"] in fallback_ids
+        if stage_detail is not None:
+            stage_detail.update({
+                "language": target,
+                "provider": service,
+                "model": config.get("volc_tts_model") if service == "volc" else config.get("openai_tts_model"),
+                "cue_count": len(cue_rows),
+                "shortened_count": shortened_count,
+                "tempo_adjusted_count": tempo_adjusted_count,
+                "fallback_count": len(fallback_ids),
+                "cues": cue_rows,
+            })
         return clips
 
-    def _interpret(self, target: str, cancel: Event, progress: Progress) -> tuple[list[dict], list[media.DubClip]]:
+    def _interpret(
+        self, target: str, cancel: Event, progress: Progress, *,
+        fallback_ranges: list[dict] | None = None,
+        fallback_cues: list[dict] | None = None,
+        stage_detail: dict | None = None,
+    ) -> tuple[list[dict], list[media.DubClip]]:
         chat_audio = self.config["openai_interpret_protocol"] == "chat_audio"
         groups = list(_overlap_groups(self._timed_cues(cancel, translated_dub=True), _cue_bounds))
-        clip = self.work / "interpret.wav"
+        clip = self.work / f"interpret-{target}.wav"
         lines = []
+        segments_detail = []
         progress("interpret", 0.40, current=0, total=len(groups), unit="segments")
         for index, group in enumerate(groups, 1):
             check_cancel(cancel)
@@ -1018,10 +1939,26 @@ class Pipeline:
                 if len(candidate) < len(pcm):
                     pcm, text = candidate, compact_text
             source = dict(group[0], end_ms=end)
-            lines.append(_DubLine(source, full_text, text, _dub_tempo(pcm, budget, cancel), pcm))
+            final_pcm = _dub_tempo(pcm, budget, cancel)
+            lines.append(_DubLine(source, full_text, text, final_pcm, pcm))
+            segments_detail.append({
+                "index": index,
+                "start_ms": start,
+                "end_ms": end,
+                "budget_ms": budget,
+                "spoken_ms": _spoken_ms(final_pcm),
+                "text": text,
+            })
             progress("interpret", 0.40 + 0.52 * index / len(groups),
                      current=index, total=len(groups), unit="segments")
         captions, clips = self._schedule_translation(lines, cancel, estimated=True)
+        if stage_detail is not None:
+            stage_detail.update({
+                "language": target,
+                "protocol": self.config.get("openai_interpret_protocol"),
+                "segment_count": len(segments_detail),
+                "segments": segments_detail,
+            })
         return order_cues(captions), clips
 
     def _interpreted_audio(

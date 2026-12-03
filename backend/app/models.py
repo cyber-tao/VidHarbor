@@ -125,6 +125,25 @@ class DownloadTask(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class LocalizationBatch(Base):
+    __tablename__ = "localization_batches"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    video_id: Mapped[int] = mapped_column(ForeignKey("videos.id", ondelete="CASCADE"), index=True)
+    options: Mapped[str] = mapped_column(Text, default="{}")
+    # pending | running | completed | partial_failed | failed | canceled | deleted
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    # pending | source | separate | recognize | identify_speakers | completed | failed | canceled
+    shared_stage: Mapped[str] = mapped_column(String(32), default="pending")
+    shared_progress: Mapped[float] = mapped_column(Float, default=0)
+    shared_activity: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    source_language: Mapped[str] = mapped_column(String(32), default="")
+    source_subtitle: Mapped[bool] = mapped_column(default=False)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class LocalizationTask(Base):
     __tablename__ = "localization_tasks"
     __table_args__ = (UniqueConstraint("batch_id", "language", name="uq_localization_batch_language"),)

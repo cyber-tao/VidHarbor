@@ -287,3 +287,20 @@ def test_duplicate_model_voice_is_reassigned_without_switching_speakers(monkeypa
     choices = pipeline._match_volc_voices("zh", Event(), lambda *args, **kwargs: None)
     assert choices == {"1": "voice-a", "2": "voice-b", "3": "voice-b"}
     assert calls == [{"voice-a", "voice-b"}, {"voice-b"}]
+
+
+def test_extract_video_frame_and_build_frame_strip(tmp_path):
+    import subprocess
+
+    video = tmp_path / "sample.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video),
+    ], check=True)
+    frame = tmp_path / "frame.jpg"
+    media.extract_video_frame(video, 500, frame, Event())
+    raw_frame = frame.read_bytes()
+    assert raw_frame.startswith(b"\xff\xd8\xff")
+    strip = media.build_frame_strip(video, [300, 1400], Event())
+    assert strip.startswith(b"\xff\xd8\xff") and len(strip) > 500

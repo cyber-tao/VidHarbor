@@ -6,7 +6,6 @@ import { api } from '../api.js'
 import { fmtCount, fmtDateTime, fmtDuration, fmtSize, fmtDate, languageLabel } from '../format.js'
 import { t } from '../i18n.js'
 import { useEvents } from '../stores.js'
-import LocalizationPanel from '../components/LocalizationPanel.vue'
 import PlatformTag from '../components/PlatformTag.vue'
 
 const route = useRoute()
@@ -98,6 +97,22 @@ watch(() => events.latestLocalization, task => { if (task) mergeTask(task) })
 watch(() => events.connected, connected => { if (connected) refreshLocalizations() })
 
 const versions = computed(() => localizations.value.filter(task => task.mp4_url))
+const groupedBatches = computed(() => {
+  const byBatch = new Map()
+  for (const task of localizations.value) {
+    if (!byBatch.has(task.batch_id)) {
+      byBatch.set(task.batch_id, {
+        id: task.batch_id,
+        mode: task.mode,
+        interpret_provider: task.interpret_provider,
+        created_at: task.created_at,
+        tasks: [],
+      })
+    }
+    byBatch.get(task.batch_id).tasks.push(task)
+  }
+  return Array.from(byBatch.values())
+})
 const activeDub = computed(() => versions.value.find(task => String(task.id) === activeVersion.value))
 const playerSrc = computed(() => activeDub.value?.mp4_url || '/api/videos/' + video.value?.id + '/file')
 const subList = computed(() => {
@@ -323,8 +338,50 @@ const codecLabel = computed(() => {
             <div class="mb-2 text-xs font-medium text-zinc-400">{{ t('videoDetail.description') }}</div>
             <div class="max-h-64 overflow-y-auto whitespace-pre-wrap text-[13px] leading-6 text-zinc-300">{{ video.description }}</div>
           </div>
-          <LocalizationPanel :key="video.id" :video="video" :tasks="localizations" :live="events.connected"
-            @update-task="mergeTask" @delete-result="removeTask" @preview-result="previewLocalization" />
+
+          <!-- Compact Localization Summary Card linking to top-level Workbench -->
+          <section class="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h2 class="text-sm font-medium text-zinc-200">{{ t('localization.summaryCard.title') }}</h2>
+              <div class="flex flex-wrap items-center gap-2">
+                <router-link :to="`/localizations?video=${video.id}`"
+                  class="rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-400">
+                  {{ t('localization.summaryCard.createNew') }}
+                </router-link>
+                <router-link to="/localizations"
+                  class="rounded-lg border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-500">
+                  {{ t('localization.summaryCard.goWorkbench') }}
+                </router-link>
+              </div>
+            </div>
+            <p v-if="!groupedBatches.length" class="text-xs text-zinc-400">
+              {{ t('localization.summaryCard.noBatches') }}
+            </p>
+            <div v-else class="space-y-2">
+              <div v-for="batch in groupedBatches" :key="batch.id"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/50 px-3 py-2 text-xs">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-medium text-zinc-300">
+                    {{ batch.mode === 'interpret' && batch.interpret_provider === 'volc' ? t('localization.volcStyle') : t(`localization.modes.${batch.mode}`) }}
+                  </span>
+                  <span v-for="task in batch.tasks" :key="task.id"
+                    class="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300">
+                    <span class="h-1.5 w-1.5 rounded-full"
+                      :class="task.status === 'completed' ? 'bg-emerald-400' : task.status === 'failed' ? 'bg-red-400' : 'bg-indigo-400'">
+                    </span>
+                    {{ languageLabel(task.language) }}
+                    <button v-if="task.mp4_url" type="button" @click="previewLocalization(task)"
+                      class="ml-1 text-indigo-400 hover:underline">
+                      ▶
+                    </button>
+                  </span>
+                </div>
+                <router-link :to="`/localizations/${batch.id}`" class="text-indigo-400 hover:underline">
+                  {{ t('localization.summaryCard.openBatch') }}
+                </router-link>
+              </div>
+            </div>
+          </section>
         </div>
 
         <!-- Metadata & Subtitles -->

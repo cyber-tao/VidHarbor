@@ -24,6 +24,8 @@ const localizationDefaults = {
   openai_chat_audio_model: 'gpt-audio-1.5',
   volc_llm_model: 'ark-code-latest', volc_llm_protocol: 'chat_completions', volc_llm_temperature: null,
   volc_voice_match_model: 'doubao-seed-2.1-lite',
+  volc_vision_model: 'doubao-seed-2.1-lite',
+  enable_visual_speaker_analysis: true,
   volc_asr_model: 'doubao-seed-asr-2.0', volc_asr_punctuation: true,
   volc_asr_normalize_numbers: true, volc_asr_smooth: false,
   volc_tts_model: 'doubao-seed-tts-2.0', volc_voice: '',

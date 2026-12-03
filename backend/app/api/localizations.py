@@ -1,4 +1,4 @@
-"""Create and play localizations of a video already in the library."""
+"""Create, inspect, and play localizations across the library and per video."""
 from __future__ import annotations
 
 import json
@@ -10,28 +10,55 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from starlette.types import Receive, Scope, Send
 
 from ..config import get_settings
-from ..db import get_sessionmaker
+from ..db import _aggregate_batch_status, get_sessionmaker
 from ..localization import media, providers, volcengine
 from ..localization.pipeline import embedded_subtitles, safe_media_path, validate_services
 from ..localization.timeline import LANGUAGES, language_tag
 from ..localization.worker import (
-    ACTIVE, artifact_dir, finish_activity, mutation_lock, publish, register_artifact_reader, release_artifact_reader,
-    remove_result, task_snapshot,
+    ACTIVE,
+    _work_dir,
+    artifact_dir,
+    batch_snapshot,
+    finish_activity,
+    mutation_lock,
+    publish,
+    publish_batch,
+    register_artifact_reader,
+    release_artifact_reader,
+    remove_batch_results,
+    remove_result,
+    shared_artifact_dir,
+    task_snapshot,
 )
-from ..models import LocalizationTask, Video
+from ..models import LocalizationBatch, LocalizationTask, Video
 
 router = APIRouter(prefix="/api/videos/{video_id}/localizations")
+global_router = APIRouter(prefix="/api/localizations")
+
 _LANGUAGE = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$")
+_BATCH_ID = re.compile(r"^[a-f0-9]{32}$")
+_SHARED_STAGES = frozenset({"source", "separate", "recognize", "identify_speakers"})
+_LANGUAGE_STAGES = frozenset({"translate", "match_voice", "synthesize", "interpret", "mix", "export"})
+_SHARED_ASSET = re.compile(
+    r"^(dialogue\.m4a|background\.m4a|source\.srt|source\.vtt|speakers/[a-zA-Z0-9_-]+\.(wav|m4a|jpg))$"
+)
 _MEDIA_TYPES = {
     "dub.mp4": "video/mp4",
     "subtitles.srt": "application/x-subrip",
     "subtitles.vtt": "text/vtt; charset=utf-8",
     "source.srt": "application/x-subrip",
     "source.vtt": "text/vtt; charset=utf-8",
+}
+_SHARED_MEDIA_TYPES = {
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+    ".jpg": "image/jpeg",
+    ".srt": "application/x-subrip",
+    ".vtt": "text/vtt; charset=utf-8",
 }
 LocalizationProvider = Literal["openai", "volc"]
 
@@ -50,6 +77,11 @@ class LocalizeRequest(BaseModel):
     tts_provider: LocalizationProvider | None = None
     interpret_provider: LocalizationProvider | None = None
     clone_authorized: bool = False
+    visual_speaker_analysis: bool | None = None
+
+
+class GlobalLocalizeRequest(LocalizeRequest):
+    video_id: int = Field(gt=0)
 
 
 class LocalizationRetry(BaseModel):
@@ -85,6 +117,15 @@ def _task(session, video_id: int, task_id: int) -> LocalizationTask:
     return task
 
 
+def _batch(session, batch_id: str) -> LocalizationBatch:
+    if not _BATCH_ID.fullmatch(batch_id):
+        raise HTTPException(404, "Localization batch not found.")
+    batch = session.get(LocalizationBatch, batch_id)
+    if batch is None or batch.status == "deleted":
+        raise HTTPException(404, "Localization batch not found.")
+    return batch
+
+
 def _verify_options(video: Video, options: dict, languages: list[str]) -> None:
     settings = get_settings()
     try:
@@ -110,6 +151,90 @@ def _ensure_idle(session, video_id: int) -> None:
 def _default_interpret_provider(stages: dict[str, LocalizationProvider]) -> LocalizationProvider:
     return "volc" if all(provider == "volc" for provider in stages.values()) else "openai"
 
+
+def _resolve_and_create_batch(
+    session, video_id: int, body: LocalizeRequest,
+) -> tuple[dict, list[dict]]:
+    languages = list(dict.fromkeys(language_tag(tag) for tag in body.target_languages))
+    source = language_tag(body.source_language)
+    if any(not _LANGUAGE.fullmatch(tag) for tag in languages) or (
+        source != "auto" and not _LANGUAGE.fullmatch(source)
+    ):
+        raise HTTPException(422, "Use valid language tags.")
+    cfg = get_settings().localization
+    defaults = cfg.provider_defaults
+    requested = {"llm": body.llm_provider, "asr": body.asr_provider, "tts": body.tts_provider}
+    if body.mode == "interpret" and body.interpret_provider == "volc":
+        if "openai" in requested.values():
+            raise HTTPException(422, "Volcengine speech translation requires Agent Plan for all three stages.")
+        stages = dict.fromkeys(requested, "volc")
+    else:
+        stages = {stage: provider or defaults[stage] for stage, provider in requested.items()}
+    interpret_provider = "openai"
+    if body.mode == "interpret":
+        interpret_provider = body.interpret_provider or _default_interpret_provider(stages)
+    options = body.model_dump(exclude={"target_languages", "video_id"})
+    if options.get("visual_speaker_analysis") is None:
+        options.pop("visual_speaker_analysis", None)
+    options.update(
+        source_language=source,
+        llm_provider=stages["llm"],
+        asr_provider=stages["asr"],
+        tts_provider=stages["tts"],
+        interpret_provider=interpret_provider,
+    )
+    if body.mode == "interpret" and any(tag.split("-")[0] == source.split("-")[0] for tag in languages):
+        raise HTTPException(422, "Select a different language for speech translation.")
+
+    video = _video(session, video_id)
+    _ensure_idle(session, video_id)
+    _verify_options(video, options, languages)
+    batch_id = uuid.uuid4().hex
+    serialized = json.dumps(options)
+    batch = LocalizationBatch(
+        id=batch_id,
+        video_id=video_id,
+        options=serialized,
+        status="pending",
+        shared_stage="pending",
+    )
+    tasks = [
+        LocalizationTask(video_id=video_id, batch_id=batch_id, language=lang, options=serialized)
+        for lang in languages
+    ]
+    session.add(batch)
+    session.add_all(tasks)
+    session.commit()
+    for task in tasks:
+        publish(task)
+    publish_batch(session, batch_id)
+    return batch_snapshot(get_settings(), batch, tasks, video), [task_snapshot(task) for task in tasks]
+
+
+def _read_json_file(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _attach_shared_urls(batch_id: str, speakers: list[dict]) -> list[dict]:
+    base = f"/api/localizations/{batch_id}/shared"
+    enriched = []
+    for sp in speakers:
+        row = dict(sp)
+        if audio_rel := row.get("sample_audio"):
+            row["sample_audio_url"] = f"{base}/{audio_rel}"
+        if frames := row.get("sample_frames"):
+            row["sample_frame_urls"] = [f"{base}/{rel}" for rel in frames]
+        else:
+            row["sample_frame_urls"] = []
+        enriched.append(row)
+    return enriched
+
+
+# -------------------- Per-video routes (backward compatible) --------------------
 
 @router.get("")
 def localizations(video_id: int):
@@ -141,6 +266,7 @@ def localization_source(video_id: int):
     return {
         "audio_tracks": audios, "subtitle_streams": subtitles, "languages": list(LANGUAGES),
         "defaults": {**defaults, "interpret": _default_interpret_provider(defaults)},
+        "visual_speaker_analysis": cfg.enable_visual_speaker_analysis,
         "configured": {
             "openai": bool(cfg.openai_api_key), "volc": bool(cfg.volc_plan_api_key),
             "openai_custom_voice": cfg.openai_voice.startswith("voice_"),
@@ -156,51 +282,10 @@ def localization_source(video_id: int):
 
 @router.post("", status_code=202)
 def create_localization(video_id: int, body: LocalizeRequest, request: Request):
-    languages = list(dict.fromkeys(language_tag(tag) for tag in body.target_languages))
-    source = language_tag(body.source_language)
-    if any(not _LANGUAGE.fullmatch(tag) for tag in languages) or (
-        source != "auto" and not _LANGUAGE.fullmatch(source)
-    ):
-        raise HTTPException(422, "Use valid language tags.")
-    cfg = get_settings().localization
-    defaults = cfg.provider_defaults
-    requested = {"llm": body.llm_provider, "asr": body.asr_provider, "tts": body.tts_provider}
-    if body.mode == "interpret" and body.interpret_provider == "volc":
-        if "openai" in requested.values():
-            raise HTTPException(422, "Volcengine speech translation requires Agent Plan for all three stages.")
-        stages = dict.fromkeys(requested, "volc")
-    else:
-        stages = {stage: provider or defaults[stage] for stage, provider in requested.items()}
-    interpret_provider = "openai"
-    if body.mode == "interpret":
-        interpret_provider = body.interpret_provider or _default_interpret_provider(stages)
-    options = body.model_dump(exclude={"target_languages"})
-    options.update(
-        source_language=source,
-        llm_provider=stages["llm"],
-        asr_provider=stages["asr"],
-        tts_provider=stages["tts"],
-        interpret_provider=interpret_provider,
-    )
-    if body.mode == "interpret" and any(tag.split("-")[0] == source.split("-")[0] for tag in languages):
-        raise HTTPException(422, "Select a different language for speech translation.")
     with mutation_lock, get_sessionmaker()() as session:
-        video = _video(session, video_id)
-        _ensure_idle(session, video_id)
-        _verify_options(video, options, languages)
-        batch = uuid.uuid4().hex
-        serialized = json.dumps(options)
-        tasks = [
-            LocalizationTask(video_id=video_id, batch_id=batch, language=lang, options=serialized)
-            for lang in languages
-        ]
-        session.add_all(tasks)
-        session.commit()
-        for task in tasks:
-            publish(task)
-        snapshots = [task_snapshot(task) for task in tasks]
+        batch_snap, snapshots = _resolve_and_create_batch(session, video_id, body)
     request.app.state.localization_worker.wake()
-    return {"tasks": snapshots}
+    return {"batch": batch_snap, "tasks": snapshots}
 
 
 @router.delete("/{task_id}", status_code=202)
@@ -210,8 +295,27 @@ def cancel_localization(video_id: int, task_id: int, request: Request):
         if task.status == "pending":
             finish_activity(task)
             task.status = task.stage = "canceled"
+            remaining_active = session.scalar(
+                select(LocalizationTask.id)
+                .where(
+                    LocalizationTask.batch_id == task.batch_id,
+                    LocalizationTask.id != task.id,
+                    LocalizationTask.status.in_(ACTIVE),
+                )
+                .limit(1)
+            )
+            if remaining_active is None:
+                request.app.state.localization_worker.cancel_batch(task.batch_id)
+                if batch := session.get(LocalizationBatch, task.batch_id):
+                    tasks_all = session.scalars(
+                        select(LocalizationTask).where(LocalizationTask.batch_id == task.batch_id)
+                    ).all()
+                    batch.status = _aggregate_batch_status([t.status for t in tasks_all])
+                    if batch.shared_stage in ("pending", "source", "separate", "recognize", "identify_speakers"):
+                        batch.shared_stage = "canceled"
             session.commit()
             publish(task)
+            publish_batch(session, task.batch_id)
         elif task.status == "running":
             request.app.state.localization_worker.cancel(task.id)
         else:
@@ -239,8 +343,17 @@ def retry_localization(video_id: int, task_id: int, request: Request, body: Loca
         task.progress = 0
         task.error = ""
         task.activity = {}
+        if batch := session.get(LocalizationBatch, task.batch_id):
+            batch.status = "pending"
+            batch.options = task.options
+            if batch.shared_stage != "completed":
+                batch.shared_stage = "pending"
+                batch.shared_progress = 0
+                batch.shared_activity = {}
+                batch.error = ""
         session.commit()
         publish(task)
+        publish_batch(session, task.batch_id)
         snapshot = task_snapshot(task)
     request.app.state.localization_worker.wake()
     return {"task": snapshot}
@@ -273,3 +386,276 @@ def localization_artifact(video_id: int, task_id: int, filename: str, download: 
             raise HTTPException(404, "Artifact not found.")
         name = f"{video_id}-{task.language}-{filename}" if download else None
         return _ArtifactResponse(task.id, path, media_type=_MEDIA_TYPES[filename], filename=name)
+
+
+# -------------------- First-level Global Localization API --------------------
+
+@global_router.get("")
+def list_localizations(
+    status: str = "", video_id: int | None = None, q: str = "",
+    page: int = 1, page_size: int = 30,
+):
+    settings = get_settings()
+    page = max(1, page)
+    page_size = min(max(1, page_size), 100)
+    with get_sessionmaker()() as session:
+        filters = [LocalizationBatch.status != "deleted"]
+        if video_id is not None:
+            filters.append(LocalizationBatch.video_id == video_id)
+        if status == "active":
+            filters.append(LocalizationBatch.status.in_(ACTIVE))
+        elif status == "failed":
+            filters.append(LocalizationBatch.status.in_(("failed", "partial_failed")))
+        elif status:
+            filters.append(LocalizationBatch.status == status)
+
+        query = select(LocalizationBatch).join(Video, Video.id == LocalizationBatch.video_id).filter(*filters)
+        count_q = select(func.count(LocalizationBatch.id)).join(Video, Video.id == LocalizationBatch.video_id).filter(*filters)
+        if q.strip():
+            like = f"%{q.strip()}%"
+            query = query.filter(Video.title.like(like))
+            count_q = count_q.filter(Video.title.like(like))
+
+        total = session.scalar(count_q) or 0
+        active_count = session.scalar(
+            select(func.count(LocalizationBatch.id)).where(LocalizationBatch.status.in_(ACTIVE))
+        ) or 0
+        batches = session.scalars(
+            query.order_by(LocalizationBatch.created_at.desc(), LocalizationBatch.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+
+        batch_ids = [b.id for b in batches]
+        video_ids = list({b.video_id for b in batches})
+        tasks_by_batch: dict[str, list[LocalizationTask]] = {}
+        if batch_ids:
+            for t in session.scalars(
+                select(LocalizationTask)
+                .where(LocalizationTask.batch_id.in_(batch_ids), LocalizationTask.status != "deleted")
+                .order_by(LocalizationTask.id)
+            ).all():
+                tasks_by_batch.setdefault(t.batch_id, []).append(t)
+        videos_by_id = (
+            {v.id: v for v in session.scalars(select(Video).where(Video.id.in_(video_ids))).all()}
+            if video_ids
+            else {}
+        )
+        return {
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "active_count": active_count,
+            "batches": [
+                batch_snapshot(settings, b, tasks_by_batch.get(b.id, []), videos_by_id.get(b.video_id))
+                for b in batches
+            ],
+        }
+
+
+@global_router.post("", status_code=202)
+def create_global_localization(body: GlobalLocalizeRequest, request: Request):
+    with mutation_lock, get_sessionmaker()() as session:
+        batch_snap, snapshots = _resolve_and_create_batch(session, body.video_id, body)
+    request.app.state.localization_worker.wake()
+    return {"batch": batch_snap, "tasks": snapshots}
+
+
+@global_router.get("/{batch_id}")
+def get_localization_batch(batch_id: str):
+    settings = get_settings()
+    with get_sessionmaker()() as session:
+        batch = _batch(session, batch_id)
+        tasks = session.scalars(
+            select(LocalizationTask)
+            .where(LocalizationTask.batch_id == batch_id, LocalizationTask.status != "deleted")
+            .order_by(LocalizationTask.id)
+        ).all()
+        video = session.get(Video, batch.video_id)
+        return {"batch": batch_snapshot(settings, batch, tasks, video)}
+
+
+@global_router.delete("/{batch_id}")
+def delete_or_cancel_localization_batch(batch_id: str, request: Request):
+    from fastapi.responses import JSONResponse
+
+    settings = get_settings()
+    with mutation_lock, get_sessionmaker()() as session:
+        batch = _batch(session, batch_id)
+        tasks = session.scalars(
+            select(LocalizationTask)
+            .where(LocalizationTask.batch_id == batch_id, LocalizationTask.status != "deleted")
+            .order_by(LocalizationTask.id)
+        ).all()
+        if batch.status in ACTIVE or any(t.status in ACTIVE for t in tasks):
+            request.app.state.localization_worker.cancel_batch(batch_id)
+            if batch.status == "pending":
+                batch.status = "canceled"
+                batch.shared_stage = "canceled"
+                for t in tasks:
+                    if t.status == "pending":
+                        finish_activity(t)
+                        t.status = t.stage = "canceled"
+                session.commit()
+                for t in tasks:
+                    publish(t)
+                publish_batch(session, batch_id)
+            return JSONResponse({"canceled": True}, status_code=202)
+        try:
+            _, cleanup_pending = remove_batch_results(settings, session, batch)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"deleted": True, **({"cleanup_pending": True} if cleanup_pending else {})}
+
+
+@global_router.post("/{batch_id}/retry", status_code=202)
+def retry_localization_batch(batch_id: str, request: Request):
+    settings = get_settings()
+    with mutation_lock, get_sessionmaker()() as session:
+        batch = _batch(session, batch_id)
+        _ensure_idle(session, batch.video_id)
+        tasks = session.scalars(
+            select(LocalizationTask)
+            .where(LocalizationTask.batch_id == batch_id, LocalizationTask.status != "deleted")
+            .order_by(LocalizationTask.id)
+        ).all()
+        retryable = [t for t in tasks if t.status in ("failed", "canceled")]
+        if not retryable:
+            raise HTTPException(409, "No failed or canceled languages in this batch.")
+        video = _video(session, batch.video_id)
+        for task in retryable:
+            options = json.loads(task.options)
+            _verify_options(video, options, [task.language])
+            task.status = task.stage = "pending"
+            task.progress = 0
+            task.error = ""
+            task.activity = {}
+        batch.status = "pending"
+        if batch.shared_stage != "completed":
+            batch.shared_stage = "pending"
+            batch.shared_progress = 0
+            batch.shared_activity = {}
+            batch.error = ""
+        session.commit()
+        for task in retryable:
+            publish(task)
+        publish_batch(session, batch_id)
+        snap = batch_snapshot(settings, batch, tasks, video)
+    request.app.state.localization_worker.wake()
+    return {"batch": snap}
+
+
+@global_router.get("/{batch_id}/stages/{stage}")
+def get_shared_stage_detail(batch_id: str, stage: str):
+    if stage not in _SHARED_STAGES:
+        raise HTTPException(404, "Unknown shared stage.")
+    settings = get_settings()
+    with get_sessionmaker()() as session:
+        batch = _batch(session, batch_id)
+        snap = batch_snapshot(settings, batch, [], None)
+        shared_dir = shared_artifact_dir(settings, batch.video_id, batch.id)
+        detail = _read_json_file(shared_dir / f"{stage}.json")
+
+    base = f"/api/localizations/{batch_id}/shared"
+    step = snap["shared_steps"].get(stage, {})
+    payload: dict = {
+        "batch_id": batch_id,
+        "scope": "shared",
+        "stage": stage,
+        "available": detail is not None,
+        "step": step,
+        "batch_status": snap["status"],
+        "shared_stage": snap["shared_stage"],
+        "error": snap["error"] if snap["shared_failed_stage"] == stage else "",
+        "data": detail or {},
+    }
+    if detail:
+        data = dict(detail)
+        if stage == "separate":
+            if dp := data.get("dialogue_preview"):
+                data["dialogue_preview_url"] = f"{base}/{dp}"
+            if bp := data.get("background_preview"):
+                data["background_preview_url"] = f"{base}/{bp}"
+        elif stage == "recognize":
+            if data.get("source_srt"):
+                data["source_srt_url"] = f"{base}/{data['source_srt']}"
+            if data.get("source_vtt"):
+                data["source_vtt_url"] = f"{base}/{data['source_vtt']}"
+        elif stage == "identify_speakers" and isinstance(data.get("speakers"), list):
+            data["speakers"] = _attach_shared_urls(batch_id, data["speakers"])
+        payload["data"] = data
+    elif stage == "identify_speakers" and snap["speakers"]:
+        payload["data"] = {
+            "speakers": _attach_shared_urls(batch_id, snap["speakers"]),
+            **(snap["speaker_detection"] or {}),
+        }
+        payload["available"] = True
+    return payload
+
+
+@global_router.get("/{batch_id}/languages/{task_id}/stages/{stage}")
+def get_language_stage_detail(batch_id: str, task_id: int, stage: str):
+    if stage not in _LANGUAGE_STAGES:
+        raise HTTPException(404, "Unknown language stage.")
+    settings = get_settings()
+    with get_sessionmaker()() as session:
+        batch = _batch(session, batch_id)
+        task = session.get(LocalizationTask, task_id)
+        if task is None or task.batch_id != batch_id or task.status == "deleted":
+            raise HTTPException(404, "Localization task not found.")
+        snap = task_snapshot(task)
+        detail = _read_json_file(artifact_dir(settings, task) / f"stage_{stage}.json")
+        if detail is None:
+            detail = _read_json_file(_work_dir(settings, batch_id) / f"output-{task.id}" / f"stage_{stage}.json")
+
+    step = snap["steps"].get(stage, {})
+    payload: dict = {
+        "batch_id": batch_id,
+        "task_id": task_id,
+        "language": snap["language"],
+        "scope": "language",
+        "stage": stage,
+        "available": detail is not None,
+        "step": step,
+        "task_status": snap["status"],
+        "task_stage": snap["stage"],
+        "error": snap["error"] if snap["failed_stage"] == stage else "",
+        "data": detail or {},
+    }
+    if detail:
+        data = dict(detail)
+        if stage == "match_voice" and isinstance(data.get("speakers"), list):
+            data["speakers"] = _attach_shared_urls(batch_id, data["speakers"])
+        elif stage == "export":
+            base = f"/api/videos/{snap['video_id']}/localizations/{task_id}"
+            files = []
+            for f in data.get("files", []):
+                name = f.get("name")
+                files.append({**f, "url": f"{base}/{name}?download=true"} if name in _MEDIA_TYPES else f)
+            data["files"] = files
+            data["mp4_url"] = snap["mp4_url"]
+            data["srt_url"] = snap["srt_url"]
+            data["vtt_url"] = snap["vtt_url"]
+        payload["data"] = data
+    elif stage == "match_voice" and snap["speakers"]:
+        payload["data"] = {
+            "speakers": _attach_shared_urls(batch_id, snap["speakers"]),
+            "speaker_detection": snap["speaker_detection"],
+        }
+        payload["available"] = True
+    return payload
+
+
+@global_router.get("/{batch_id}/shared/{asset_path:path}")
+def localization_shared_asset(batch_id: str, asset_path: str):
+    if not _SHARED_ASSET.fullmatch(asset_path):
+        raise HTTPException(404, "Shared asset not found.")
+    settings = get_settings()
+    with get_sessionmaker()() as session:
+        batch = _batch(session, batch_id)
+        shared_dir = shared_artifact_dir(settings, batch.video_id, batch.id).resolve()
+        target = (shared_dir / asset_path).resolve()
+    if not target.is_relative_to(shared_dir) or not target.is_file():
+        raise HTTPException(404, "Shared asset not found.")
+    media_type = _SHARED_MEDIA_TYPES.get(target.suffix.lower(), "application/octet-stream")
+    return FileResponse(target, media_type=media_type)

@@ -234,3 +234,76 @@ def test_work_cleanup_never_traverses_symlinked_batch_directories(settings, tmp_
         pytest.skip("Creating a directory symlink requires Windows developer mode or elevation")
     worker._prune_work(settings)
     assert outside.is_file()
+
+
+def test_localization_batch_backfill_migration_is_idempotent(settings):
+    from sqlalchemy import select
+    from app.models import LocalizationBatch
+
+    batch_id, _ = _make_batch("en", "ja", status="completed")
+    with get_sessionmaker()() as session:
+        existing = session.get(LocalizationBatch, batch_id)
+        if existing:
+            session.delete(existing)
+            session.commit()
+    with get_sessionmaker()() as session:
+        assert session.get(LocalizationBatch, batch_id) is None
+
+    db.init_db()
+    db.init_db()
+    with get_sessionmaker()() as session:
+        rows = session.scalars(select(LocalizationBatch).where(LocalizationBatch.id == batch_id)).all()
+        assert len(rows) == 1
+        assert rows[0].status == "completed" and rows[0].shared_stage == "completed"
+
+
+def test_worker_runs_shared_preprocessing_once_for_multiple_languages(settings, monkeypatch):
+    from app.localization.pipeline import LanguageRunResult
+    from app.models import LocalizationBatch
+
+    batch_id, tasks = _make_batch("fr", "ja")
+    with get_sessionmaker()() as session:
+        session.add(LocalizationBatch(
+            id=batch_id, video_id=tasks[0].video_id, options=tasks[0].options, status="pending", shared_stage="pending",
+        ))
+        session.commit()
+
+    calls = {"shared": 0, "langs": []}
+
+    class SharedOncePipeline:
+        config = {}
+        source_language = "en"
+        recognized = True
+        speaker_profiles = []
+
+        @staticmethod
+        def has_valid_checkpoint():
+            return True
+
+        def prepare_shared(self, cancel, progress):
+            calls["shared"] += 1
+            progress("source", 0.06)
+            progress("recognize", 0.36)
+
+        def run_language(self, language, output, cancel, progress):
+            calls["langs"].append(language)
+            output.mkdir(parents=True, exist_ok=True)
+            (output / "subtitles.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
+            (output / "subtitles.vtt").write_text("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhi\n", encoding="utf-8")
+            return LanguageRunResult(
+                direct=False,
+                fallback_ranges=[],
+                fallback_cues=[],
+                speakers=[],
+                speaker_detection=None,
+            )
+
+    localization = worker.LocalizationWorker()
+    monkeypatch.setattr(localization, "_pipeline", lambda *_: SharedOncePipeline())
+    localization._run_batch(batch_id)
+    assert calls["shared"] == 1
+    assert set(calls["langs"]) == {"fr", "ja"}
+    with get_sessionmaker()() as session:
+        b = session.get(LocalizationBatch, batch_id)
+        assert b.status == "completed" and b.shared_stage == "completed"
+    assert all(_status(t) == "completed" for t in tasks)

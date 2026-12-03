@@ -8,10 +8,12 @@ from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
+from ..config import get_settings
 from ..db import get_sessionmaker
 from ..downloader.engine import task_snapshot
 from ..events import bus
-from ..models import DownloadTask
+from ..localization.worker import batch_snapshot
+from ..models import DownloadTask, LocalizationBatch, LocalizationTask, Video
 
 router = APIRouter()
 
@@ -32,6 +34,38 @@ def _tasks_snapshot(limit: int = 50) -> list[dict]:
         return [task_snapshot(t) for t in rows]
 
 
+def _localization_batches_snapshot(limit: int = 30) -> list[dict]:
+    settings = get_settings()
+    sm = get_sessionmaker()
+    with sm() as session:
+        batches = (
+            session.query(LocalizationBatch)
+            .filter(LocalizationBatch.status != "deleted")
+            .order_by(LocalizationBatch.created_at.desc(), LocalizationBatch.id.desc())
+            .limit(limit)
+            .all()
+        )
+        if not batches:
+            return []
+        batch_ids = [b.id for b in batches]
+        video_ids = list({b.video_id for b in batches})
+        tasks_by_batch: dict[str, list[LocalizationTask]] = {}
+        for t in (
+            session.query(LocalizationTask)
+            .filter(LocalizationTask.batch_id.in_(batch_ids), LocalizationTask.status != "deleted")
+            .order_by(LocalizationTask.id)
+            .all()
+        ):
+            tasks_by_batch.setdefault(t.batch_id, []).append(t)
+        videos_by_id = {
+            v.id: v for v in session.query(Video).filter(Video.id.in_(video_ids)).all()
+        }
+        return [
+            batch_snapshot(settings, b, tasks_by_batch.get(b.id, []), videos_by_id.get(b.video_id))
+            for b in batches
+        ]
+
+
 @router.get("/api/events")
 async def event_stream():
     q = bus.subscribe()
@@ -43,6 +77,8 @@ async def event_stream():
                 yield _sse("log", entry["data"])
             tasks = await run_in_threadpool(_tasks_snapshot)
             yield _sse("tasks", tasks)
+            batches = await run_in_threadpool(_localization_batches_snapshot)
+            yield _sse("localization_batches", batches)
             while True:
                 try:
                     event = await asyncio.wait_for(q.get(), timeout=15.0)

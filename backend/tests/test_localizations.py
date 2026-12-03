@@ -532,20 +532,42 @@ def test_volc_source_guided_dub_matches_speakers_without_openai(
             {"start_ms": 1600, "end_ms": 2800, "text": "Goodbye", "speaker": "1"},
         ], "en"
 
+    def profile_speakers(speakers, settings, cancel, *, video_title="", use_vision=True):
+        assert use_vision is True and settings["volc_vision_model"] == "doubao-seed-2.1-lite"
+        assert len(speakers) == 2
+        for expected_frames, item in zip([15200, 19200], speakers, strict=True):
+            assert item["image_bytes"] and item["image_bytes"].startswith(b"\xff\xd8\xff")
+            with wave.open(str(item["audio_path"]), "rb") as sample:
+                assert (sample.getframerate(), sample.getnchannels(), sample.getnframes()) == (16000, 1, expected_frames)
+        calls.append("profile")
+        return {
+            "speaker-1": {
+                "id": "speaker-1", "role_label": "女主持人", "gender": "female", "gender_confidence": "high",
+                "age_group": "young_adult", "approximate_age": "25岁", "accent_or_dialect": "标准美音",
+                "pitch": "medium", "timbre": "清亮", "speaking_style": "自然表达",
+                "on_screen_speaker": True, "visual_evidence": "屏幕女性", "audio_evidence": "女声", "asr_evidence": "Hello",
+            },
+            "speaker-2": {
+                "id": "speaker-2", "role_label": "男嘉宾", "gender": "male", "gender_confidence": "high",
+                "age_group": "young_adult", "approximate_age": "28岁", "accent_or_dialect": "标准美音",
+                "pitch": "low", "timbre": "沉稳", "speaking_style": "对话",
+                "on_screen_speaker": True, "visual_evidence": "屏幕男性", "audio_evidence": "男声", "asr_evidence": "Goodbye",
+            },
+        }
+
     def translate(cues, target, provider, settings, cancel):
         assert target == "zh" and provider == "volc"
         calls.append("llm")
         return {cue["id"]: f"{target}: {cue['text']}" for cue in cues}
 
-    def match(samples, candidates, target, settings, cancel):
+    def select_voices(profiles, candidates, target, settings, cancel, **_kwargs):
         assert target == "zh" and all(voice in candidates for voice in voices)
         assert settings["volc_voice_match_model"] == "doubao-seed-2.1-lite"
-        assert len(samples) == 2
-        for expected_frames, (_, path) in zip([15200, 19200], samples, strict=True):
-            with wave.open(str(path), "rb") as sample:
-                assert (sample.getframerate(), sample.getnchannels(), sample.getnframes()) == (16000, 1, expected_frames)
-        calls.append("match")
-        return dict(zip((sample_id for sample_id, _ in samples), voices, strict=True))
+        calls.append("select")
+        return {
+            "speaker-1": {"voice_id": voices[0], "reason": "匹配女主持人"},
+            "speaker-2": {"voice_id": voices[1], "reason": "匹配男嘉宾"},
+        }
 
     def synthesize(text, language, style, settings, cancel):
         assert language == "zh" and settings["volc_plan_api_key"] == "test-volc"
@@ -558,8 +580,10 @@ def test_volc_source_guided_dub_matches_speakers_without_openai(
 
     monkeypatch.setattr(volcengine, "volc_asr", recognize)
     monkeypatch.setattr(volcengine, "volc_tts", synthesize)
+    monkeypatch.setattr(providers, "volc_profile_speakers", profile_speakers)
+    monkeypatch.setattr(providers, "volc_select_voices_from_profiles", select_voices)
     monkeypatch.setattr(providers, "translate", translate)
-    monkeypatch.setattr(providers, "volc_match_voices", match)
+    monkeypatch.setattr(providers, "volc_match_voices", unexpected_openai)
     for name in ("openai_asr", "openai_tts", "openai_interpret", "preflight_openai_interpret"):
         monkeypatch.setattr(providers, name, unexpected_openai)
 
@@ -569,7 +593,7 @@ def test_volc_source_guided_dub_matches_speakers_without_openai(
     if target == "en":
         result = _wait(client, url, [task], "failed")[task["id"]]
         assert "Select a different target language" in result["error"]
-        assert calls == ["asr"]
+        assert calls == ["asr", "profile"]
         return
     result = _wait(client, url, [task], "completed")[task["id"]]
     assert result["interpret_provider"] == "volc" and not result["estimated_subtitle_timing"]
@@ -578,11 +602,38 @@ def test_volc_source_guided_dub_matches_speakers_without_openai(
     assert {speaker["voice_id"]: speaker["cue_count"] for speaker in result["speakers"]} == dict.fromkeys(voices, 1)
     assert result["steps"]["match_voice"]["current"] == result["steps"]["match_voice"]["total"] == 2
     assert result["steps"]["synthesize"]["current"] == result["steps"]["synthesize"]["total"] == 2
-    assert calls == ["asr", "llm", "match", "tts", "tts"] and len(separation) == 1
+    assert calls == ["asr", "profile", "llm", "select", "tts", "tts"] and len(separation) == 1
     assert spoken == [("zh: Hello", voices[0]), ("zh: Goodbye", voices[1])]
     assert "Goodbye" in client.get(result["source_srt_url"]).text
     assert "zh: Goodbye" in client.get(result["srt_url"]).text
     _verify_dub(client, result, source_url, source_bytes, tmp_path / "source-guided.mp4")
+
+
+def test_volc_speaker_profile_failure_falls_back_to_audio_match(
+    client, source_video, monkeypatch, dubbing_audio,
+):
+    url = source_video()
+    _, pcm = dubbing_audio
+    voices = ["zh_female_vv_uranus_bigtts", "zh_male_m191_uranus_bigtts"]
+    calls = []
+
+    monkeypatch.setattr(volcengine, "volc_asr", lambda *a, **k: ([
+        {"start_ms": 400, "end_ms": 1350, "text": "Hello", "speaker": "0"},
+        {"start_ms": 1600, "end_ms": 2800, "text": "Goodbye", "speaker": "1"},
+    ], "en"))
+    monkeypatch.setattr(providers, "volc_profile_speakers", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("vision down")))
+    monkeypatch.setattr(providers, "volc_match_voices", lambda samples, cands, t, cfg, cancel: (
+        calls.append("fallback_match") or dict(zip((s for s, _ in samples), voices, strict=True))
+    ))
+    monkeypatch.setattr(providers, "translate", lambda cues, t, p, cfg, c: {cue["id"]: f"{t}: {cue['text']}" for cue in cues})
+    monkeypatch.setattr(volcengine, "volc_tts", lambda *a, **k: pcm)
+
+    queued = client.post(url, json={"mode": "interpret", "interpret_provider": "volc", "target_languages": ["zh"]})
+    assert queued.status_code == 202, queued.text
+    [task] = queued.json()["tasks"]
+    done = _wait(client, url, [task], "completed")[task["id"]]
+    assert calls == ["fallback_match"]
+    assert {s["voice_id"] for s in done["speakers"]} == set(voices)
 
 
 def test_interpret_retry_can_switch_protocol_without_sending_asr_to_an_unavailable_gateway(
@@ -1227,3 +1278,132 @@ def test_download_converts_vtt_into_an_ingestible_subtitle(tmp_path, monkeypatch
     assert raw.ok, raw.error
     assert [path.name for path in raw.subtitle_files] == ["fixture.en.srt"]
     assert "A source subtitle" in raw.subtitle_files[0].read_text(encoding="utf-8")
+
+
+def test_global_localizations_multi_language_batch_stages_and_assets(
+    client, source_video, monkeypatch, dubbing_audio,
+):
+    from app.config import get_settings
+    from app.localization.worker import shared_artifact_dir
+
+    url = source_video()
+    video_id = int(url.split("/")[-2])
+    separation, pcm = dubbing_audio
+    counters = {"asr": 0, "profile": 0, "translate": 0, "select": 0, "tts": 0}
+
+    def recognize(*args, **kwargs):
+        counters["asr"] += 1
+        return [
+            {"start_ms": 400, "end_ms": 1350, "text": "Hello", "speaker": "0"},
+            {"start_ms": 1600, "end_ms": 2800, "text": "Goodbye", "speaker": "1"},
+        ], "en"
+
+    def profile_speakers(speakers, cfg, cancel, **kwargs):
+        counters["profile"] += 1
+        return {
+            item["id"]: {
+                "id": item["id"], "role_label": f"角色{idx}", "gender": "female" if idx == 1 else "male",
+                "gender_confidence": "high", "age_group": "young_adult", "approximate_age": "26岁",
+                "accent_or_dialect": "标准", "pitch": "medium", "timbre": "清亮", "speaking_style": "自然",
+                "on_screen_speaker": True, "visual_evidence": "视觉证据", "audio_evidence": "听觉证据", "asr_evidence": "文本证据",
+            }
+            for idx, item in enumerate(speakers, 1)
+        }
+
+    def select_voices(profiles, candidates, target, cfg, cancel, **kwargs):
+        counters["select"] += 1
+        vlist = list(candidates)
+        return {p["id"]: {"voice_id": vlist[i % len(vlist)], "reason": f"Matched for {target}"} for i, p in enumerate(profiles)}
+
+    monkeypatch.setattr(volcengine, "volc_asr", recognize)
+    monkeypatch.setattr(providers, "volc_profile_speakers", profile_speakers)
+    monkeypatch.setattr(providers, "volc_select_voices_from_profiles", select_voices)
+    monkeypatch.setattr(providers, "translate", lambda cues, target, *a: (
+        counters.__setitem__("translate", counters["translate"] + 1) or {c["id"]: f"{target}:{c['text']}" for c in cues}
+    ))
+    monkeypatch.setattr(volcengine, "volc_tts", lambda *a, **k: (counters.__setitem__("tts", counters["tts"] + 1) or pcm))
+
+    created = client.post("/api/localizations", json={
+        "video_id": video_id, "mode": "interpret", "interpret_provider": "volc",
+        "target_languages": ["zh", "ja"], "visual_speaker_analysis": True,
+    })
+    assert created.status_code == 202, created.text
+    batch = created.json()["batch"]
+    batch_id = batch["id"]
+
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        current = client.get(f"/api/localizations/{batch_id}").json()["batch"]
+        if current["status"] == "completed":
+            batch = current
+            break
+        assert current["status"] != "failed", current["error"]
+        time.sleep(0.05)
+    assert batch["status"] == "completed" and batch["shared_stage"] == "completed"
+    assert len(batch["tasks"]) == 2
+    assert len(separation) == 1 and counters["asr"] == 1 and counters["profile"] == 1
+    assert counters["translate"] == 2 and counters["select"] == 2 and counters["tts"] == 4
+
+    listing = client.get(f"/api/localizations?video_id={video_id}&status=completed&q=Test").json()
+    assert listing["total"] == 1 and listing["batches"][0]["id"] == batch_id
+
+    for stage in ("source", "separate", "recognize", "identify_speakers"):
+        detail = client.get(f"/api/localizations/{batch_id}/stages/{stage}").json()
+        assert detail["available"] and detail["scope"] == "shared"
+    speakers_detail = client.get(f"/api/localizations/{batch_id}/stages/identify_speakers").json()["data"]
+    assert len(speakers_detail["speakers"]) == 2
+    first_sp = speakers_detail["speakers"][0]
+    assert first_sp["sample_audio_url"].endswith("/speakers/speaker-1.wav")
+    assert first_sp["sample_frame_urls"]
+
+    audio_resp = client.get(first_sp["sample_audio_url"], headers={"Range": "bytes=0-15"})
+    assert audio_resp.status_code == 206 and len(audio_resp.content) == 16
+    assert client.get(first_sp["sample_frame_urls"][0]).status_code == 200
+    assert client.get(f"/api/localizations/{batch_id}/shared/../secret.txt").status_code in (400, 404)
+    assert client.get(f"/api/localizations/{batch_id}/shared/does-not-exist.wav").status_code == 404
+
+    for task in batch["tasks"]:
+        for stage in ("translate", "match_voice", "synthesize", "mix", "export"):
+            lang_detail = client.get(f"/api/localizations/{batch_id}/languages/{task['id']}/stages/{stage}").json()
+            assert lang_detail["available"] and lang_detail["language"] == task["language"]
+
+    assert client.post(f"/api/localizations/{batch_id}/retry").status_code == 409
+    shared_dir = shared_artifact_dir(get_settings(), video_id, batch_id)
+    assert shared_dir.is_dir()
+    deleted = client.delete(f"/api/localizations/{batch_id}")
+    assert deleted.status_code == 200 and deleted.json()["deleted"] is True
+    assert not shared_dir.exists()
+    assert client.get(f"/api/localizations/{batch_id}").status_code == 404
+
+    # Deleting a video must clean its remaining batch & shared artifacts as well
+    created_2 = client.post("/api/localizations", json={
+        "video_id": video_id, "mode": "interpret", "interpret_provider": "volc", "target_languages": ["fr"],
+    })
+    batch2_id = created_2.json()["batch"]["id"]
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        b2 = client.get(f"/api/localizations/{batch2_id}").json()["batch"]
+        if b2["status"] == "completed":
+            break
+        time.sleep(0.05)
+    shared2 = shared_artifact_dir(get_settings(), video_id, batch2_id)
+    assert shared2.is_dir()
+    assert client.delete(f"/api/videos/{video_id}").status_code == 200
+    assert not shared2.exists()
+
+
+def test_volc_translation_splits_batch_on_stream_timeout(monkeypatch, tmp_path):
+    cues = [{"id": str(i), "start_ms": i * 1000, "end_ms": (i + 1) * 1000, "text": f"Line {i}"} for i in range(1, 5)]
+    pipeline = _timed_pipeline(tmp_path, cues, mode="subtitle", llm_provider="volc")
+    sizes = []
+
+    def flaky_translate(batch, target, provider, config, cancel):
+        sizes.append(len(batch))
+        if len(batch) > 2:
+            raise RuntimeError("Volcengine Agent Plan subtitle translation timed out after 240s")
+        return {c["id"]: f"ja:{c['text']}" for c in batch}
+
+    monkeypatch.setattr(providers, "translate", flaky_translate)
+    translated = pipeline._translate("ja", Event(), lambda *a, **k: None)
+    assert sizes == [4, 2, 2]
+    assert [c["text"] for c in translated] == ["ja:Line 1", "ja:Line 2", "ja:Line 3", "ja:Line 4"]

@@ -94,6 +94,168 @@ def volc_default_voice(cfg: dict) -> str:
     return str(cfg.get("volc_voice") or "").strip() or _DEFAULT_VOICE
 
 
+_CHILD_VOICE_TOKENS = (
+    "naiqimengwa", "tiancaitongsheng", "peiqi", "mengyatou", "yingtaowanzi",
+    "shaoergushi", "xiaoxue", "lubanqihao", "liangsangmengzai", "michael-mouse",
+)
+_TEEN_VOICE_TOKENS = ("shaonian", "xuemei", "xuezhang", "kailangdidi", "linjiananhai")
+_YOUNG_ADULT_TOKENS = (
+    "qingnian", "nanda", "linjianvhai", "huolixiaoge", "wenrouxiaoge", "fanjuanqingnian",
+    "qiaopinv", "tianmei", "kailangjiejie", "meilinvyou", "roumeinvyou", "wenrouxiaoya",
+    "qingchezizi", "qingxinnvsheng", "jitangmei", "sajiao", "linxiao",
+)
+_MATURE_VOICE_TOKENS = (
+    "qingshu", "xiaoshu", "yujie", "gujie", "mama", "bazong", "authoritative",
+    "godfather", "cixing", "gaolengchenwen", "shenyeboke", "zhixingnv", "cancan",
+    "ruyayichen", "wuzetian", "yizhipian",
+)
+_SENIOR_VOICE_TOKENS = ("popo", "father-christmas")
+
+_TRAIT_HINTS = (
+    ("authoritative-british", "英式权威沉稳"),
+    ("authoritative-informative", "沉稳知性解说"),
+    ("deep-voice", "低沉浑厚嗓音"),
+    ("excited-male-voice", "高亢活力热情"),
+    ("female_tutor", "亲切教学女声"),
+    ("pleasant-female", "温和悦耳"),
+    ("father-christmas", "年长慈祥英式男声"),
+    ("godfather", "低沉沙哑教父感"),
+    ("gollum", "怪诞角色扮演"),
+    ("cowboy", "西部粗犷牛仔"),
+    ("joker", "戏剧反派角色感"),
+    ("evil-guy", "低沉反派感"),
+    ("motivational-coach", "激昂演讲教练"),
+    ("xinwenjieshuonv", "新闻播报腔"),
+    ("wenrouzhishijieshuonv", "温柔知识解说"),
+    ("yangguangjieshuonan", "阳光活力解说"),
+    ("naiqimengwa", "稚嫩奶气男童"),
+    ("tiancaitongsheng", "清亮机灵男童"),
+    ("liangsangmengzai", "亮嗓活泼萌娃"),
+    ("mengyatou", "可爱女童/萌妹"),
+    ("yingtaowanzi", "活泼卡通女童"),
+    ("shaoergushi", "少儿故事温柔女声"),
+    ("peiqi", "卡通萌趣童声"),
+    ("shaonian", "青涩少年感"),
+    ("qingshuangnanda", "清爽年轻男声"),
+    ("yangguangqingnian", "阳光年轻男声"),
+    ("fanjuanqingnian", "轻松松弛青年"),
+    ("huolixiaoge", "活力青年"),
+    ("wenrouxiaoge", "温柔青年"),
+    ("aojiaobazong", "低沉强势男声"),
+    ("baqiqingshu", "沉稳磁性青叔"),
+    ("yuanboxiaoshu", "儒雅博学成熟男声"),
+    ("gaolengchenwen", "冷静低沉成熟男声"),
+    ("cixingjieshuonan", "磁性解说男声"),
+    ("guanggaojieshuo", "清晰有力广告旁白"),
+    ("jieshuoxiaoming", "自然视频解说"),
+    ("gaolengyujie", "清冷成熟御姐"),
+    ("zhixingnv", "知性成熟女声"),
+    ("cancan", "知性温婉女声"),
+    ("wenroumama", "温柔亲切中年女声"),
+    ("popo", "苍老老年女声"),
+    ("gujie", "爽朗大姐"),
+    ("kailangjiejie", "开朗大姐姐"),
+    ("tvbnv", "港剧干练女声"),
+    ("dialogue", "自然对话感"),
+    ("narration", "旁白解说感"),
+    ("narrator", "旁白解说感"),
+    ("emotion", "情感丰富"),
+)
+
+_AGE_LABELS = {
+    "child": "儿童",
+    "teen": "少年",
+    "young_adult": "青年",
+    "mature": "成熟/中年",
+    "senior": "老年",
+    "adult": "成年",
+}
+
+_SUPPLEMENTAL_MULTILINGUAL_MALE = (
+    "zh_male_naiqimengwa_uranus_bigtts",
+    "zh_male_tiancaitongsheng_uranus_bigtts",
+    "zh_male_liangsangmengzai_uranus_bigtts",
+    "zh_male_shaonianzixin_uranus_bigtts",
+    "zh_male_kailangdidi_uranus_bigtts",
+    "zh_male_yangguangqingnian_uranus_bigtts",
+    "zh_male_qingshuangnanda_uranus_bigtts",
+    "zh_male_huolixiaoge_uranus_bigtts",
+    "zh_male_wenrouxiaoge_uranus_bigtts",
+    "zh_male_fanjuanqingnian_uranus_bigtts",
+    "zh_male_m191_uranus_bigtts",
+    "zh_male_taocheng_uranus_bigtts",
+    "zh_male_yuanboxiaoshu_uranus_bigtts",
+    "zh_male_gaolengchenwen_uranus_bigtts",
+    "zh_male_baqiqingshu_uranus_bigtts",
+    "zh_male_ruyayichen_uranus_bigtts",
+    "zh_male_cixingjieshuonan_uranus_bigtts",
+    "zh_male_aojiaobazong_uranus_bigtts",
+)
+_SUPPLEMENTAL_MULTILINGUAL_FEMALE = (
+    "zh_female_mengyatou_uranus_bigtts",
+    "zh_female_yingtaowanzi_uranus_bigtts",
+    "zh_female_shaoergushi_uranus_bigtts",
+    "zh_female_vv_uranus_bigtts",
+    "zh_female_xiaohe_uranus_bigtts",
+    "zh_female_qingxinnvsheng_uranus_bigtts",
+    "zh_female_linjianvhai_uranus_bigtts",
+    "zh_female_wenrouxiaoya_uranus_bigtts",
+    "zh_female_qiaopinv_uranus_bigtts",
+    "zh_female_kailangjiejie_uranus_bigtts",
+    "zh_female_cancan_uranus_bigtts",
+    "zh_female_zhixingnv_uranus_bigtts",
+    "zh_female_gaolengyujie_uranus_bigtts",
+    "zh_female_wenroumama_uranus_bigtts",
+    "zh_female_popo_uranus_bigtts",
+)
+
+
+def _infer_voice_traits(voice: dict) -> tuple[str, list[str]]:
+    vid = voice["id"].lower()
+    age_hint = "adult"
+    if any(tok in vid for tok in _CHILD_VOICE_TOKENS):
+        age_hint = "child"
+    elif any(tok in vid for tok in _SENIOR_VOICE_TOKENS):
+        age_hint = "senior"
+    elif any(tok in vid for tok in _TEEN_VOICE_TOKENS):
+        age_hint = "teen"
+    elif any(tok in vid for tok in _MATURE_VOICE_TOKENS):
+        age_hint = "mature"
+    elif any(tok in vid for tok in _YOUNG_ADULT_TOKENS):
+        age_hint = "young_adult"
+
+    traits = [label for token, label in _TRAIT_HINTS if token in vid]
+    if voice.get("dialects"):
+        traits.append("支持中文方言:" + "/".join(voice["dialects"]))
+    return age_hint, list(dict.fromkeys(traits))
+
+
+def _format_voice_description(voice: dict, *, native: bool) -> str:
+    age_hint, traits = _infer_voice_traits(voice)
+    parts = [
+        "[原生]" if native else "[多语种]",
+        voice.get("name") or voice["id"],
+        voice.get("gender") or "",
+        _AGE_LABELS.get(age_hint, ""),
+        voice.get("style") or "",
+        "、".join(traits) if traits else "",
+    ]
+    return " · ".join(part for part in parts if part)
+
+
+def volc_voice_info(voice_id: str) -> dict | None:
+    voice = _catalog_voices_by_id().get(voice_id)
+    if not voice:
+        return None
+    age_hint, traits = _infer_voice_traits(voice)
+    return {
+        **voice,
+        "age_hint": age_hint,
+        "age_label": _AGE_LABELS.get(age_hint, "成年"),
+        "traits": traits,
+    }
+
+
 def volc_voice_candidates(language: str, cfg: dict) -> dict[str, str]:
     """Offer compatible TTS 2.0 voices, with an explicit language override taking priority."""
     if override := volc_voice_override(language, cfg):
@@ -102,13 +264,133 @@ def volc_voice_candidates(language: str, cfg: dict) -> dict[str, str]:
         locale = _language_code(language, VOLC_TTS_LANGUAGES)
         catalog_language = "zh" if locale == "zh-cn" else locale
         candidates = {
-            voice["id"]: " · ".join(voice[field] for field in ("name", "gender", "age", "style") if voice.get(field))
+            voice["id"]: _format_voice_description(
+                voice, native=catalog_language in voice.get("primary_languages", []),
+            )
             for voice in volc_voice_catalog()["voices"]
             if catalog_language in voice["languages"]
         }
         if candidates:
             return candidates
     return {volc_default_voice(cfg): "Configured default voice"}
+
+
+def volc_voice_candidates_for_profiles(
+    language: str, cfg: dict, profiles: list[dict],
+) -> dict[str, dict]:
+    """Build curated structured voice candidates tailored to the target language and speaker profiles."""
+    if override := volc_voice_override(language, cfg):
+        info = volc_voice_info(override) or {}
+        return {
+            override: {
+                "name": info.get("name", override),
+                "gender": info.get("gender", "unknown"),
+                "native": True,
+                "age_hint": info.get("age_hint", "adult"),
+                "style": info.get("style", ""),
+                "traits": info.get("traits", []),
+                "description": "Configured voice for this language",
+            },
+        }
+    if _resource_id(cfg, "volc_tts_model", VOLC_TTS_MODEL) != _PLAN_RESOURCE_IDS[VOLC_TTS_MODEL]:
+        default_id = volc_default_voice(cfg)
+        return {
+            default_id: {
+                "name": default_id,
+                "gender": "unknown",
+                "native": True,
+                "age_hint": "adult",
+                "style": "",
+                "traits": [],
+                "description": "Configured default voice",
+            },
+        }
+    locale = _language_code(language, VOLC_TTS_LANGUAGES)
+    catalog_language = "zh" if locale == "zh-cn" else locale
+    compatible = [v for v in volc_voice_catalog()["voices"] if catalog_language in v["languages"]]
+    if not compatible:
+        default_id = volc_default_voice(cfg)
+        info = volc_voice_info(default_id) or {}
+        return {
+            default_id: {
+                "name": info.get("name", default_id),
+                "gender": info.get("gender", "unknown"),
+                "native": False,
+                "age_hint": info.get("age_hint", "adult"),
+                "style": info.get("style", ""),
+                "traits": info.get("traits", []),
+                "description": "Configured default voice",
+            },
+        }
+
+    native_voices = [v for v in compatible if catalog_language in v.get("primary_languages", [])]
+    multilingual_by_id = {
+        v["id"]: v for v in compatible if catalog_language not in v.get("primary_languages", [])
+    }
+
+    selected: list[tuple[dict, bool]] = [(v, True) for v in native_voices]
+    selected_ids = {v["id"] for v in native_voices}
+
+    needed_ages = {p.get("age_group", "") for p in profiles}
+    native_ages = {_infer_voice_traits(v)[0] for v in native_voices}
+    male_need = sum(p.get("gender") == "male" for p in profiles)
+    female_need = sum(p.get("gender") == "female" for p in profiles)
+    unknown_need = sum(p.get("gender") not in ("male", "female") for p in profiles)
+    native_male_count = sum(v.get("gender") == "male" for v in native_voices)
+    native_female_count = sum(v.get("gender") == "female" for v in native_voices)
+
+    def add_multilingual(voice: dict) -> None:
+        if voice["id"] not in selected_ids:
+            selected_ids.add(voice["id"])
+            selected.append((voice, False))
+
+    if "child" in needed_ages and "child" not in native_ages:
+        for voice in multilingual_by_id.values():
+            if _infer_voice_traits(voice)[0] == "child":
+                add_multilingual(voice)
+    if "senior" in needed_ages and "senior" not in native_ages:
+        for voice in multilingual_by_id.values():
+            if _infer_voice_traits(voice)[0] == "senior":
+                add_multilingual(voice)
+
+    if male_need + unknown_need > native_male_count or (male_need > 0 and native_male_count < 3):
+        extra_target = max(6, (male_need + unknown_need) - native_male_count + 4)
+        added = 0
+        for vid in _SUPPLEMENTAL_MULTILINGUAL_MALE:
+            if voice := multilingual_by_id.get(vid):
+                if vid not in selected_ids:
+                    add_multilingual(voice)
+                    added += 1
+                    if added >= extra_target:
+                        break
+    if female_need + unknown_need > native_female_count or (female_need > 0 and native_female_count < 3):
+        extra_target = max(6, (female_need + unknown_need) - native_female_count + 4)
+        added = 0
+        for vid in _SUPPLEMENTAL_MULTILINGUAL_FEMALE:
+            if voice := multilingual_by_id.get(vid):
+                if vid not in selected_ids:
+                    add_multilingual(voice)
+                    added += 1
+                    if added >= extra_target:
+                        break
+
+    if not selected:
+        selected = [(v, False) for v in compatible[:30]]
+
+    result: dict[str, dict] = {}
+    for voice, native in selected:
+        age_hint, traits = _infer_voice_traits(voice)
+        result[voice["id"]] = {
+            "name": voice.get("name") or voice["id"],
+            "gender": voice.get("gender") or "unknown",
+            "native": native,
+            "age_hint": age_hint,
+            "age_label": _AGE_LABELS.get(age_hint, "成年"),
+            "style": voice.get("style") or "",
+            "traits": traits,
+            "description": _format_voice_description(voice, native=native),
+        }
+    return result
 
 
 def _check_cancel(cancel: Event) -> None:
