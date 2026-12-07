@@ -2,7 +2,7 @@
 
 # VidHarbor · 影坞
 
-**自托管多平台视频库，自带完整 Web 控制台。**
+**自托管多平台视频库，支持字幕翻译与配音。**
 
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -20,10 +20,12 @@
 VidHarbor（影坞）下载 **YouTube / 哔哩哔哩 / TikTok / 抖音** 视频，统一转为 MP4
 （H.265/H.264 + AAC + faststart，硬件编码优先），以规范命名存入本地视频库；元数据与
 字幕全部入库（SQLite），并提供带仪表盘、热门榜单（分类×时间段）、定时任务、登录管理
-（B站扫码）、设置中心、实时日志的 Web 控制台。支持 **Windows / Linux / macOS**，
+（B站扫码）、设置中心和翻译配音工作台的 Web 控制台。支持 **Windows / Linux / macOS**，
 可裸机运行，也可 **Docker** 部署（x86-64 / ARM64）。
 
-![VidHarbor 影坞 Web 控制台仪表盘（中文深色主题）](website/docs/public/screenshots/dashboard-zh-dark.png)
+![翻译配音工作台的匹配音色阶段，显示两位说话人及换声草稿](website/docs/public/screenshots/localization-voices-zh-dark.png)
+
+*本文界面配图使用示例数据。*
 
 | 模块 | 说明 |
 |---|---|
@@ -38,6 +40,7 @@ VidHarbor（影坞）下载 **YouTube / 哔哩哔哩 / TikTok / 抖音** 视频�
 
 ## ✨ 功能
 
+- **[翻译配音](#字幕翻译与配音)**：一次生成多个目标语种的翻译字幕或配音，也可直接处理原声对白。支持审校替换措辞，在兼容的火山配音任务中按说话人换音色，并保留原结果。
 - **仪表盘**：视频总数、存储占用、今日新增、平台分布、近 14 天入库趋势、最近任务、快速粘贴下载（可选清晰度/字幕/音轨）
 - **热门榜单（分类 × 时间段）**：B站（全站+8 分区，综合/三日榜/周榜 + 每周必看/入站必刷）、YouTube（今日/本周/本月 × 6 分类 + 自定义关键词）、TikTok（热门标签 + 自定义标签）、抖音（热搜榜，实时 + 关键词搜索）；卡片多选 → **批量下载**（下载前可选清晰度/编码/字幕/音轨语言）
 - **任务页**：实时进度条（下载速度/剩余时间/阶段：下载→合并→转码→完成）、失败原因、选项徽标、取消/重试/删除；重复 URL 自动秒完成（已在库）
@@ -309,7 +312,9 @@ VidHarbor 先对原声对白按说话人分组，再为每位说话人选一个�
 
 新建任务时，「语言合规适配」默认关闭。开启后选择受众分级（全年龄、青少年或成人）、填写目标国家／地区，或同时设置两项。同一批次的各目标语种共用这些条件，也可用于同语种字幕或配音。模型按受众及地区的法规、习俗给出措辞建议；结果不是法律意见，也不保证合规。OpenAI 原声直译不经过文本审校，不支持此选项。
 
-在工作台的「翻译」阶段可筛选合规替换，查看原文、原译文、替换建议和原因。修改替换文本或恢复模型建议后，点击「生成新版本」。字幕修订只重新导出 SRT 和 VTT；配音修订沿用已保存的台词和音色，仅应用选定的改动，不重新识别、翻译或匹配。已审校或人工编辑的台词不会为贴合时长而被缩写，也不会回退到原声对白。若仍无法放入视频，新任务会报错，原版本不变。创建接口可传 `language_compliance`（例如 `{"audience":"teen","region":"JP"}`）。修订接口 `POST /api/videos/{video_id}/localizations/{task_id}/revise` 接受按说话人 ID 指定的 `voice_overrides` 和／或按字幕段 ID 指定的 `text_overrides`。
+在工作台的「翻译字幕」阶段可筛选合规替换，查看原文、原译文、替换建议和原因。修改替换文本或恢复模型建议后，点击「生成新版本」。字幕修订只重新导出 SRT 和 VTT；配音修订沿用已保存的台词和音色，仅应用选定的改动，不重新识别、翻译或匹配。已审校或人工编辑的台词不会为贴合时长而被缩写，也不会回退到原声对白。若仍无法放入视频，新任务会报错，原版本不变。创建接口可传 `language_compliance`（例如 `{"audience":"teen","region":"JP"}`）。修订接口 `POST /api/videos/{video_id}/localizations/{task_id}/revise` 接受按说话人 ID 指定的 `voice_overrides` 和／或按字幕段 ID 指定的 `text_overrides`。
+
+![翻译字幕阶段显示受众与地区、合规替换记录及译文编辑入口](website/docs/public/screenshots/localization-compliance-zh-dark.png)
 
 保存后，点击「音色匹配模型 → 测试」，用内置短样本检查选音色和语音合成。也可请求 `POST /api/settings/localization/test`，传入 `{"provider":"volc","capability":"interpret"}`。
 

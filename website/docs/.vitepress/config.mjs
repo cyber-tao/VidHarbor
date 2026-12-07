@@ -24,7 +24,7 @@ const SAFE_STORAGE_SCRIPT = `
 
 export default defineConfig({
   title: 'VidHarbor',
-  description: 'Self-hosted multi-platform video library with hardware-first H.265/H.264 MP4 normalization, trending charts, scheduled intake, and SQLite indexing.',
+  description: 'Self-hosted multi-platform video library with multi-platform downloads, subtitle translation, and dubbing.',
   base: BASE_PATH,
   outDir: '../dist',
   appearance: 'dark',
@@ -91,7 +91,7 @@ export default defineConfig({
       label: 'English',
       lang: 'en-US',
       title: 'VidHarbor',
-      description: 'Self-hosted multi-platform video library with hardware-first MP4 normalization, trending charts, scheduled jobs, and SQLite indexing.',
+      description: 'Self-hosted multi-platform video library with multi-platform downloads, subtitle translation, and dubbing.',
       themeConfig: {
         nav: [
           { text: 'Quickstart', link: '/guide/quickstart' },
@@ -139,7 +139,7 @@ export default defineConfig({
         returnToTopLabel: 'Return to top',
         langMenuLabel: 'Change language',
         footer: {
-          message: 'VidHarbor v0.5.0 · Self-Hosted Multi-Platform Video Library',
+          message: 'VidHarbor · Self-hosted video library, subtitles, and dubbing',
           copyright: 'Source available on GitHub (cyber-tao/VidHarbor)',
         },
       },
@@ -149,7 +149,7 @@ export default defineConfig({
       lang: 'zh-CN',
       link: '/zh/',
       title: 'VidHarbor · 影坞',
-      description: '自托管多平台本地视频库：支持 YouTube / B站 / TikTok / 抖音下载、硬件优先 MP4 统一封装、热门榜单、定时任务与 SQLite 索引。',
+      description: '自托管多平台视频库：支持视频下载、字幕翻译、原声传译与多语种配音。',
       themeConfig: {
         nav: [
           { text: '快速开始', link: '/zh/guide/quickstart' },
@@ -197,7 +197,7 @@ export default defineConfig({
         returnToTopLabel: '返回顶部',
         langMenuLabel: '切换语言',
         footer: {
-          message: 'VidHarbor (影坞) v0.5.0 · 自托管多平台本地视频库',
+          message: 'VidHarbor（影坞）· 自托管多平台视频库与翻译配音',
           copyright: '源码托管于 GitHub (cyber-tao/VidHarbor)',
         },
       },

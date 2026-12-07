@@ -1,9 +1,6 @@
 <script setup>
 import { withBase } from 'vitepress'
-
-const quickDeploy = `git clone https://github.com/cyber-tao/VidHarbor.git
-cd VidHarbor
-./deploy.sh`
+import LandingOverview from './LandingOverview.vue'
 
 defineProps({
   locale: {
@@ -16,87 +13,7 @@ defineProps({
 <template>
   <div v-if="locale === 'en'" class="vh-landing">
     <div class="vh-container">
-      <!-- Hero Section: Project Title on Top, Three Features Spread Out Below -->
-      <section class="vh-hero-section">
-        <div class="vh-hero-topline">
-          <span class="vh-brand-name">VidHarbor · 影坞</span>
-          <span class="vh-version-badge">v0.5.0</span>
-        </div>
-        <h1 class="vh-hero-headline">Self-Hosted Multi-Platform Video Library</h1>
-
-        <!-- Three Feature Badges Spread Horizontally Below Title -->
-        <div class="vh-pill-row">
-          <span class="vh-pill"><span class="vh-pill-dot"></span>YouTube · Bilibili · TikTok · Douyin</span>
-          <span class="vh-pill"><span class="vh-pill-dot"></span>H.265 / H.264 Lossless Remux &amp; HW Transcode</span>
-          <span class="vh-pill"><span class="vh-pill-dot"></span>EN / 简体中文 · Dark &amp; Light Web Console</span>
-        </div>
-
-        <p class="vh-hero-lead">
-          Turn share links, trending charts, and scheduled feeds into a searchable local MP4 library. In v0.5.0, the <a :href="withBase('/guide/quickstart.html#localization')">localization workbench</a> lets you change individual speakers’ voices or edit language compliance replacements without overwriting the original result.
-        </p>
-
-        <!-- Call to Action Buttons -->
-        <div class="vh-cta-row">
-          <a class="vh-btn vh-btn-primary" :href="withBase('/guide/quickstart.html')">Get Started →</a>
-          <a class="vh-btn vh-btn-secondary" :href="withBase('/reference/architecture.html')">Architecture &amp; Pipeline</a>
-          <a class="vh-btn vh-btn-secondary" :href="withBase('/reference/configuration.html')">Configuration &amp; API</a>
-          <a class="vh-btn vh-btn-secondary" href="https://github.com/cyber-tao/VidHarbor" target="_blank" rel="noopener">GitHub Source ↗</a>
-        </div>
-
-        <!-- Three Core Feature Cards Spread Horizontally -->
-        <div class="vh-feature-strip">
-          <div class="vh-feature-pillar">
-            <div class="vh-pillar-head">
-              <span class="vh-pillar-icon">01</span>
-              <span class="vh-pillar-title">Multi-Source Intake &amp; Charts</span>
-            </div>
-            <p class="vh-pillar-desc">
-              Paste mobile share text (<code>v.douyin</code>, <code>vm.tiktok</code>, <code>b23.tv</code>), browse 4-platform trending charts (<code>category × period</code>), or schedule automated Top-N jobs with Evil0ctal v5 fallback.
-            </p>
-          </div>
-          <div class="vh-feature-pillar">
-            <div class="vh-pillar-head">
-              <span class="vh-pillar-icon">02</span>
-              <span class="vh-pillar-title">Hardware-First Unified MP4</span>
-            </div>
-            <p class="vh-pillar-desc">
-              Normalizes every download to <code>+faststart</code> MP4 (<code>H.265 / H.264 + AAC</code>). Streams already in HEVC are losslessly remuxed (<code>-c:v copy -tag:v hvc1</code>, 3.9× faster); others probe NVENC / QSV / AMF / VideoToolbox.
-            </p>
-          </div>
-          <div class="vh-feature-pillar">
-            <div class="vh-pillar-head">
-              <span class="vh-pillar-icon">03</span>
-              <span class="vh-pillar-title">SQLite Index &amp; Subtitle Tracks</span>
-            </div>
-            <p class="vh-pillar-desc">
-              Indexes metadata, tags, and full SRT subtitles in SQLite (WAL) with pre-download ID deduplication, in-browser WebVTT <code>&lt;track&gt;</code> playback, Bilibili QR login, and live SSE logs.
-            </p>
-          </div>
-        </div>
-
-        <!-- Quick Start Command Box -->
-        <div class="vh-quick-cmd">
-          <pre class="vh-quick-cmd-code"><code>{{ quickDeploy }}</code></pre>
-          <div class="vh-quick-cmd-note">
-            <p>Windows PowerShell: replace the last line with <code>.\deploy.ps1</code>.</p>
-            <p>Requires Docker with Compose v2. The script builds VidHarbor and sets up the optional Evil0ctal v5 fallback. Then open <code>http://127.0.0.1:8666</code>.</p>
-          </div>
-        </div>
-
-        <!-- Full-Width Console Showcase -->
-        <figure class="vh-window">
-          <div class="vh-window-bar">
-            <span class="vh-dot vh-dot-red"></span>
-            <span class="vh-dot vh-dot-amber"></span>
-            <span class="vh-dot vh-dot-green"></span>
-            <span class="vh-window-url">http://127.0.0.1:8666 — VidHarbor Web Console (v0.3.0 · English / Dark)</span>
-          </div>
-          <img :src="withBase('/screenshots/dashboard-en-dark.png')" alt="VidHarbor Web Console Dashboard in English Dark mode showing video totals, storage usage, platform breakdown donut chart, 14-day intake bar chart, quick download box, and recent tasks" width="1440" height="900" />
-          <figcaption class="vh-figcaption">
-            <strong>Question answered:</strong> What does the running console deliver after deployment? <strong>Conclusion:</strong> A single-port FastAPI + Vue 3 console (<code>:8666</code>) with live SSE task progress, platform distribution, 14-day intake telemetry, and instant paste-to-download. (Captured from a running v0.3.0 instance.)
-          </figcaption>
-        </figure>
-      </section>
+      <LandingOverview locale="en" />
 
       <!-- Section 1: Problem to Result -->
       <section class="vh-section" id="problem-to-result">
@@ -167,7 +84,7 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
 
         <div class="vh-chart-box">
           <div class="vh-chart-title">Measured Post-Processing Time to Target H.265 MP4 (+faststart, hvc1 tag) — Lower is Faster</div>
-          <div class="vh-chart-meta">Workload: 5.0s 1920×1080 @ 30fps synthetic video + 48kHz AAC audio · FFmpeg 9.0 · 1 warmup + 5 measured runs · Checked 2026-10-24 (v0.3.0)</div>
+          <div class="vh-chart-meta">Workload: 5.0s 1920×1080 @ 30fps synthetic video + 48kHz AAC audio · FFmpeg 9.0 · 1 warmup + 5 measured runs · Checked 2026-10-24</div>
           <div class="vh-bar-row">
             <div><strong>HEVC Source → Remux (<code>-c copy</code>)</strong></div>
             <div class="vh-bar-track"><div class="vh-bar-fill" style="width: 25.8%; background: var(--vh-emerald);"></div></div>
@@ -188,11 +105,14 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
       <section class="vh-section" id="console-walkthrough">
         <div class="vh-section-header">
           <div class="vh-eyebrow">Web Console Tour</div>
-          <h2 class="vh-section-title">Trending Charts, Library Filtering, Schedules &amp; Settings</h2>
-          <p class="vh-section-desc">
-            Switch between English and Simplified Chinese or Dark and Light themes at any time from the sidebar toolbar or Settings page.
-          </p>
+          <h2 class="vh-section-title">Dashboard, library, and scheduled downloads</h2>
+          <p class="vh-section-desc">Browse the console in either language and in light or dark mode. These screenshots use sample data.</p>
         </div>
+
+        <figure class="vh-figure">
+          <img :src="withBase('/screenshots/dashboard-en-dark.png')" alt="Dashboard showing library totals, intake history, and quick downloads" width="1440" height="900" loading="lazy" />
+          <figcaption class="vh-figcaption">Dashboard: see the library at a glance, start a download, and follow recent tasks.</figcaption>
+        </figure>
 
         <div class="vh-grid-2">
           <figure class="vh-figure">
@@ -325,87 +245,7 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
   <!-- Simplified Chinese Landing Page -->
   <div v-else class="vh-landing">
     <div class="vh-container">
-      <!-- 首屏区域：项目大标题在上，三大核心特性在下方横向排开 -->
-      <section class="vh-hero-section">
-        <div class="vh-hero-topline">
-          <span class="vh-brand-name">VidHarbor · 影坞</span>
-          <span class="vh-version-badge">v0.5.0</span>
-        </div>
-        <h1 class="vh-hero-headline">自托管多平台本地视频库</h1>
-
-        <!-- 三个特性标签在大标题正下方横向排开 -->
-        <div class="vh-pill-row">
-          <span class="vh-pill"><span class="vh-pill-dot"></span>YouTube · 哔哩哔哩 · TikTok · 抖音</span>
-          <span class="vh-pill"><span class="vh-pill-dot"></span>H.265 / H.264 无损封装与硬件加速转码</span>
-          <span class="vh-pill"><span class="vh-pill-dot"></span>中英双语 · 深浅双色 Web 控制台</span>
-        </div>
-
-        <p class="vh-hero-lead">
-          将多平台分享口令、热门榜单和定时追更整理成可检索的本地 MP4 视频库。v0.5.0 的<a :href="withBase('/zh/guide/quickstart.html#localization')">翻译配音工作台</a>支持按说话人换音色、审校和修改语言合规替换；修订会生成新版本，保留原结果。
-        </p>
-
-        <!-- 主操作按钮组 -->
-        <div class="vh-cta-row">
-          <a class="vh-btn vh-btn-primary" :href="withBase('/zh/guide/quickstart.html')">快速开始 →</a>
-          <a class="vh-btn vh-btn-secondary" :href="withBase('/zh/reference/architecture.html')">架构与媒体管线</a>
-          <a class="vh-btn vh-btn-secondary" :href="withBase('/zh/reference/configuration.html')">配置与 API 参考</a>
-          <a class="vh-btn vh-btn-secondary" href="https://github.com/cyber-tao/VidHarbor" target="_blank" rel="noopener">GitHub 源码 ↗</a>
-        </div>
-
-        <!-- 三大核心特性横向三列排开 -->
-        <div class="vh-feature-strip">
-          <div class="vh-feature-pillar">
-            <div class="vh-pillar-head">
-              <span class="vh-pillar-icon">01</span>
-              <span class="vh-pillar-title">多源采集与定时追更</span>
-            </div>
-            <p class="vh-pillar-desc">
-              支持粘贴 App 分享口令自动提取并展开短链（<code>v.douyin</code> / <code>vm.tiktok</code> / <code>b23.tv</code>）、四平台分类×周期热门榜单多选下载、APScheduler 定时追更与 Evil0ctal v5 无水印兜底。
-            </p>
-          </div>
-          <div class="vh-feature-pillar">
-            <div class="vh-pillar-head">
-              <span class="vh-pillar-icon">02</span>
-              <span class="vh-pillar-title">硬件优先统一 MP4 管线</span>
-            </div>
-            <p class="vh-pillar-desc">
-              统一入库为 <code>+faststart</code> MP4（<code>H.265 / H.264 + AAC</code>）。源流已是 HEVC 时直接执行无损封装（<code>-c:v copy -tag:v hvc1</code>，实测快 3.9 倍）；非匹配源优先调用 NVENC / QSV / AMF / VideoToolbox 硬编。
-            </p>
-          </div>
-          <div class="vh-feature-pillar">
-            <div class="vh-pillar-head">
-              <span class="vh-pillar-icon">03</span>
-              <span class="vh-pillar-title">SQLite 全量索引与字幕挂载</span>
-            </div>
-            <p class="vh-pillar-desc">
-              下载前按视频 ID 秒级去重；元数据、标签与 SRT 字幕全文统一存入 SQLite (WAL)，内置播放器支持 WebVTT <code>&lt;track&gt;</code> 字幕轨切换、B站扫码登录与 SSE 实时日志流。
-            </p>
-          </div>
-        </div>
-
-        <!-- 一键部署命令栏 -->
-        <div class="vh-quick-cmd">
-          <pre class="vh-quick-cmd-code"><code>{{ quickDeploy }}</code></pre>
-          <div class="vh-quick-cmd-note">
-            <p>Windows PowerShell：将最后一行换成 <code>.\deploy.ps1</code>。</p>
-            <p>需安装 Docker 与 Compose v2。脚本会构建 VidHarbor，并配置可选的 Evil0ctal v5 兜底服务。启动后访问 <code>http://127.0.0.1:8666</code>。</p>
-          </div>
-        </div>
-
-        <!-- 全宽浏览器外框控制台实拍图 -->
-        <figure class="vh-window">
-          <div class="vh-window-bar">
-            <span class="vh-dot vh-dot-red"></span>
-            <span class="vh-dot vh-dot-amber"></span>
-            <span class="vh-dot vh-dot-green"></span>
-            <span class="vh-window-url">http://127.0.0.1:8666 — VidHarbor 影坞 Web 控制台 (v0.3.0 · 简体中文 / 深色主题)</span>
-          </div>
-          <img :src="withBase('/screenshots/dashboard-zh-dark.png')" alt="VidHarbor 影坞 Web 控制台中文深色主题仪表盘截图，展示视频总数、存储占用、平台分布环形图、近14天入库柱状图、快速下载与最近任务" width="1440" height="900" />
-          <figcaption class="vh-figcaption">
-            <strong>回答的问题：</strong>部署完成后控制台提供哪些核心能力？<strong>结论：</strong>单端口（<code>:8666</code>）FastAPI + Vue 3 控制台，提供 SSE 实时任务进度、平台分布统计、近 14 天入库趋势与一键粘贴下载（实拍自 v0.3.0 运行实例）。
-          </figcaption>
-        </figure>
-      </section>
+      <LandingOverview locale="zh" />
 
       <!-- 第一节：输入输出实例对照 -->
       <section class="vh-section" id="problem-to-result">
@@ -476,7 +316,7 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
 
         <div class="vh-chart-box">
           <div class="vh-chart-title">目标 H.265 MP4（+faststart, hvc1 标记）后处理耗时实测对比 — 越短越快</div>
-          <div class="vh-chart-meta">测试负载：5.0 秒 1920×1080 @ 30fps 测试视频流 + 48kHz AAC 音频 · FFmpeg 9.0 · 1 次预热 + 5 次计时采样 · 实测于 2026-10-24（v0.3.0）</div>
+          <div class="vh-chart-meta">测试负载：5.0 秒 1920×1080 @ 30fps 测试视频流 + 48kHz AAC 音频 · FFmpeg 9.0 · 1 次预热 + 5 次计时采样 · 实测于 2026-10-24</div>
           <div class="vh-bar-row">
             <div><strong>HEVC 源流 → 无损 Remux (<code>-c copy</code>)</strong></div>
             <div class="vh-bar-track"><div class="vh-bar-fill" style="width: 25.8%; background: var(--vh-emerald);"></div></div>
@@ -497,11 +337,14 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
       <section class="vh-section" id="console-walkthrough">
         <div class="vh-section-header">
           <div class="vh-eyebrow">Web Console Tour</div>
-          <h2 class="vh-section-title">热门榜单、视频库筛选、定时任务与设置中心</h2>
-          <p class="vh-section-desc">
-            控制台原生支持中英双语（English / 简体中文）与深浅双色主题（Dark / Light），可在侧边栏底部或设置页随时切换。
-          </p>
+          <h2 class="vh-section-title">仪表盘、视频库与下载工作流</h2>
+          <p class="vh-section-desc">控制台支持中英文和深浅主题，可在侧边栏底部或设置中切换。以下配图使用示例数据。</p>
         </div>
+
+        <figure class="vh-figure">
+          <img :src="withBase('/screenshots/dashboard-zh-dark.png')" alt="仪表盘显示视频库总量、入库趋势和快速下载入口" width="1440" height="900" loading="lazy" />
+          <figcaption class="vh-figcaption">仪表盘：查看视频库概况、发起下载并跟踪最近任务。</figcaption>
+        </figure>
 
         <div class="vh-grid-2">
           <figure class="vh-figure">

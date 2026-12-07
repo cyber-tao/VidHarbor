@@ -2,7 +2,7 @@
 
 # VidHarbor · 影坞
 
-**A self-hosted, multi-platform video library with a full web console.**
+**A self-hosted video library for multi-platform downloads, subtitle translation, and dubbing.**
 
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -21,11 +21,13 @@ VidHarbor downloads videos from **YouTube / Bilibili / TikTok / Douyin**, normal
 to MP4 (H.265/H.264 + AAC + faststart, hardware encoding first), stores them in a tidy local
 library with consistent naming, and indexes all metadata & subtitles in SQLite. A built-in web
 console provides a dashboard, trending charts (category × time period), scheduled jobs, login
-management (Bilibili QR), a settings center, and live streaming logs.
+management (Bilibili QR), a settings center, and a workbench for translating and dubbing library videos.
 
 Runs on **Windows / Linux / macOS** — bare metal or **Docker** (x86-64 / ARM64).
 
-![VidHarbor Web Console Dashboard (English Dark Theme)](website/docs/public/screenshots/dashboard-en-dark.png)
+![Voice matching and a draft change for one speaker in the dubbing workbench](website/docs/public/screenshots/localization-voices-en-dark.png)
+
+*The screenshots on this page show the application with sample data.*
 
 | Module | Role |
 |---|---|
@@ -40,6 +42,9 @@ Runs on **Windows / Linux / macOS** — bare metal or **Docker** (x86-64 / ARM64
 
 ## ✨ Features
 
+- **[Subtitle translation and dubbing](#subtitle-translation-and-dubbing)** — translate captions,
+  dub from subtitles, or translate original speech into multiple languages. Review replacement wording,
+  change individual speakers’ voices in supported Volcengine dubs, and keep the previous result.
 - **Dashboard** — total videos, disk usage, new-today, platform distribution, 14-day intake
   trend, recent tasks, quick paste-to-download (with quality / subtitle / audio-track options)
 - **Trending charts (category × period)** — Bilibili (site-wide + 8 categories, composite /
@@ -344,7 +349,9 @@ To change a speaker’s voice without identifying speakers again, open the compl
 
 **Language compliance adaptation** is off by default. When enabled, select an audience rating (all ages, teens, or adults), a target country or region, or both. The same criteria apply to all target languages in the batch, including same-language subtitle or dub tasks. The model can suggest wording changes based on the selected audience and regional rules or customs. This is not legal advice or a guarantee of compliance. OpenAI direct speech translation bypasses text review and does not support this option.
 
-In the workbench’s **Translate** stage, filter to replacements and compare the source, original translation, suggested wording, and reason. Edit a replacement or restore the model suggestion, then select **Create new version**. A subtitle-only revision exports SRT and VTT; a dub revision synthesizes the saved text and voices with your changes. It does not rerun recognition, translation, or automatic matching. Reviewed and edited lines are not shortened or replaced with original dialogue to make them fit. If they cannot fit within the video, the job fails without changing the prior version. API clients can submit `language_compliance` (for example, `{"audience":"teen","region":"JP"}`) when creating a task. `POST /api/videos/{video_id}/localizations/{task_id}/revise` accepts `voice_overrides` keyed by speaker ID and/or `text_overrides` keyed by cue ID.
+In the workbench’s **Translating subtitles** stage, filter to replacements and compare the source, original translation, suggested wording, and reason. Edit a replacement or restore the model suggestion, then select **Create new version**. A subtitle-only revision exports SRT and VTT; a dub revision synthesizes the saved text and voices with your changes. It does not rerun recognition, translation, or automatic matching. Reviewed and edited lines are not shortened or replaced with original dialogue to make them fit. If they cannot fit within the video, the job fails without changing the prior version. API clients can submit `language_compliance` (for example, `{"audience":"teen","region":"JP"}`) when creating a task. `POST /api/videos/{video_id}/localizations/{task_id}/revise` accepts `voice_overrides` keyed by speaker ID and/or `text_overrides` keyed by cue ID.
+
+![Translation stage with a language compliance policy, replacements, and editing controls](website/docs/public/screenshots/localization-compliance-en-dark.png)
 
 After saving, use **Voice matching model → Test** to check voice selection and synthesis with a built-in sample. The same check is available through `POST /api/settings/localization/test` with `{"provider":"volc","capability":"interpret"}`.
 
