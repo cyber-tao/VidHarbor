@@ -248,6 +248,46 @@ def test_translation_rejects_missing_unknown_and_duplicate_ids(mock_post, entrie
         providers.translate(CUES, "en", "openai", CONFIG, Event())
 
 
+@pytest.mark.parametrize("output, reason", [
+    ("not json SECRET-PAYLOAD", "malformed JSON"),
+    ('["one"]', "payload is not an object"),
+    ('{"translations": {}}', "unexpected payload shape"),
+    ('{"translations": [{"id": "one"}]}', "unexpected entry shape"),
+    ('{"translations": [{"id": 1, "text": "x"}]}', "entry ID is not a string"),
+    ('{"translations": [{"id": "SECRET-ID", "text": "x"}]}', "unknown cue ID"),
+    ('{"translations": [{"id": "one", "text": "  "}]}', "text is empty or not a string"),
+    ('{"translations": [{"id": "one", "text": null}]}', "text is empty or not a string"),
+    ('{"translations": []}', "missing cue translations"),
+])
+def test_invalid_translation_payload_raises_typed_error_without_leaking(mock_post, output, reason):
+    mock_post(lambda _: httpx.Response(200, json={"status": "completed", "output": [
+        {"type": "message", "content": [{"type": "output_text", "text": output}]},
+    ]}))
+    with pytest.raises(providers.InvalidSubtitleTranslations, match="invalid subtitle translations") as error:
+        providers.translate(CUES, "en", "openai", CONFIG, Event())
+    message = str(error.value)
+    assert reason in message
+    assert "SECRET" not in message and "openai-test-key" not in message
+
+
+def test_volc_prompt_requires_string_ids_and_non_empty_text_and_trims_speakers(mock_volc_stream):
+    seen = []
+
+    def handle(request):
+        seen.append(json.loads(request.content))
+        content = json.dumps({"translations": [{"id": "one", "text": "Hello!"}]})
+        return _sse_response({"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}, "[DONE]")
+
+    mock_volc_stream(handle)
+    cue = dict(CUES[0], speaker="speaker-1")
+    profiles = {"speaker-1": "man", "speaker-2": "woman"}
+    result = providers.translate([cue], "en", "volc", VOLC_CONFIG, Event(), speaker_profiles=profiles)
+    assert result == {"one": "Hello!"}
+    system = seen[0]["messages"][0]["content"]
+    assert "JSON string" in system and "non-empty" in system
+    assert json.loads(seen[0]["messages"][1]["content"])["speakers"] == {"speaker-1": "man"}
+
+
 def test_http_error_does_not_expose_provider_body(mock_post):
     mock_post(lambda _: httpx.Response(401, json={"error": "key openai-test-key rejected"}))
     with pytest.raises(RuntimeError, match=r"^OpenAI subtitle translation request failed \(HTTP 401\)$"):

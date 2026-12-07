@@ -3,14 +3,96 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../api.js'
 import { fmtDuration, fmtSize, languageLabel } from '../format.js'
 import { t } from '../i18n.js'
+import { REVISE_TEXT_MAX, textState, voiceState } from '../localizationRevise.js'
 
 const props = defineProps({
   batch: { type: Object, required: true },
   selectedTask: { type: Object, default: null },
   scope: { type: String, required: true }, // 'shared' | 'language'
   stage: { type: String, required: true },
+  // Draft revision state owned by the parent view: { editable, blockReason, draft }
+  revision: { type: Object, default: () => ({ editable: false, blockReason: '', draft: null }) },
 })
-const emit = defineEmits(['seek', 'play-dub'])
+const emit = defineEmits(['seek', 'play-dub', 'set-text', 'set-voice'])
+
+const cueOnlyReplaced = ref(false)
+const editingCues = ref(new Set())
+const voiceOpen = ref({})
+const voiceQuery = ref({})
+const previewKey = ref('')
+
+// Only editable while the loaded stage data belongs to the selected task, so a stale
+// previous-task response can never write base values into the new task's draft.
+const detailMatchesTask = computed(() => detail.value?.task_id === props.selectedTask?.id)
+const canEdit = computed(() =>
+  !!props.revision?.editable && props.scope === 'language' && !loading.value && detailMatchesTask.value,
+)
+// Per-view UI state is keyed by cue/speaker ids that can repeat across tasks.
+watch(() => props.selectedTask?.id, () => {
+  editingCues.value = new Set()
+  voiceOpen.value = {}
+  voiceQuery.value = {}
+  previewKey.value = ''
+  cueOnlyReplaced.value = false
+})
+const textDraft = (cueId) => props.revision?.draft?.text?.[cueId]
+const voiceDraft = (spId) => props.revision?.draft?.voice?.[spId]
+function currentCueText(cue) {
+  const d = textDraft(cue.id)
+  return d ? d.value : (cue.translated_text ?? '')
+}
+function cueTextState(cue) {
+  const d = textDraft(cue.id)
+  return d ? textState(d) : 'same'
+}
+function cueUnsaved(cue) {
+  const st = cueTextState(cue)
+  return st !== 'same'
+}
+function toggleCueEdit(cue) {
+  const next = new Set(editingCues.value)
+  if (next.has(cue.id)) next.delete(cue.id)
+  else next.add(cue.id)
+  editingCues.value = next
+}
+function onCueInput(cue, value) {
+  emit('set-text', cue.id, value, cue.translated_text ?? '')
+}
+function restoreSuggestion(cue) {
+  emit('set-text', cue.id, cue.compliance.suggested_text ?? '', cue.translated_text ?? '')
+}
+function resetCue(cue) {
+  emit('set-text', cue.id, null, cue.translated_text ?? '')
+}
+function textErrorText(state) {
+  if (state === 'empty') return t('localization.revise.textEmpty')
+  if (state === 'long') return t('localization.revise.textTooLong', { max: REVISE_TEXT_MAX })
+  return ''
+}
+
+function voiceOptions(sp) {
+  const opts = stageData.value?.voice_options || []
+  const q = (voiceQuery.value[sp.id] || '').trim().toLowerCase()
+  if (!q) return opts
+  return opts.filter(o => `${o.name || ''} ${o.id || ''}`.toLowerCase().includes(q))
+}
+function voiceNameOf(id) {
+  const o = (stageData.value?.voice_options || []).find(v => v.id === id)
+  return o?.name || id
+}
+function toggleVoicePanel(sp) {
+  voiceOpen.value = { ...voiceOpen.value, [sp.id]: !voiceOpen.value[sp.id] }
+}
+function chooseVoice(sp, opt) {
+  emit('set-voice', sp.id, opt.id === sp.voice_id ? null : opt.id, sp.voice_id)
+}
+function clearVoice(sp) {
+  emit('set-voice', sp.id, null, sp.voice_id)
+}
+function togglePreview(sp, opt) {
+  const key = `${sp.id}:${opt.id}`
+  previewKey.value = previewKey.value === key ? '' : key
+}
 
 const loading = ref(false)
 const loadError = ref('')
@@ -42,7 +124,7 @@ const refreshKey = computed(() => {
   if (!props.batch || !props.stage) return ''
   if (props.scope === 'shared') {
     const st = props.batch.shared_steps?.[props.stage] || {}
-    return `s:${props.batch.id}:${props.stage}:${props.batch.shared_stage}:${st.finished_at || ''}:${st.current || ''}`
+    return `s:${props.batch.id}:${props.stage}:${props.batch.shared_stage}:${st.finished_at || ''}:${st.current ?? ''}:${st.phase || ''}:${st.segment ?? ''}`
   }
   const task = props.selectedTask
   if (!task) return ''
@@ -102,6 +184,19 @@ const filteredCues = computed(() => {
   )
 })
 
+const compliancePolicy = computed(() => stageData.value?.language_compliance || null)
+const replacedCount = computed(() => (stageData.value?.cues || []).filter(c => c.compliance).length)
+const translateCues = computed(() => {
+  const q = cueQuery.value.trim().toLowerCase()
+  return (stageData.value?.cues || []).filter((c) => {
+    if (cueOnlyReplaced.value && !c.compliance) return false
+    if (!q) return true
+    const cp = c.compliance || {}
+    return [c.source_text, c.translated_text, c.speaker, c.role_label, cp.original_text, cp.suggested_text, cp.reason]
+      .some(v => (v || '').toLowerCase().includes(q))
+  })
+})
+
 function openLightbox(url, speakerLabel, tsMs) {
   lightboxItem.value = { url, speakerLabel, tsMs }
   lightboxDialog.value?.showModal()
@@ -121,6 +216,14 @@ function onLightboxPointerUp(e) {
     }
   }
 }
+
+const phaseText = computed(() => {
+  const step = detail.value?.step
+  if (!step?.phase) return ''
+  const key = `localization.phases.${step.phase}`
+  const text = t(key, { segment: step.segment ?? '' })
+  return text === key ? '' : text
+})
 
 function genderText(g) {
   return t(`localization.inspector.genderMap.${g || 'unknown'}`)
@@ -175,8 +278,8 @@ function confText(c) {
     </div>
 
     <div v-else-if="detail && !detail.available" class="rounded-xl border border-dashed border-zinc-800 bg-zinc-950/40 px-4 py-6 text-center text-xs text-zinc-400">
-      <div v-if="detail.step?.phase && t(`localization.phases.${detail.step.phase}`) !== `localization.phases.${detail.step.phase}`" class="mb-1 text-indigo-300">
-        {{ t(`localization.phases.${detail.step.phase}`) }}
+      <div v-if="phaseText" class="mb-1 text-indigo-300">
+        {{ phaseText }}
       </div>
       {{ t('localization.noStageDetail') }}
     </div>
@@ -446,6 +549,28 @@ function confText(c) {
           class="min-h-8 w-60 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-xs text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
         />
       </div>
+
+      <!-- Language compliance policy + replacement summary -->
+      <div v-if="compliancePolicy" class="space-y-2 rounded-lg border border-indigo-500/30 bg-indigo-500/5 px-3 py-2.5 text-xs">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-medium text-indigo-300">{{ t('localization.compliance.policyTitle') }}</span>
+          <span v-if="compliancePolicy.audience" class="rounded bg-zinc-800 px-2 py-0.5 text-zinc-200">
+            {{ t('localization.compliance.policyAudience') }}: {{ t(`localization.compliance.audienceMap.${compliancePolicy.audience}`) }}
+          </span>
+          <span v-if="compliancePolicy.region" class="rounded bg-zinc-800 px-2 py-0.5 text-zinc-200">
+            {{ t('localization.compliance.policyRegion') }}: {{ compliancePolicy.region }}
+          </span>
+          <span class="font-mono text-zinc-300">{{ t('localization.compliance.records', { count: replacedCount }) }}</span>
+          <label class="ml-auto flex cursor-pointer items-center gap-1.5 text-zinc-300">
+            <input v-model="cueOnlyReplaced" type="checkbox" class="accent-indigo-500" />
+            {{ t('localization.compliance.onlyReplaced') }}
+          </label>
+        </div>
+        <p class="text-[11px] text-zinc-500">{{ t('localization.compliance.disclaimer') }}</p>
+        <p v-if="!replacedCount" class="text-[11px] text-zinc-400">{{ t('localization.compliance.none') }}</p>
+        <p v-if="replacedCount && !canEdit && revision?.blockReason" class="text-[11px] text-amber-300">{{ revision.blockReason }}</p>
+      </div>
+
       <div tabindex="0" role="region" :aria-label="t('localization.stages.translate')"
         class="vh-table-region max-h-96 overflow-y-auto border border-zinc-800 bg-zinc-950/50">
         <table class="vh-table text-left text-xs">
@@ -458,7 +583,7 @@ function confText(c) {
             </tr>
           </thead>
           <tbody class="divide-y divide-zinc-800/70">
-            <tr v-for="cue in filteredCues" :key="cue.id" class="hover:bg-zinc-800/40">
+            <tr v-for="cue in translateCues" :key="cue.id" class="align-top hover:bg-zinc-800/40">
               <td class="px-3 py-2 font-mono">
                 <button type="button" @click="emit('seek', cue.start_ms)" class="text-indigo-400 hover:underline">
                   {{ fmtMs(cue.start_ms) }}
@@ -466,7 +591,65 @@ function confText(c) {
               </td>
               <td class="px-3 py-2 text-zinc-400">{{ cue.role_label || cue.speaker || '—' }}</td>
               <td class="px-3 py-2 text-zinc-400">{{ cue.source_text }}</td>
-              <td class="px-3 py-2 text-zinc-100">{{ cue.translated_text }}</td>
+              <td class="px-3 py-2 text-zinc-100">
+                <template v-if="cue.compliance">
+                  <div class="mb-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span class="rounded bg-indigo-500/15 px-1.5 py-0.5 text-indigo-300">
+                      {{ t(`localization.compliance.basis.${cue.compliance.basis || 'both'}`) }}
+                    </span>
+                    <span v-if="cue.compliance.edited" class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300">
+                      {{ t('localization.compliance.manualBadge') }}
+                    </span>
+                    <span v-if="cueUnsaved(cue)" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
+                      {{ t('localization.compliance.unsavedBadge') }}
+                    </span>
+                  </div>
+                  <div class="text-[11px] text-zinc-500">
+                    {{ t('localization.compliance.originalText') }}：<span class="line-through decoration-zinc-600">{{ cue.compliance.original_text }}</span>
+                  </div>
+                  <div class="mt-0.5">
+                    <span class="text-[11px] text-zinc-500">{{ t('localization.compliance.replacedText') }}：</span>{{ cue.translated_text }}
+                  </div>
+                  <div v-if="cue.compliance.reason" class="mt-0.5 text-[11px] text-zinc-400">
+                    {{ t('localization.compliance.reason') }}：{{ cue.compliance.reason }}
+                  </div>
+                  <div v-if="cue.compliance.edited && cue.compliance.suggested_text" class="mt-0.5 text-[11px] text-zinc-500">
+                    {{ t('localization.compliance.modelSuggestion') }}：{{ cue.compliance.suggested_text }}
+                  </div>
+                  <div v-if="canEdit" class="mt-1.5 space-y-1.5">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <button type="button" @click="toggleCueEdit(cue)" :aria-expanded="editingCues.has(cue.id)"
+                        class="rounded border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-300 hover:border-indigo-500/60">
+                        {{ t('localization.revise.editText') }}
+                      </button>
+                      <button v-if="(cue.compliance.suggested_text ?? '') !== currentCueText(cue)" type="button" @click="restoreSuggestion(cue)"
+                        class="rounded border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-300 hover:border-indigo-500/60">
+                        {{ t('localization.compliance.restoreSuggestion') }}
+                      </button>
+                      <button v-if="textDraft(cue.id)" type="button" @click="resetCue(cue)"
+                        class="rounded border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-400 hover:border-zinc-500">
+                        {{ t('localization.revise.reset') }}
+                      </button>
+                    </div>
+                    <template v-if="editingCues.has(cue.id) || textDraft(cue.id)">
+                      <textarea
+                        :value="currentCueText(cue)"
+                        rows="2"
+                        :aria-label="t('localization.revise.editText')"
+                        :aria-invalid="cueTextState(cue) === 'empty' || cueTextState(cue) === 'long'"
+                        @input="onCueInput(cue, $event.target.value)"
+                        class="w-full rounded-lg border bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus:outline-none"
+                        :class="textErrorText(cueTextState(cue)) ? 'border-red-500/60' : 'border-zinc-700 focus:border-indigo-500'"
+                      />
+                      <div class="flex justify-between text-[10px]">
+                        <span class="text-red-300">{{ textErrorText(cueTextState(cue)) }}</span>
+                        <span class="font-mono text-zinc-500">{{ currentCueText(cue).trim().length }} / {{ REVISE_TEXT_MAX }}</span>
+                      </div>
+                    </template>
+                  </div>
+                </template>
+                <template v-else>{{ cue.translated_text }}</template>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -481,6 +664,9 @@ function confText(c) {
           {{ t(`localization.speakerMethods.${stageData.speaker_detection.method}`) }}
         </span>
       </div>
+      <p v-if="stageData.voice_revision_error" class="text-[11px] text-amber-300">
+        {{ t('localization.revise.voiceUnavailable', { reason: stageData.voice_revision_error }) }}
+      </p>
       <div class="grid gap-3 md:grid-cols-2">
         <div
           v-for="(sp, idx) in (stageData.speakers || [])"
@@ -515,6 +701,72 @@ function confText(c) {
           </p>
           <div v-if="sp.sample_audio_url">
             <audio :ref="registerAudio" controls preload="metadata" :src="sp.sample_audio_url" @play="onAudioPlay" class="h-8 w-full" />
+          </div>
+
+          <!-- Per-task voice revision (does not touch global settings) -->
+          <div class="space-y-1.5 border-t border-zinc-800/80 pt-2 text-[11px]">
+            <div class="flex flex-wrap items-center gap-1.5 text-zinc-400">
+              <span>{{ t('localization.revise.voiceCurrent') }}：<span class="text-zinc-200">{{ sp.voice_name || sp.name || sp.voice_id }}</span></span>
+              <span class="rounded-full px-2 py-0.5 text-[10px]"
+                :class="sp.manual_voice ? 'bg-emerald-500/15 text-emerald-300' : 'bg-zinc-800 text-zinc-400'">
+                {{ sp.manual_voice ? t('localization.revise.voiceManual') : t('localization.revise.voiceAuto') }}
+              </span>
+              <span v-if="voiceState(voiceDraft(sp.id)) === 'changed'" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                {{ t('localization.compliance.unsavedBadge') }}
+              </span>
+            </div>
+            <template v-if="canEdit && !stageData.voice_revision_error">
+              <div v-if="voiceState(voiceDraft(sp.id)) === 'changed'" class="flex flex-wrap items-center gap-2 text-amber-200">
+                <span>{{ t('localization.revise.voiceDraft', { name: voiceNameOf(voiceDraft(sp.id).value) }) }}</span>
+                <button type="button" @click="clearVoice(sp)" class="rounded border border-zinc-700 px-2 py-0.5 text-zinc-300 hover:border-zinc-500">
+                  {{ t('localization.revise.voiceKeep') }}
+                </button>
+              </div>
+              <button type="button" @click="toggleVoicePanel(sp)" :aria-expanded="!!voiceOpen[sp.id]"
+                class="rounded border border-zinc-700 px-2 py-0.5 text-zinc-300 hover:border-indigo-500/60">
+                {{ t('localization.revise.voiceChange') }}
+              </button>
+              <div v-if="voiceOpen[sp.id]" class="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-900/60 p-2">
+                <template v-if="(stageData.voice_options || []).length">
+                  <input
+                    v-model="voiceQuery[sp.id]"
+                    type="search"
+                    :placeholder="t('localization.revise.voiceSearch')"
+                    class="min-h-7 w-full rounded border border-zinc-700 bg-zinc-950 px-2 text-xs text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                  />
+                  <ul class="max-h-44 space-y-1 overflow-y-auto pr-1">
+                    <li v-for="opt in voiceOptions(sp)" :key="opt.id" class="rounded border border-zinc-800 px-2 py-1">
+                      <div class="flex items-center justify-between gap-2">
+                        <div class="min-w-0">
+                          <div class="truncate text-zinc-200">{{ opt.name || opt.id }}</div>
+                          <div class="truncate font-mono text-[10px] text-zinc-500">{{ opt.id }}</div>
+                        </div>
+                        <div class="flex shrink-0 items-center gap-1">
+                          <button v-if="opt.preview_url" type="button" @click="togglePreview(sp, opt)"
+                            class="rounded border border-zinc-700 px-2 py-0.5 text-zinc-300 hover:border-indigo-500/60">
+                            {{ t('localization.revise.voicePreview') }}
+                          </button>
+                          <button type="button" @click="chooseVoice(sp, opt)"
+                            :aria-pressed="(voiceDraft(sp.id)?.value || sp.voice_id) === opt.id"
+                            class="rounded border px-2 py-0.5"
+                            :class="(voiceDraft(sp.id)?.value || sp.voice_id) === opt.id
+                              ? 'border-indigo-500 bg-indigo-500/20 text-indigo-300'
+                              : 'border-zinc-700 text-zinc-300 hover:border-indigo-500/60'">
+                            {{ opt.id === sp.voice_id
+                              ? t('localization.revise.voiceCurrent')
+                              : (voiceDraft(sp.id)?.value === opt.id ? t('localization.revise.voiceSelected') : t('localization.revise.voiceUse')) }}
+                          </button>
+                        </div>
+                      </div>
+                      <audio v-if="previewKey === `${sp.id}:${opt.id}`" :ref="registerAudio" :src="opt.preview_url" controls autoplay
+                        @play="onAudioPlay" class="mt-1 h-8 w-full" />
+                    </li>
+                  </ul>
+                </template>
+                <p v-else class="text-zinc-500">{{ t('localization.revise.voiceNoOptions') }}</p>
+                <p class="text-[10px] text-zinc-500">{{ t('localization.revise.voiceNote') }}</p>
+              </div>
+            </template>
           </div>
         </div>
       </div>

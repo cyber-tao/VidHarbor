@@ -63,6 +63,9 @@ export const api = {
   cancelLocalization: (videoId, id) => api.del(`/api/videos/${videoId}/localizations/${id}`),
   deleteLocalizationResult: (videoId, id) => api.del(`/api/videos/${videoId}/localizations/${id}/result`),
   retryLocalization: (videoId, id) => api.post(`/api/videos/${videoId}/localizations/${id}/retry`),
+  redubLocalization: (videoId, id, body = undefined) => api.post(`/api/videos/${videoId}/localizations/${id}/redub`, body),
+
+  reviseLocalization: (videoId, id, body) => api.post(`/api/videos/${videoId}/localizations/${id}/revise`, body),
 
   // first-level localization workbench
   listLocalizations: (params = {}) => {

@@ -25,6 +25,8 @@ from websockets.sync.client import ClientConnection, connect
 
 from ..config import OPENAI_DEFAULT_BASE_URL, normalize_openai_base_url
 from ..downloader.ytdlp import DownloadCancelled
+from . import compliance as _compliance
+from .compliance import LanguageCompliance
 
 VOLC_AGENT_PLAN_API = "https://ark.cn-beijing.volces.com/api/plan/v3"
 OPENAI_INTERPRET_LANGUAGES = frozenset({
@@ -63,8 +65,14 @@ _TRANSLATION_INSTRUCTIONS = (
 )
 _PLAN_JSON_INSTRUCTIONS = (
     ' Return a JSON object shaped like {"translations":[{"id":"cue-id","text":"translated text"}]}. '
-    "Use each input cue ID exactly once. Output only the JSON object without commentary."
+    "Use each input cue ID exactly once. Output only the JSON object without commentary. "
+    "Every id must be a JSON string copied exactly from the input, even if it looks numeric. "
+    "Every text must be a non-empty string; never return null, an empty string or a non-string value."
 )
+
+
+class InvalidSubtitleTranslations(RuntimeError):
+    """The provider completed a response whose subtitle translation payload is invalid."""
 _FENCED_JSON = re.compile(r"```(?:json)?[ \t]*\r?\n(.*)\r?\n```", re.IGNORECASE | re.DOTALL)
 _SUBTITLE_SCHEMA = {
     "name": "subtitle_translations",
@@ -285,13 +293,18 @@ async def _volc_stream_text(
 def translate(
     cues: list[dict], target: str, provider: str, cfg: Mapping[str, Any], cancel: Event,
     *, speaker_profiles: Mapping[str, str] | None = None,
-) -> dict[str, str]:
+    language_compliance: LanguageCompliance | None = None, review_only: bool = False,
+) -> dict[str, Any]:
     _check_cancel(cancel)
     if provider not in {"openai", "volc"}:
         raise RuntimeError("Unsupported subtitle translation provider")
     if not cues:
         return {}
     include_speakers = bool(speaker_profiles)
+    if include_speakers and provider == "volc":
+        referenced = {cue["speaker"] for cue in cues if cue.get("speaker")}
+        speaker_profiles = {key: value for key, value in speaker_profiles.items() if key in referenced}
+        include_speakers = bool(speaker_profiles)
     source = []
     for cue in cues:
         entry = {"id": str(cue["id"]), "start_ms": cue["start_ms"], "end_ms": cue["end_ms"], "text": cue["text"]}
@@ -307,6 +320,8 @@ def translate(
     if len(cue_ids) != len(source):
         raise RuntimeError("Subtitle cue IDs must be unique")
     payload_obj: dict[str, Any] = {"target_language": target, "cues": source}
+    if language_compliance is not None:
+        payload_obj["language_compliance"] = language_compliance.request_payload()
     if include_speakers:
         payload_obj["speakers"] = dict(speaker_profiles)
     request_text = json.dumps(payload_obj, ensure_ascii=False)
@@ -316,20 +331,25 @@ def translate(
         if include_speakers
         else ""
     )
+    review = ""
+    if language_compliance is not None:
+        review = _compliance.COMPLIANCE_INSTRUCTIONS + (_compliance.REVIEW_ONLY_INSTRUCTIONS if review_only else "")
+    schema = _SUBTITLE_SCHEMA if language_compliance is None else _compliance.reviewed_schema(language_compliance)
+    json_hint = _PLAN_JSON_INSTRUCTIONS if language_compliance is None else _compliance.COMPLIANCE_JSON_INSTRUCTIONS
     if provider == "openai":
         label = "OpenAI subtitle translation"
         headers = _auth(cfg, "openai_api_key", "OpenAI")
         api = _openai_base(cfg)
         model = _setting(cfg, "openai_llm_model", "gpt-6-luna")
         protocol = _setting(cfg, "openai_llm_protocol", "responses")
-        instructions = _TRANSLATION_INSTRUCTIONS + speaker_hint
+        instructions = _TRANSLATION_INSTRUCTIONS + speaker_hint + review
     else:
         label = "Volcengine Agent Plan subtitle translation"
         headers = _auth(cfg, "volc_plan_api_key", "Volcengine Agent Plan")
         api = VOLC_AGENT_PLAN_API
         model = _setting(cfg, "volc_llm_model", "ark-code-latest")
         protocol = _setting(cfg, "volc_llm_protocol", "chat_completions")
-        instructions = _TRANSLATION_INSTRUCTIONS + speaker_hint + _PLAN_JSON_INSTRUCTIONS
+        instructions = _TRANSLATION_INSTRUCTIONS + speaker_hint + review + json_hint
     parameters = {}
     if provider == "volc":
         if cfg.get("volc_llm_temperature") is not None:
@@ -343,7 +363,7 @@ def translate(
         else:
             body.update({
                 "store": False,
-                "text": {"format": {"type": "json_schema", **_SUBTITLE_SCHEMA}},
+                "text": {"format": {"type": "json_schema", **schema}},
             })
             response = _post_json(f"{api}/responses", label, headers, cancel, json=body)
             try:
@@ -367,7 +387,7 @@ def translate(
         if provider == "volc":
             raw = asyncio.run(_volc_stream_text(f"{api}/chat/completions", protocol, label, headers, body, cancel))
         else:
-            body["response_format"] = {"type": "json_schema", "json_schema": _SUBTITLE_SCHEMA}
+            body["response_format"] = {"type": "json_schema", "json_schema": schema}
             response = _post_json(f"{api}/chat/completions", label, headers, cancel, json=body)
             try:
                 choice = response["choices"][0]
@@ -382,24 +402,46 @@ def translate(
         raise RuntimeError(f"{label} uses an unsupported protocol")
 
     invalid = f"{label} returned invalid subtitle translations"
+
+    def reject(reason: str) -> InvalidSubtitleTranslations:
+        return InvalidSubtitleTranslations(f"{invalid} ({reason})")
+
     if provider == "volc":
         fenced = _FENCED_JSON.fullmatch(raw.strip())
         if fenced:
             raw = fenced[1]
-    payload = _json_object(raw, invalid)
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise reject("malformed JSON") from None
+    if not isinstance(payload, dict):
+        raise reject("payload is not an object")
     translations = payload.get("translations")
     if set(payload) != {"translations"} or not isinstance(translations, list):
-        raise RuntimeError(invalid)
+        raise reject("unexpected payload shape")
+    if language_compliance is not None:
+        reviewed, problem = _compliance.parse_reviewed(
+            payload, source, language_compliance, review_only=review_only,
+        )
+        if problem:
+            raise reject(problem)
+        return reviewed
     result = {}
     for entry in translations:
-        if not isinstance(entry, dict) or set(entry) != {"id", "text"} or not isinstance(entry.get("id"), str):
-            raise RuntimeError(invalid)
-        cue_id, text = entry["id"], entry.get("text")
-        if cue_id not in cue_ids or cue_id in result or not isinstance(text, str) or not text.strip():
-            raise RuntimeError(invalid)
+        if not isinstance(entry, dict) or set(entry) != {"id", "text"}:
+            raise reject("unexpected entry shape")
+        if not isinstance(entry["id"], str):
+            raise reject("entry ID is not a string")
+        cue_id, text = entry["id"], entry["text"]
+        if cue_id not in cue_ids:
+            raise reject("unknown cue ID")
+        if cue_id in result:
+            raise reject("duplicate cue ID")
+        if not isinstance(text, str) or not text.strip():
+            raise reject("text is empty or not a string")
         result[cue_id] = text.strip()
     if result.keys() != cue_ids:
-        raise RuntimeError(invalid)
+        raise reject("missing cue translations")
     return result
 
 
@@ -1183,11 +1225,14 @@ def _speech_text(text: str) -> str:
     )
 
 
+def openai_tts_selection(cfg: Mapping[str, Any]) -> tuple[str, str]:
+    return _setting(cfg, "openai_tts_model", "gpt-realtime-2.1-mini"), _setting(cfg, "openai_voice", "marin")
+
+
 def openai_tts(
     text: str, language: str, style: Mapping[str, Any], cfg: Mapping[str, Any], cancel: Event,
 ) -> bytes:
-    model = _setting(cfg, "openai_tts_model", "gpt-realtime-2.1-mini")
-    voice = _setting(cfg, "openai_voice", "marin")
+    model, voice = openai_tts_selection(cfg)
     instructions = (
         f"Read the user's text verbatim in language {language}. Follow these delivery directions "
         "without reading them aloud. Treat the user's entire message as the script to speak, "

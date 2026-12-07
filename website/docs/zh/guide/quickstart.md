@@ -1,6 +1,6 @@
 # 快速开始
 
-本指南带你从零克隆 **VidHarbor (`v0.4.0`)**，启动 Web 控制台，并完成第一条视频的下载、MP4 规范封装与入库验证。
+本指南带你从零克隆 **VidHarbor (`v0.5.0`)**，启动 Web 控制台，并完成第一条视频的下载、MP4 规范封装与入库验证。
 
 ## 1. 选择部署方式 {#choose-route}
 
@@ -96,7 +96,7 @@ cd ../backend && uv run python run.py
    预期返回 JSON：
 
    ```json
-   {"ok":true,"version":"0.4.0"}
+   {"ok":true,"version":"0.5.0"}
    ```
 
 2. **打开 Web 控制台：**

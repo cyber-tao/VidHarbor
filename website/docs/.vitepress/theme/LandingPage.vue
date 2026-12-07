@@ -16,7 +16,7 @@ defineProps({
       <section class="vh-hero-section">
         <div class="vh-hero-topline">
           <span class="vh-brand-name">VidHarbor · 影坞</span>
-          <span class="vh-version-badge">v0.4.0</span>
+          <span class="vh-version-badge">v0.5.0</span>
         </div>
         <h1 class="vh-hero-headline">Self-Hosted Multi-Platform Video Library</h1>
 
@@ -325,7 +325,7 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
       <section class="vh-hero-section">
         <div class="vh-hero-topline">
           <span class="vh-brand-name">VidHarbor · 影坞</span>
-          <span class="vh-version-badge">v0.4.0</span>
+          <span class="vh-version-badge">v0.5.0</span>
         </div>
         <h1 class="vh-hero-headline">自托管多平台本地视频库</h1>
 

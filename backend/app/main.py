@@ -21,7 +21,7 @@ from .scheduler import start_scheduler
 setup_logging()
 log = logging.getLogger("vidharbor.main")
 settings = get_settings()
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 
 def _startup_checks() -> None:

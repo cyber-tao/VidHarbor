@@ -1,6 +1,6 @@
 # REST 与 SSE 接口参考
 
-所有接口由 FastAPI 应用（`backend/app/main.py`，版本 `0.4.0`）提供。API 返回的所有时间字段均为带显式 UTC 偏移量的 ISO-8601 字符串（如 `2026-10-24T02:00:00.000+00:00`）。
+所有接口由 FastAPI 应用（`backend/app/main.py`，版本 `0.5.0`）提供。API 返回的所有时间字段均为带显式 UTC 偏移量的 ISO-8601 字符串（如 `2026-10-24T02:00:00.000+00:00`）。
 
 ## 1. 访问令牌与会话鉴权 (`backend/app/api/access.py`) {#auth-session}
 
@@ -11,7 +11,7 @@
 
 | 方法与路径 | 是否需鉴权 | 说明 |
 | --- | --- | --- |
-| `GET /api/health` | 否 | 健康检查，返回 `{"ok": true, "version": "0.4.0"}` |
+| `GET /api/health` | 否 | 健康检查，返回 `{"ok": true, "version": "0.5.0"}` |
 | `GET /api/auth/session` | 否 | 返回 `{"required": bool, "authenticated": bool}` |
 | `POST /api/auth/session` | 否 | 请求体 `{"token": "..."}`，使用 `hmac.compare_digest` 校验并下发 30 天有效期的 `HttpOnly` `vidharbor_session` Cookie |
 | `DELETE /api/auth/session` | 否 | 清除 `vidharbor_session` 会话 Cookie |
@@ -44,10 +44,14 @@
 | --- | --- |
 | `GET /api/videos/{video_id}/localizations/source` | 返回源音轨、内嵌文本字幕、服务配置状态和语种能力 |
 | `GET /api/videos/{video_id}/localizations` | 返回 `{"tasks": [...]}`，每个目标语种一条记录，已完成记录含产物地址 |
-| `POST /api/videos/{video_id}/localizations` | 按 `target_languages` 排队，`mode` 可选 `subtitle`、`dub`、`interpret`。源轨可指定 `audio_stream`、`source_language` 以及 `subtitle_id` 或 `subtitle_stream`。`llm_provider`、`asr_provider` 和 `tts_provider` 可选 `openai` 或 `volc`。`interpret` 使用设置中的 OpenAI 原声传译协议。使用已授权的 OpenAI 自定义音色需要 `clone_authorized: true` |
+| `POST /api/videos/{video_id}/localizations` | 按 `target_languages` 排队，`mode` 可选 `subtitle`、`dub`、`interpret`。可指定 `audio_stream`、`source_language` 以及 `subtitle_id` 或 `subtitle_stream`。`llm_provider`、`asr_provider` 和 `tts_provider` 可选 `openai` 或 `volc`。`interpret_provider` 选择 OpenAI 原声直译或火山原声参考配音，省略则自动选择。使用已授权的 OpenAI 自定义音色需要 `clone_authorized: true` |
 | `DELETE /api/videos/{video_id}/localizations/{task_id}` | 取消排队中或运行中的任务 |
-| `POST /api/videos/{video_id}/localizations/{task_id}/retry` | 将失败或取消的任务重新排队。原声传译任务可在请求体填写 `interpret_protocol`，为此任务选择 `realtime_translate` 或 `chat_audio`。 |
+| `POST /api/videos/{video_id}/localizations/{task_id}/retry` | 将失败或取消的任务重新排队。OpenAI 原声直译可通过 `interpret_protocol` 选择 `realtime_translate` 或 `chat_audio` |
+| `POST /api/videos/{video_id}/localizations/{task_id}/redub` | 为已完成的火山原声参考配音重新识别说话人，并将新版配音加入队列。可用 `max_speakers` 设置人数上限（1–32） |
+| `POST /api/videos/{video_id}/localizations/{task_id}/revise` | 为已完成的结果创建新版本，返回 `202` 及 `batch`、`tasks`。可传按说话人 ID 指定的 `voice_overrides`（支持的火山配音）和／或按字幕段 ID 指定的 `text_overrides`（已有合规替换记录）。保留原结果 |
 | `GET /api/videos/{video_id}/localizations/{task_id}/{filename}` | 提供已完成的 MP4、SRT、VTT，支持 Range。加 `?download=true` 按附件下载 |
+
+创建任务时可传 `language_compliance`，例如 `{"audience":"teen","region":"JP"}`，让翻译模型给出措辞替换建议。需提供 `audience`（`all_ages`、`teen` 或 `adult`）、`region`，或同时提供两项。OpenAI 原声直译不支持该选项。工作台的翻译阶段会显示替换及原因；模型审校不等于法律合规判定。
 
 `localization` SSE 事件与任务列表返回相同的单语种任务状态。`fallback_ranges` 记录历史结果或同语种配音中保留原声的区间，每项为 `{start_ms, end_ms}`，单位为毫秒。连续回退的台词间隔不超过 1.2 秒时会连同句间原声合为一个区间。没有区间记录时返回空数组。
 

@@ -1,10 +1,11 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useMessage } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
 import { fmtDateTime, fmtDuration, languageLabel, platformLabel } from '../format.js'
 import { t } from '../i18n.js'
+import { buildRevisePayload, emptyDraft, REVISE_TEXT_MAX, summarizeDraft } from '../localizationRevise.js'
 import { useEvents } from '../stores.js'
 import LocalizationCreateDialog from '../components/LocalizationCreateDialog.vue'
 import LocalizationStageInspector from '../components/LocalizationStageInspector.vue'
@@ -406,6 +407,149 @@ async function confirmDeleteBatch() {
 
 const isBatchActive = (b) => b && ['pending', 'running'].includes(b.status)
 const hasFailedTasks = (b) => b && (b.tasks || []).some(task => ['failed', 'canceled'].includes(task.status))
+
+// Re-dub with the saved translation (completed Volcengine original-voice tasks only)
+const redubDialog = ref(null)
+const redubTitleId = 'vh-redub-title'
+const redubBusy = ref(false)
+const redubError = ref('')
+const redubLimitMode = ref('auto') // 'auto' | 'limit'
+const redubMaxSpeakers = ref('')
+let redubPointerOutside = false
+
+const canRedub = (task) => !!task && task.status === 'completed' && task.mode === 'interpret'
+  && task.interpret_provider === 'volc' && task.providers?.asr === 'volc'
+const redubTask = computed(() => (canRedub(selectedTask.value) ? selectedTask.value : null))
+
+function openRedubDialog() {
+  redubError.value = ''
+  redubLimitMode.value = 'auto'
+  redubMaxSpeakers.value = ''
+  redubDialog.value?.showModal()
+}
+function closeRedubDialog() {
+  if (redubBusy.value) return
+  redubDialog.value?.close()
+}
+function onRedubPointerDown(e) {
+  if (e.target !== redubDialog.value) { redubPointerOutside = false; return }
+  const r = redubDialog.value.getBoundingClientRect()
+  redubPointerOutside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
+}
+function onRedubPointerUp(e) {
+  if (redubPointerOutside && e.target === redubDialog.value) closeRedubDialog()
+  redubPointerOutside = false
+}
+async function submitRedub() {
+  const task = redubTask.value
+  if (!task || redubBusy.value) return
+  let body
+  if (redubLimitMode.value === 'limit') {
+    const n = Number(redubMaxSpeakers.value)
+    if (redubMaxSpeakers.value === '' || !Number.isInteger(n) || n < 1 || n > 32) return
+    body = { max_speakers: n }
+  }
+  redubBusy.value = true
+  redubError.value = ''
+  try {
+    const res = await api.redubLocalization(task.video_id, task.id, body)
+    if (res?.batch) {
+      events.localizationBatches[res.batch.id] = res.batch
+      redubBusy.value = false
+      redubDialog.value?.close()
+      selectBatch(res.batch)
+      message.success(t('localization.redub.started'))
+    }
+  } catch (e) {
+    redubError.value = e.message
+  } finally {
+    redubBusy.value = false
+  }
+}
+
+// Revise a completed task (compliance text overrides / voice overrides). Drafts are isolated per source task
+// and survive stage/task switching; they are only cleared on success or explicit discard.
+const drafts = reactive({})
+const reviseErrors = reactive({})
+const reviseBusyTaskId = ref(null)
+
+const currentDraft = computed(() => (selectedTask.value ? drafts[selectedTask.value.id] || null : null))
+const draftSummary = computed(() => summarizeDraft(currentDraft.value))
+const hasDraftEntries = computed(() => {
+  const d = currentDraft.value
+  return !!d && (Object.keys(d.text).length > 0 || Object.keys(d.voice).length > 0)
+})
+const videoBusy = computed(() => {
+  const vid = selectedBatch.value?.video_id
+  return allBatches.value.some(b => b.video_id === vid && isBatchActive(b))
+})
+const reviseSubmitting = computed(() => reviseBusyTaskId.value != null)
+const revisionProp = computed(() => {
+  const task = selectedTask.value
+  const completed = !!task && task.status === 'completed'
+  return {
+    editable: completed && !reviseSubmitting.value,
+    blockReason: completed ? '' : t('localization.revise.onlyCompleted'),
+    draft: currentDraft.value,
+  }
+})
+const reviseBlockReason = computed(() => {
+  if (reviseSubmitting.value) return t('localization.revise.submitting')
+  if (videoBusy.value) return t('localization.revise.busy')
+  if (draftSummary.value.invalid > 0) return ''
+  if (draftSummary.value.changed === 0) return t('localization.revise.noChange')
+  return ''
+})
+const canSubmitRevise = computed(() =>
+  !reviseSubmitting.value && !videoBusy.value && draftSummary.value.invalid === 0 && draftSummary.value.changed > 0,
+)
+
+function ensureDraft(taskId) {
+  if (!drafts[taskId]) drafts[taskId] = emptyDraft()
+  return drafts[taskId]
+}
+function onSetText(cueId, value, base) {
+  const task = selectedTask.value
+  if (!task || reviseSubmitting.value) return
+  const draft = ensureDraft(task.id)
+  if (value === null) delete draft.text[cueId]
+  else draft.text[cueId] = { value, base }
+}
+function onSetVoice(speakerId, value, base) {
+  const task = selectedTask.value
+  if (!task || reviseSubmitting.value) return
+  const draft = ensureDraft(task.id)
+  if (value === null) delete draft.voice[speakerId]
+  else draft.voice[speakerId] = { value, base }
+}
+function discardDraft() {
+  const task = selectedTask.value
+  if (!task || reviseSubmitting.value) return
+  delete drafts[task.id]
+  delete reviseErrors[task.id]
+}
+async function submitRevise() {
+  const task = selectedTask.value
+  if (!task || !canSubmitRevise.value) return
+  const body = buildRevisePayload(drafts[task.id])
+  if (!Object.keys(body).length) return
+  reviseBusyTaskId.value = task.id
+  delete reviseErrors[task.id]
+  try {
+    const res = await api.reviseLocalization(task.video_id, task.id, body)
+    if (res?.batch) {
+      const batch = res.batch.tasks || !res.tasks ? res.batch : { ...res.batch, tasks: res.tasks }
+      events.localizationBatches[batch.id] = batch
+      delete drafts[task.id]
+      selectBatch(batch)
+      message.success(t('localization.revise.started'))
+    }
+  } catch (e) {
+    reviseErrors[task.id] = e.message
+  } finally {
+    reviseBusyTaskId.value = null
+  }
+}
 </script>
 
 <template>
@@ -703,7 +847,41 @@ const hasFailedTasks = (b) => b && (b.tasks || []).some(task => ['failed', 'canc
               <p v-if="selectedTask?.error" class="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
                 {{ languageLabel(selectedTask.language) }}: {{ selectedTask.error }}
               </p>
+              <div v-if="redubTask" class="flex justify-end">
+                <button type="button" :disabled="actionBusy || isBatchActive(selectedBatch)" @click="openRedubDialog"
+                  class="min-h-8 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 text-xs text-indigo-300 hover:bg-indigo-500/25 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400 disabled:opacity-40">
+                  {{ t('localization.redub.action') }}
+                </button>
+              </div>
             </div>
+          </section>
+
+          <!-- Draft revision bar (per source task) -->
+          <section v-if="hasDraftEntries" role="region" :aria-label="t('localization.revise.edit')"
+            class="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-medium text-amber-200">
+                {{ languageLabel(selectedTask?.language) }} · {{ t('localization.revise.draftCount', { count: draftSummary.changed }) }}
+              </span>
+              <div class="flex items-center gap-2">
+                <button type="button" :disabled="reviseSubmitting" @click="discardDraft"
+                  class="min-h-8 rounded-lg border border-zinc-700 px-3 text-zinc-300 hover:border-zinc-500 disabled:opacity-40">
+                  {{ t('localization.revise.discard') }}
+                </button>
+                <button type="button" :disabled="!canSubmitRevise" @click="submitRevise"
+                  class="min-h-8 rounded-lg bg-indigo-500 px-3 font-medium text-white hover:bg-indigo-400 disabled:opacity-40">
+                  {{ reviseSubmitting ? t('localization.revise.submitting') : t('localization.revise.submit') }}
+                </button>
+              </div>
+            </div>
+            <p v-if="draftSummary.invalid > 0" class="text-red-300">
+              {{ t('localization.revise.textEmpty') }} / {{ t('localization.revise.textTooLong', { max: REVISE_TEXT_MAX }) }}
+            </p>
+            <p v-else-if="reviseBlockReason" class="text-amber-300">{{ reviseBlockReason }}</p>
+            <p v-if="selectedTask && reviseErrors[selectedTask.id]" role="alert"
+              class="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-red-300">
+              {{ reviseErrors[selectedTask.id] }}
+            </p>
           </section>
 
           <!-- Clickable Stage Detail Inspector -->
@@ -712,8 +890,11 @@ const hasFailedTasks = (b) => b && (b.tasks || []).some(task => ['failed', 'canc
             :selected-task="selectedTask"
             :scope="inspectorScope"
             :stage="inspectorStage"
+            :revision="revisionProp"
             @seek="seekToMs"
             @play-dub="task => switchDubTrack(String(task.id))"
+            @set-text="onSetText"
+            @set-voice="onSetVoice"
           />
         </template>
       </main>
@@ -757,6 +938,70 @@ const hasFailedTasks = (b) => b && (b.tasks || []).some(task => ['failed', 'canc
           </button>
         </div>
       </div>
+    </dialog>
+
+    <!-- Re-dub with saved translation confirmation -->
+    <dialog
+      ref="redubDialog"
+      class="vh-dialog vh-dialog-sm"
+      closedby="any"
+      :aria-labelledby="redubTitleId"
+      @cancel="redubBusy && $event.preventDefault()"
+      @pointerdown="onRedubPointerDown"
+      @pointerup="onRedubPointerUp"
+    >
+      <form
+        class="rounded-2xl border border-zinc-700 bg-zinc-900 p-5 text-zinc-100 shadow-2xl space-y-4"
+        @submit.prevent="submitRedub"
+      >
+        <h3 :id="redubTitleId" class="text-sm font-semibold">{{ t('localization.redub.title') }}</h3>
+        <p class="text-xs leading-relaxed text-zinc-400">
+          {{ t('localization.redub.intro', { language: redubTask ? languageLabel(redubTask.language) : '' }) }}
+        </p>
+        <p class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-200">
+          {{ t('localization.redub.costNote') }}
+        </p>
+        <fieldset class="space-y-2 text-xs text-zinc-300">
+          <legend class="mb-1 font-medium text-zinc-200">{{ t('localization.redub.speakersLegend') }}</legend>
+          <label class="flex items-center gap-2">
+            <input v-model="redubLimitMode" type="radio" name="redub-speakers" value="auto" class="accent-indigo-500" />
+            <span>{{ t('localization.redub.auto') }}</span>
+          </label>
+          <label class="flex items-center gap-2">
+            <input v-model="redubLimitMode" type="radio" name="redub-speakers" value="limit" class="accent-indigo-500" />
+            <span>{{ t('localization.redub.limit') }}</span>
+          </label>
+          <div v-if="redubLimitMode === 'limit'" class="space-y-1 pl-6">
+            <label for="vh-redub-max-speakers" class="block text-zinc-300">{{ t('localization.redub.limitLabel') }}</label>
+            <input
+              id="vh-redub-max-speakers"
+              v-model="redubMaxSpeakers"
+              type="number"
+              min="1"
+              max="32"
+              step="1"
+              inputmode="numeric"
+              required
+              aria-describedby="vh-redub-limit-hint"
+              class="min-h-8 w-24 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+            />
+            <p id="vh-redub-limit-hint" class="text-[11px] text-zinc-500">{{ t('localization.redub.limitHint') }}</p>
+          </div>
+        </fieldset>
+        <p v-if="redubError" role="alert" class="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+          {{ redubError }}
+        </p>
+        <div class="flex justify-end gap-2">
+          <button type="button" :disabled="redubBusy" @click="closeRedubDialog"
+            class="min-h-8 rounded-lg border border-zinc-700 px-3 text-xs text-zinc-300 hover:border-zinc-500 disabled:opacity-40">
+            {{ t('localization.redub.cancel') }}
+          </button>
+          <button type="submit" :disabled="redubBusy"
+            class="min-h-8 rounded-lg bg-indigo-500 px-3.5 text-xs font-medium text-white hover:bg-indigo-400 disabled:opacity-40">
+            {{ redubBusy ? t('localization.redub.submitting') : t('localization.redub.submit') }}
+          </button>
+        </div>
+      </form>
     </dialog>
   </div>
 </template>

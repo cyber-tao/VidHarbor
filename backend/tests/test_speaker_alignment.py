@@ -124,3 +124,56 @@ def test_keeps_independent_speaker_ids_if_the_provider_reports_none():
     turns = [(0, 1000, "local-a")]
 
     assert reconcile_speaker_turns([_cue("First.", speaker=None)], turns) == turns
+
+
+def _raw(text, speaker, start, end, words=()):
+    cue = _cue(text, words, speaker, start, end)
+    cue["speaker_sample"] = (start, end)
+    return cue
+
+
+def test_label_segment_maps_swapped_provider_ids_per_window():
+    from app.localization.speaker_alignment import label_segment_speakers
+
+    turns = [(0, 1000, "G1"), (1000, 2000, "G2")]
+    first = label_segment_speakers([_raw("a", "A", 0, 1000), _raw("b", "B", 1000, 2000)], turns)
+    second = label_segment_speakers([_raw("a", "B", 0, 1000), _raw("b", "A", 1000, 2000)], turns)
+
+    assert [c["speaker"] for c in first] == ["G1", "G2"]
+    assert [c["speaker"] for c in second] == ["G1", "G2"]
+    assert all(c["speaker_sample"] in {(0, 1000), (1000, 2000)} for c in first + second)
+
+
+def test_label_segment_rejects_unclear_labels_and_does_not_force_pair():
+    from app.localization.speaker_alignment import label_segment_speakers
+
+    cues = [_raw("a", "A", 0, 1000), _raw("b", "B", 1000, 2000), _raw("c", "C", 2000, 3000)]
+    turns = [(0, 1000, "G1"), (1000, 3000, "G2"), (2000, 3000, "G3")]
+    out = label_segment_speakers(cues, turns)
+
+    assert out[0]["speaker"] == "G1"
+    assert out[1]["speaker"] == "G2"
+    assert "speaker" not in out[2] and "speaker_sample" not in out[2]
+    assert cues[2]["speaker"] == "C"
+
+
+def test_label_segment_strips_labels_without_turns_and_keeps_input_intact():
+    from app.localization.speaker_alignment import label_segment_speakers
+
+    cues = [_raw("x", "A", 0, 1000, [("x", 100, 200)])]
+    out = label_segment_speakers(cues, [])
+
+    assert "speaker" not in out[0] and "speaker_sample" not in out[0]
+    assert out[0]["words"] == cues[0]["words"] and out[0]["words"] is not cues[0]["words"]
+    assert cues[0]["speaker"] == "A" and "speaker_sample" in cues[0]
+
+
+def test_label_segment_splits_with_words_and_maps_provider():
+    from app.localization.speaker_alignment import label_segment_speakers
+
+    cue = _raw("Hi there. Yes ok.", "A", 0, 1000,
+               [("hi", 100, 200), ("there", 220, 300), ("yes", 600, 700), ("ok", 720, 800)])
+    out = label_segment_speakers([cue], [(0, 400, "G1"), (500, 1000, "G2")])
+
+    assert [(c["text"], c["speaker"]) for c in out] == [("Hi there. ", "G1"), ("Yes ok.", "G2")]
+    assert [w for c in out for w in c["words"]] == cue["words"]

@@ -690,11 +690,32 @@ class LocalizationWorker:
                 for sub in video.subtitles
             ]
             title = video.title or ""
-        return Pipeline(
-            settings, path, subtitles, options, work,
-            shared_dir=shared_artifact_dir(settings, video_id, work.name),
-            video_title=title,
-        )
+        shared_dir = shared_artifact_dir(settings, video_id, work.name)
+        pipeline = Pipeline(settings, path, subtitles, options, work, shared_dir=shared_dir, video_title=title)
+        if "revision" in options:
+            from . import media, revision
+
+            if not _regular_path(shared_dir) or not shared_dir.resolve().is_relative_to(settings.library_root.resolve()):
+                raise ValueError("The localization shared directory is invalid.")
+            duration_ms, tracks = media.probe_source(path)
+            stamp = path.stat()
+            with get_sessionmaker()() as session:
+                pipeline.revision_reference = revision.reference_for_batch(
+                    settings, session, video_id, work.name, options,
+                    media_duration_ms=duration_ms, audio_tracks=tracks, media_stamp=[stamp.st_size, stamp.st_mtime_ns],
+                )
+            if pipeline.revision_reference is None:
+                raise ValueError("The revision reference is missing.")
+        elif options.get("redub_source_task_id") is not None:
+            from . import media, redub
+
+            duration_ms, tracks = media.probe_source(path)
+            with get_sessionmaker()() as session:
+                pipeline.redub_reference = redub.reference_for_batch(
+                    settings, session, video_id, work.name, options,
+                    media_duration_ms=duration_ms, audio_tracks=tracks,
+                )
+        return pipeline
 
     @staticmethod
     def _sync_batch_status(session, batch_id: str) -> None:
@@ -716,7 +737,7 @@ class LocalizationWorker:
             steps = dict(activity.get("steps", {}))
             step = dict(steps.get(stage, {}))
             step.update({
-                key: detail[key] for key in ("current", "total", "unit", "reused", "phase") if key in detail
+                key: detail[key] for key in ("current", "total", "unit", "reused", "phase", "segment") if key in detail
             })
             summary = {key: detail[key] for key in ("speakers", "speaker_detection") if key in detail}
             stage_changed = batch.shared_stage != stage
@@ -782,7 +803,7 @@ class LocalizationWorker:
             steps = dict(activity.get("steps", {}))
             step = dict(steps.get(stage, {}))
             step.update({
-                key: detail[key] for key in ("current", "total", "unit", "reused", "phase") if key in detail
+                key: detail[key] for key in ("current", "total", "unit", "reused", "phase", "segment") if key in detail
             })
             summary = {key: detail[key] for key in ("speakers", "speaker_detection") if key in detail}
             stage_changed = task.stage != stage

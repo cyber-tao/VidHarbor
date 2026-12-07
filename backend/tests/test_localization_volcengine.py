@@ -10,6 +10,10 @@ from threading import Event
 
 import httpx
 import pytest
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
+from websockets.frames import Close
+from websockets.http11 import Response
+from websockets.datastructures import Headers
 
 from app.downloader.ytdlp import DownloadCancelled
 from app.localization import volcengine
@@ -312,6 +316,119 @@ def test_plan_rejects_invalid_resource_header_values(tmp_path):
         volcengine.volc_asr(tmp_path / "unused.wav", "auto", cfg, Event())
     with pytest.raises(RuntimeError, match="Resource ID"):
         volcengine.volc_tts("Hello", "en", {}, cfg, Event())
+
+
+def _asr_cfg():
+    return {"volc_plan_api_key": "plan-secret-key", "volc_asr_model": "doubao-seed-asr-2.0"}
+
+
+def _run_asr(monkeypatch, tmp_path, connect, cancel=None):
+    monkeypatch.setattr(volcengine, "connect", connect)
+    wav = _speech_wav(tmp_path / "speech.wav", 4000)
+    return volcengine.volc_asr(wav, "auto", _asr_cfg(), cancel or Event())
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_asr_transient_handshake_status_is_retryable(monkeypatch, tmp_path, status):
+    def connect(url, **kwargs):
+        raise InvalidStatus(Response(status, "x", Headers(), b""))
+
+    with pytest.raises(volcengine.VolcAsrTransientError) as caught:
+        _run_asr(monkeypatch, tmp_path, connect)
+    assert caught.value.phase == "connect"
+    assert caught.value.status_code == status
+    assert isinstance(caught.value, RuntimeError)
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_asr_permanent_handshake_status_is_not_retryable(monkeypatch, tmp_path, status):
+    def connect(url, **kwargs):
+        raise InvalidStatus(Response(status, "x", Headers(), b""))
+
+    with pytest.raises(RuntimeError) as caught:
+        _run_asr(monkeypatch, tmp_path, connect)
+    assert not isinstance(caught.value, volcengine.VolcAsrTransientError)
+
+
+def test_asr_invalid_handshake_is_not_retryable(monkeypatch, tmp_path):
+    def connect(url, **kwargs):
+        raise InvalidHandshake("bad")
+
+    with pytest.raises(RuntimeError) as caught:
+        _run_asr(monkeypatch, tmp_path, connect)
+    assert not isinstance(caught.value, volcengine.VolcAsrTransientError)
+
+
+def test_asr_disconnect_is_retryable_and_logs_only_safe_fields(monkeypatch, tmp_path, caplog):
+    class Dropping(_Socket):
+        def send(self, packet):
+            super().send(packet)
+            if len(self.sent) == 2:
+                raise ConnectionClosed(Close(1011, "secret-reason"), None)
+
+    socket = Dropping(lambda packet: [_asr_response({})])
+    caplog.set_level("WARNING", logger=volcengine.logger.name)
+    with pytest.raises(volcengine.VolcAsrTransientError) as caught:
+        _run_asr(monkeypatch, tmp_path, lambda url, **kw: nullcontext(socket))
+    assert caught.value.phase == "audio"
+    assert caught.value.cause_type == "ConnectionClosed"
+    assert caught.value.peer_close_code == 1011
+    logged = caplog.text
+    assert "phase=audio" in logged and "1011" in logged and "ConnectionClosed" in logged
+    for secret in ("plan-secret-key", "openspeech", "secret-reason", "wss://"):
+        assert secret not in logged and secret not in str(caught.value)
+
+
+def test_asr_connect_oserror_is_retryable(monkeypatch, tmp_path):
+    def connect(url, **kwargs):
+        raise ConnectionResetError("reset")
+
+    with pytest.raises(volcengine.VolcAsrTransientError) as caught:
+        _run_asr(monkeypatch, tmp_path, connect)
+    assert caught.value.phase == "connect"
+    assert caught.value.cause_type == "ConnectionResetError"
+
+
+def test_asr_start_timeout_is_retryable(monkeypatch, tmp_path):
+    monkeypatch.setattr(volcengine, "_CONNECT_TIMEOUT", 0.05)
+    socket = _Socket(lambda packet: [])
+    with pytest.raises(volcengine.VolcAsrTransientError) as caught:
+        _run_asr(monkeypatch, tmp_path, lambda url, **kw: nullcontext(socket))
+    assert caught.value.phase == "start"
+
+
+def test_asr_final_response_timeout_is_retryable(monkeypatch, tmp_path):
+    monkeypatch.setattr(volcengine, "_FINISH_TIMEOUT", 0.05)
+
+    def respond(packet):
+        sequence = struct.unpack(">i", packet[4:8])[0]
+        return [_asr_response({}, sequence)] if sequence == 1 else []
+
+    socket = _Socket(respond)
+    with pytest.raises(volcengine.VolcAsrTransientError) as caught:
+        _run_asr(monkeypatch, tmp_path, lambda url, **kw: nullcontext(socket))
+    assert caught.value.phase == "finish"
+
+
+def test_asr_server_error_frame_and_invalid_reply_are_not_retryable(monkeypatch, tmp_path):
+    error_frame = bytes((0x11, 0xF0, 0x10, 0)) + struct.pack(">I", 45000001) + struct.pack(">I", 0)
+    for reply in (error_frame, b"junk"):
+        socket = _Socket(lambda packet, reply=reply: [reply])
+        with pytest.raises(RuntimeError) as caught:
+            _run_asr(monkeypatch, tmp_path, lambda url, **kw: nullcontext(socket))
+        assert not isinstance(caught.value, volcengine.VolcAsrTransientError)
+
+
+def test_asr_cancel_during_disconnect_stays_cancelled(monkeypatch, tmp_path):
+    cancel = Event()
+
+    class Dropping(_Socket):
+        def send(self, packet):
+            cancel.set()
+            raise ConnectionClosed(None, None)
+
+    with pytest.raises(DownloadCancelled):
+        _run_asr(monkeypatch, tmp_path, lambda url, **kw: nullcontext(Dropping(lambda p: [])), cancel)
 
 
 def test_cancelled_speech_never_connects(tmp_path):

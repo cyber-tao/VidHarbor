@@ -15,7 +15,8 @@ from starlette.types import Receive, Scope, Send
 
 from ..config import get_settings
 from ..db import _aggregate_batch_status, get_sessionmaker
-from ..localization import media, providers, volcengine
+from ..localization import media, providers, redub, revision, volcengine
+from ..localization.compliance import LanguageCompliance
 from ..localization.pipeline import embedded_subtitles, safe_media_path, validate_services
 from ..localization.timeline import LANGUAGES, language_tag
 from ..localization.worker import (
@@ -78,6 +79,7 @@ class LocalizeRequest(BaseModel):
     interpret_provider: LocalizationProvider | None = None
     clone_authorized: bool = False
     visual_speaker_analysis: bool | None = None
+    language_compliance: LanguageCompliance | None = None
 
 
 class GlobalLocalizeRequest(LocalizeRequest):
@@ -88,6 +90,13 @@ class LocalizationRetry(BaseModel):
     model_config = {"extra": "forbid"}
 
     interpret_protocol: Literal["realtime_translate", "chat_audio"] | None = None
+
+
+class RedubRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    # Upper bound for the re-identification, not a fixed speaker count.
+    max_speakers: int | None = Field(default=None, strict=True, ge=1, le=redub.MAX_SPEAKERS_LIMIT)
 
 
 class _ArtifactResponse(FileResponse):
@@ -133,7 +142,7 @@ def _verify_options(video: Video, options: dict, languages: list[str]) -> None:
         validate_services(options, languages, settings.localization.model_dump())
     except (ValueError, OSError) as exc:
         raise HTTPException(422, str(exc)) from exc
-    if options["subtitle_id"] is not None:
+    if "revision" not in options and options["subtitle_id"] is not None:
         if options["subtitle_stream"] is not None:
             raise HTTPException(422, "Select one source subtitle.")
         if not any(row.id == options["subtitle_id"] for row in video.subtitles):
@@ -176,6 +185,10 @@ def _resolve_and_create_batch(
     options = body.model_dump(exclude={"target_languages", "video_id"})
     if options.get("visual_speaker_analysis") is None:
         options.pop("visual_speaker_analysis", None)
+    if body.language_compliance is None:
+        options.pop("language_compliance", None)
+    else:
+        options["language_compliance"] = body.language_compliance.model_dump(exclude_none=True)
     options.update(
         source_language=source,
         llm_provider=stages["llm"],
@@ -189,17 +202,21 @@ def _resolve_and_create_batch(
     video = _video(session, video_id)
     _ensure_idle(session, video_id)
     _verify_options(video, options, languages)
+    return _enqueue_batch(session, video, options, languages)
+
+
+def _enqueue_batch(session, video: Video, options: dict, languages: list[str]) -> tuple[dict, list[dict]]:
     batch_id = uuid.uuid4().hex
     serialized = json.dumps(options)
     batch = LocalizationBatch(
         id=batch_id,
-        video_id=video_id,
+        video_id=video.id,
         options=serialized,
         status="pending",
         shared_stage="pending",
     )
     tasks = [
-        LocalizationTask(video_id=video_id, batch_id=batch_id, language=lang, options=serialized)
+        LocalizationTask(video_id=video.id, batch_id=batch_id, language=lang, options=serialized)
         for lang in languages
     ]
     session.add(batch)
@@ -357,6 +374,44 @@ def retry_localization(video_id: int, task_id: int, request: Request, body: Loca
         snapshot = task_snapshot(task)
     request.app.state.localization_worker.wake()
     return {"task": snapshot}
+
+
+@router.post("/{task_id}/redub", status_code=202)
+def redub_localization(video_id: int, task_id: int, request: Request, body: RedubRequest | None = None):
+    max_speakers = body.max_speakers if body else None
+    settings = get_settings()
+    with mutation_lock, get_sessionmaker()() as session:
+        video = _video(session, video_id)
+        try:
+            source, _, source_options = redub.resolve_source(session, video_id, task_id)
+            redub.load_reference(settings, source, source_options)
+        except redub.RedubError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+        _ensure_idle(session, video_id)
+        options = redub.build_options(source_options, source.id, max_speakers)
+        _verify_options(video, options, [source.language])
+        batch_snap, snapshots = _enqueue_batch(session, video, options, [source.language])
+    request.app.state.localization_worker.wake()
+    return {"batch": batch_snap, "tasks": snapshots}
+
+
+@router.post("/{task_id}/revise", status_code=202)
+def revise_localization(video_id: int, task_id: int, request: Request, body: revision.RevisionRequest):
+    settings = get_settings()
+    with mutation_lock, get_sessionmaker()() as session:
+        video = _video(session, video_id)
+        try:
+            source, _, source_options = revision.resolve_source(session, video_id, task_id)
+            _ensure_idle(session, video_id)
+            reference = revision.load_reference(settings, source, source_options)
+            revision.apply_changes(reference, body)
+        except revision.RevisionError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+        options = revision.build_options(source_options, source.id, body)
+        _verify_options(video, options, [source.language])
+        batch_snap, snapshots = _enqueue_batch(session, video, options, [source.language])
+    request.app.state.localization_worker.wake()
+    return {"batch": batch_snap, "tasks": snapshots}
 
 
 @router.delete("/{task_id}/result")
@@ -598,15 +653,24 @@ def get_language_stage_detail(batch_id: str, task_id: int, stage: str):
     if stage not in _LANGUAGE_STAGES:
         raise HTTPException(404, "Unknown language stage.")
     settings = get_settings()
+    voice_revision = {}
     with get_sessionmaker()() as session:
         batch = _batch(session, batch_id)
         task = session.get(LocalizationTask, task_id)
-        if task is None or task.batch_id != batch_id or task.status == "deleted":
+        if task is None or task.batch_id != batch_id or task.video_id != batch.video_id or task.status == "deleted":
             raise HTTPException(404, "Localization task not found.")
         snap = task_snapshot(task)
         detail = _read_json_file(artifact_dir(settings, task) / f"stage_{stage}.json")
         if detail is None:
             detail = _read_json_file(_work_dir(settings, batch_id) / f"output-{task.id}" / f"stage_{stage}.json")
+        if stage == "match_voice" and task.status == "completed" and snap["interpret_provider"] == "volc":
+            try:
+                reference = revision.load_reference(settings, task, json.loads(task.options))
+                voice_revision = {"voice_options": revision.voice_options(reference)}
+                if reference.voice_revision_error:
+                    voice_revision["voice_revision_error"] = reference.voice_revision_error
+            except revision.RevisionError as exc:
+                voice_revision["voice_revision_error"] = str(exc)
 
     step = snap["steps"].get(stage, {})
     payload: dict = {
@@ -642,6 +706,9 @@ def get_language_stage_detail(batch_id: str, task_id: int, stage: str):
             "speakers": _attach_shared_urls(batch_id, snap["speakers"]),
             "speaker_detection": snap["speaker_detection"],
         }
+        payload["available"] = True
+    if voice_revision:
+        payload["data"].update(voice_revision)
         payload["available"] = True
     return payload
 

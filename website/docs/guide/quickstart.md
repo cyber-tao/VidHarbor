@@ -1,6 +1,6 @@
 # Quickstart
 
-This guide walks you from a clean checkout of **VidHarbor (`v0.4.0`)** to a running web console and your first indexed MP4 video in `library/videos/`.
+This guide walks you from a clean checkout of **VidHarbor (`v0.5.0`)** to a running web console and your first indexed MP4 video in `library/videos/`.
 
 ## 1. Choose Your Installation Route {#choose-route}
 
@@ -96,7 +96,7 @@ cd ../backend && uv run python run.py
    Expected JSON response:
 
    ```json
-   {"ok":true,"version":"0.4.0"}
+   {"ok":true,"version":"0.5.0"}
    ```
 
 2. **Open the Web Console:**

@@ -1,6 +1,7 @@
 """Align timestamped ASR cues to independently identified speaker turns."""
 from __future__ import annotations
 
+import copy
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from itertools import groupby
@@ -9,6 +10,7 @@ import unicodedata
 
 
 _MAX_ANCHOR_MS = 8_000
+_CONTINUITY_GAP_MS = 1800
 
 
 def _exclusive_turns(turns: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
@@ -222,3 +224,122 @@ def align_timed_cues(cues: list[dict], turns: list[tuple[int, int, str]]) -> lis
         speaker = _supported_speaker(exclusive, ends, cue["start_ms"], cue["end_ms"], whole=True)
         aligned.append(_with_speaker(cue, speaker, exclusive, ends) if speaker else cue)
     return aligned
+
+
+def _provider_to_global(cues: list[dict], exclusive, ends) -> dict[str, str]:
+    """Infer provider-ID -> global-speaker pairs from this window only.
+
+    Only unambiguous one-to-one overlap evidence is kept; leftovers are never paired.
+    """
+    evidence: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    for cue in cues:
+        provider = cue.get("speaker")
+        start, end = cue["start_ms"], cue["end_ms"]
+        if not provider or not 0 < end - start <= _MAX_ANCHOR_MS:
+            continue
+        bounds = speech_bounds(cue) or (start, end)
+        local = _supported_speaker(exclusive, ends, *bounds, whole=True)
+        if local:
+            evidence[local][provider] += sum(
+                right - left for left, right, _ in _overlapping_turns(exclusive, ends, *bounds)
+            )
+    claims: defaultdict[str, list[str]] = defaultdict(list)
+    for local, votes in evidence.items():
+        provider, count = votes.most_common(1)[0]
+        if count * 4 > sum(votes.values()) * 3:
+            claims[provider].append(local)
+    return {provider: locals_[0] for provider, locals_ in claims.items() if len(locals_) == 1}
+
+
+def label_segment_speakers(cues: list[dict], global_turns: list[tuple[int, int, str]]) -> list[dict]:
+    """Label one ASR window's cues with global speakers; provider IDs never leak out.
+
+    Cue times and turns must already be global. Provider labels are mapped to global
+    turns only by this call's overlap evidence. Unclear cues are left unlabeled, and
+    without usable global turns every label is stripped for the caller's default voice.
+    """
+    exclusive = _exclusive_turns(global_turns)
+    ends = [end for _, end, _ in exclusive]
+    mapping = _provider_to_global(cues, exclusive, ends) if exclusive else {}
+    prepared = []
+    for cue in cues:
+        item = copy.deepcopy(cue)
+        item.pop("speaker_sample", None)
+        # Prefer this utterance's own clear acoustic turn over a window-wide vote.
+        speaker = mapping.get(item.pop("speaker", None))
+        if exclusive:
+            start, end = speech_bounds(item) or (item["start_ms"], item["end_ms"])
+            speaker = _supported_speaker(exclusive, ends, start, end, whole=True) or speaker
+        if speaker:
+            item["speaker"] = speaker
+        prepared.append(item)
+    if not exclusive:
+        return prepared
+    result = []
+    for item in align_timed_cues(prepared, exclusive):
+        if item.get("speaker") and "speaker_sample" not in item:
+            item = _with_speaker(item, item["speaker"], exclusive, ends)
+        result.append(item)
+    return result
+
+
+def stabilize_dialogue_speakers(cues: list[dict], turns: list[tuple[int, int, str]]) -> list[dict]:
+    """Resolve mixed/brief cues before voice casting, without inventing another identity."""
+    exclusive = _exclusive_turns(turns)
+    if not exclusive:
+        return cues
+    ends = [end for _, end, _ in exclusive]
+    assigned = []
+    for cue in cues:
+        start, end = speech_bounds(cue) or (cue["start_ms"], cue["end_ms"])
+        # If two people share an unsplittable cue, use the one who clearly spoke most of it.
+        speaker = _supported_speaker(exclusive, ends, start, end)
+        assigned.append(_with_speaker(cue, speaker, exclusive, ends) if speaker else cue)
+
+    resolved = assigned.copy()
+    i = 0
+    while i < len(assigned):
+        if assigned[i].get("speaker"):
+            i += 1
+            continue
+        first = i
+        while i < len(assigned) and not assigned[i].get("speaker"):
+            i += 1
+        if first == 0 or i == len(assigned):
+            continue
+        left, right = assigned[first - 1], assigned[i]
+        speaker = left["speaker"]
+        if right["speaker"] != speaker or right["start_ms"] - left["end_ms"] > _CONTINUITY_GAP_MS:
+            continue
+        # A short hesitation enclosed by the same voice is not a new role. Never
+        # bridge across a competing acoustic turn, even for a one-word reply.
+        if not any(label != speaker for _, _, label in _overlapping_turns(
+            exclusive, ends, assigned[first]["start_ms"], assigned[i - 1]["end_ms"],
+        )):
+            for n in range(first, i):
+                resolved[n] = dict(assigned[n], speaker=speaker)
+    return resolved
+
+
+def neighboring_speakers(cues: list[dict]) -> dict[str, str]:
+    """Suggest a previously cast voice for unclear cues, without relabeling them."""
+    known = [index for index, cue in enumerate(cues) if cue.get("speaker")]
+    hints: dict[str, str] = {}
+    right = 0
+    for index, cue in enumerate(cues):
+        if cue.get("speaker"):
+            continue
+        while right < len(known) and known[right] < index:
+            right += 1
+        nearby = []
+        if right:
+            before = cues[known[right - 1]]
+            nearby.append((max(0, cue["start_ms"] - before["end_ms"]), before["speaker"]))
+        if right < len(known):
+            after = cues[known[right]]
+            nearby.append((max(0, after["start_ms"] - cue["end_ms"]), after["speaker"]))
+        if nearby:
+            distance, speaker = min(nearby, key=lambda pair: pair[0])
+            if distance <= _CONTINUITY_GAP_MS:
+                hints[cue["id"]] = speaker
+    return hints

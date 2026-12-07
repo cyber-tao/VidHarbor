@@ -86,6 +86,41 @@ def test_diarize_file_keeps_overlaps_and_uses_isolated_inference(tmp_path, monke
     assert diarization.diarize_file(wav, tmp_path, cancel, speaker_count=2) == [(40, 800, "0"), (750, 1000, "1")]
 
 
+def test_adaptive_alignment_uses_the_same_templates_throughout_the_timeline():
+    import numpy as np
+
+    class Stream:
+        def accept_waveform(self, rate, samples):
+            assert rate == 16_000
+            self.code = int(round(float(samples.mean())))
+
+        def input_finished(self):
+            pass
+
+    class Extractor:
+        create_stream = Stream
+
+        def is_ready(self, stream):
+            return True
+
+        def compute(self, stream):
+            return np.eye(3)[stream.code] if stream.code < 3 else np.array([1.0, 1.0, 0.0])
+
+    cue_ranges = [(i * 2100, i * 2100 + 2000) for i in range(24)]
+    ambiguous = (24 * 2100, 24 * 2100 + 1000)
+    pcm = np.zeros(ambiguous[1] * 16)
+    for i, (start, end) in enumerate(cue_ranges):
+        pcm[start * 16:end * 16] = i % 3
+    pcm[ambiguous[0] * 16:ambiguous[1] * 16] = 3
+
+    turns = diarization._infer_adaptive(pcm, Extractor(), cue_ranges + [ambiguous], ambiguous[1], 5)
+
+    labels = [speaker for _, _, speaker in turns]
+    assert len(labels) == 24  # the ambiguous cue did not create a new identity
+    assert len(set(labels[:3])) == 3
+    assert labels == labels[:3] * 8
+
+
 def test_cancelled_diarization_stops_before_model_acquisition(tmp_path):
     cancel = threading.Event()
     cancel.set()

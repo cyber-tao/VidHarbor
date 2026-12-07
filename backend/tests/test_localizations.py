@@ -464,6 +464,155 @@ def test_dub_pipeline_uses_translated_cue_for_speech_and_captions(
     _verify_dub(client, result, source_url, source_bytes, tmp_path / "dub.mp4")
 
 
+def _language_detail(client, task, stage):
+    response = client.get(f"/api/localizations/{task['batch_id']}/languages/{task['id']}/stages/{stage}")
+    assert response.status_code == 200, response.text
+    return response.json()["data"]
+
+
+def _revise(client, url, source, **changes):
+    response = client.post(f"{url}/{source['id']}/revise", json=changes)
+    assert response.status_code == 202, response.text
+    [task] = response.json()["tasks"]
+    assert task["batch_id"] != source["batch_id"]
+    return _wait(client, url, [task], "completed")[task["id"]]
+
+
+def test_same_language_subtitle_review_can_be_edited_and_restored(client, source_video, monkeypatch):
+    url = source_video([("Original wording", False)])
+    requests = []
+
+    def translate(cues, target, provider, settings, cancel, *, language_compliance, review_only, **kwargs):
+        requests.append((target, review_only, language_compliance.region))
+        return {cue["id"]: {"text": cue["text"], "replacement": {
+            "text": "Reviewed wording", "basis": "region", "reason": "Adjust the expression for local norms.",
+        }} for cue in cues}
+
+    monkeypatch.setattr(providers, "translate", translate)
+    monkeypatch.setattr(providers, "openai_asr", _unexpected_asr)
+    monkeypatch.setattr(media, "separate", _unexpected_asr)
+    monkeypatch.setattr(providers, "openai_tts", _unexpected_asr)
+
+    base = {"mode": "subtitle", "source_language": "en", "target_languages": ["en"]}
+    assert client.post(url, json=base | {"language_compliance": {}}).status_code == 422
+    direct = base | {"mode": "interpret", "interpret_provider": "openai", "target_languages": ["fr"]}
+    rejected = client.post(url, json=direct | {"language_compliance": {"region": "JP"}})
+    assert rejected.status_code == 422 and "direct speech translation" in rejected.text
+
+    [queued] = _submit(client, url, ["en"], source_language="en", language_compliance={"region": "  JP "})
+    source = _wait(client, url, [queued], "completed")[queued["id"]]
+    original_subtitles = client.get(source["srt_url"]).text
+    assert "Reviewed wording" in original_subtitles and "Original wording" not in original_subtitles
+    detail = _language_detail(client, source, "translate")
+    assert detail["language_compliance"] == {"region": "JP"}
+    [cue] = detail["cues"]
+    assert cue["source_text"] == cue["compliance"]["original_text"] == "Original wording"
+    assert cue["compliance"]["edited"] is False
+
+    endpoint = f"{url}/{source['id']}/revise"
+    assert client.post(endpoint, json={"text_overrides": {"other": "Not my cue"}}).status_code == 422
+    assert client.post(endpoint, json={"text_overrides": {cue["id"]: "Reviewed wording"}}).status_code == 422
+    revised = _revise(client, url, source, text_overrides={cue["id"]: "Human wording"})
+    [changed] = _language_detail(client, revised, "translate")["cues"]
+    assert changed["translated_text"] == "Human wording"
+    assert changed["compliance"] == cue["compliance"] | {"edited": True}
+    assert revised["mp4_url"] is None and "Human wording" in client.get(revised["vtt_url"]).text
+
+    restored = _revise(client, url, revised, text_overrides={cue["id"]: cue["compliance"]["suggested_text"]})
+    assert _language_detail(client, restored, "translate")["cues"] == [cue]
+    assert client.get(restored["srt_url"]).text == client.get(source["srt_url"]).text == original_subtitles
+    assert requests == [("en", True, "JP")]
+
+
+@pytest.mark.parametrize("review_enabled", [True, False], ids=["reviewed-text-edit", "preserve-original-shortening"])
+def test_revision_changes_one_speaker_and_the_cues_using_their_voice(
+    client, source_video, monkeypatch, dubbing_audio, tmp_path, review_enabled,
+):
+    from app.config import invalidate_settings_cache
+    from app.localization import speaker_diarization
+
+    url = source_video()
+    calls, pcm = dubbing_audio
+    model = tmp_path / "separator.onnx"
+    model.write_bytes(b"mock separator")
+    monkeypatch.setenv("VIDHARBOR_LOCALIZATION__SEPARATOR_MODEL_PATH", str(model))
+    invalidate_settings_cache()
+    original_voice, other_voice = "zh_female_vv_uranus_bigtts", "zh_female_xiaohe_uranus_bigtts"
+    spoken = []
+
+    def recognize(*args, **kwargs):
+        return [
+            {"start_ms": 250, "end_ms": 1050, "speaker": "a", "text": "Source A"},
+            {"start_ms": 1150, "end_ms": 1700, "speaker": "b", "text": "Source B"},
+            {"start_ms": 2000, "end_ms": 2700, "text": "Unassigned source"},
+        ], "en"
+
+    def translate(cues, *args, **kwargs):
+        if not review_enabled:
+            return {
+                cue["id"]: "Shortened A" if cue.get("shorten") else
+                "Full translation of A" if cue["text"] == "Source A" else f"Translation {cue['id']}"
+                for cue in cues
+            }
+        return {cue["id"]: {"text": f"Translation {cue['id']}", "replacement": {
+            "text": "Reviewed A", "basis": "audience", "reason": "More suitable wording.",
+        } if cue["text"] == "Source A" else None} for cue in cues}
+
+    def speak(text, target, style, settings, cancel):
+        spoken.append((text, settings["volc_voice"]))
+        return pcm * 3 if text == "Full translation of A" else pcm
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("A revision must not re-recognize, re-translate, or re-match voices")
+
+    monkeypatch.setattr(volcengine, "volc_voice_override", lambda *args: original_voice)
+    monkeypatch.setattr(volcengine, "volc_asr", recognize)
+    monkeypatch.setattr(volcengine, "volc_tts", speak)
+    monkeypatch.setattr(providers, "translate", translate)
+    monkeypatch.setattr(providers, "volc_profile_speakers", lambda items, *a, **kw: {
+        item["id"]: {"id": item["id"], "role_label": item["id"]} for item in items
+    })
+    monkeypatch.setattr(providers, "volc_match_voices", unexpected)
+    monkeypatch.setattr(speaker_diarization, "diarize_file", unexpected)
+
+    review_option = {"language_compliance": {"audience": "teen"}} if review_enabled else {}
+    [queued] = _submit(client, url, ["zh"], mode="interpret", interpret_provider="volc", llm_provider="volc",
+                       visual_speaker_analysis=False, **review_option)
+    source = _wait(client, url, [queued], "completed")[queued["id"]]
+    baseline = _language_detail(client, source, "synthesize")
+    match = _language_detail(client, source, "match_voice")
+    assert "voice_revision_error" not in match
+    assert set(speaker["voice_id"] for speaker in match["speakers"]) == {original_voice}
+    assert {voice["id"] for voice in match["voice_options"]} >= {other_voice}
+    cues = {cue["source_text"]: cue["id"] for cue in _language_detail(client, source, "translate")["cues"]}
+    speaker = match["cue_speakers"][cues["Source A"]]
+    assert match["cue_speakers"][cues["Unassigned source"]] == speaker
+    assert match["cue_speakers"][cues["Source B"]] != speaker
+    original_video = client.get(source["mp4_url"]).content
+    assert len(spoken) == (3 if review_enabled else 4) and {voice for _, voice in spoken} == {original_voice}
+    assert baseline["cues"][0]["text"] == ("Reviewed A" if review_enabled else "Shortened A")
+
+    for mod, name in ((volcengine, "volc_asr"), (providers, "volc_profile_speakers"), (providers, "translate")):
+        monkeypatch.setattr(mod, name, unexpected)
+    spoken.clear()
+    text_change = {"text_overrides": {cues["Source A"]: "Human A"}} if review_enabled else {}
+    result = _revise(client, url, source, voice_overrides={speaker: other_voice}, **text_change)
+    assert len(calls) == 2
+    new_line = "Human A" if review_enabled else "Shortened A"
+    assert sorted(spoken) == sorted([
+        (new_line, other_voice), (f"Translation {cues['Source B']}", original_voice),
+        (f"Translation {cues['Unassigned source']}", other_voice),
+    ])
+    assert new_line in client.get(result["vtt_url"]).text
+    assert client.get(result["mp4_url"]).status_code == 200
+    assert client.get(source["mp4_url"]).content == original_video
+    assert _language_detail(client, source, "synthesize") == baseline
+    revised_match = _language_detail(client, result, "match_voice")
+    assert revised_match["cue_speakers"] == match["cue_speakers"]
+    selected = next(row for row in revised_match["speakers"] if row["id"] == speaker)
+    assert selected["manual_voice"] is True and selected["voice_id"] == other_voice
+
+
 def test_openai_speech_translation_saves_aligned_subtitles_and_video(
     client, source_video, monkeypatch, dubbing_audio, tmp_path,
 ):

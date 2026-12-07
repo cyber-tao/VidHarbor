@@ -351,3 +351,41 @@ def test_dubbing_retains_video_music_and_effects_at_original_timestamps(tmp_path
         # The two antiphase components must still cancel when the final file is downmixed.
         mono = stereo[9600:19_200].astype(np.float64).mean(axis=1)
         assert abs(np.fft.rfft(mono * np.hanning(len(mono)))[780 // 5]) < left_voice / 50
+
+
+def test_plan_asr_short_audio_is_single_segment():
+    assert media.plan_asr_segments(120_000, [(10_000, 11_000)]) == [(0, 120_000, 0, 120_000)]
+    assert media.plan_asr_segments(300_000, []) == [(0, 300_000, 0, 300_000)]
+
+
+def test_plan_asr_forced_boundary_shares_ten_seconds():
+    assert media.plan_asr_segments(400_000, []) == [
+        (0, 300_000, 0, 305_000),
+        (300_000, 400_000, 295_000, 400_000),
+    ]
+
+
+def test_plan_asr_cuts_at_longest_pause_midpoint_without_overlap():
+    pauses = [(275_000, 275_200), (285_000, 287_000), (310_000, 320_000)]
+    assert media.plan_asr_segments(400_000, pauses) == [
+        (0, 286_000, 0, 286_000),
+        (286_000, 400_000, 286_000, 400_000),
+    ]
+
+
+def test_plan_asr_covers_audio_deterministically_and_stays_in_bounds():
+    duration = 1_000_001
+    pauses = [(p, p + 300) for p in range(250_000, duration, 290_000)]
+    plan = media.plan_asr_segments(duration, pauses)
+    assert plan == media.plan_asr_segments(duration, list(reversed(pauses)))
+    assert plan[0][0] == 0 and plan[-1][1] == duration
+    for (_, end, _, _), (start, _, _, _) in zip(plan, plan[1:]):
+        assert end == start
+    for core_start, core_end, read_start, read_end in plan:
+        assert core_end - core_start <= 300_000
+        assert 0 <= read_start <= core_start < core_end <= read_end <= duration
+
+
+def test_plan_asr_rejects_empty_audio():
+    with pytest.raises(ValueError):
+        media.plan_asr_segments(0, [])

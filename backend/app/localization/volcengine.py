@@ -3,6 +3,7 @@
 import base64
 import gzip
 import json
+import logging
 import struct
 import time
 import uuid
@@ -14,11 +15,12 @@ from pathlib import Path
 from threading import Event
 
 import httpx
-from websockets.exceptions import InvalidStatus, WebSocketException
+from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 from websockets.sync.client import ClientConnection, connect
 
 from app.downloader.ytdlp import DownloadCancelled
 
+logger = logging.getLogger(__name__)
 
 _PLAN_TTS_URL = "https://openspeech.bytedance.com/api/v3/plan/tts/unidirectional"
 _PLAN_ASR_URL = "wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_nostream"
@@ -393,6 +395,40 @@ def volc_voice_candidates_for_profiles(
     return result
 
 
+class VolcAsrTransientError(RuntimeError):
+    """Retryable ASR failure (disconnect, timeout, handshake 429/5xx). Carries only safe diagnostics."""
+
+    def __init__(
+        self, message: str, *, phase: str, cause_type: str | None = None,
+        close_code: int | None = None, peer_close_code: int | None = None,
+        status_code: int | None = None,
+    ):
+        super().__init__(message)
+        self.phase = phase
+        self.cause_type = cause_type
+        self.close_code = close_code
+        self.peer_close_code = peer_close_code
+        self.status_code = status_code
+
+
+_TRANSIENT_HANDSHAKE_STATUSES = frozenset({429}) | frozenset(range(500, 600))
+
+
+def _transient_asr_error(message: str, phase: str, exc: BaseException | None = None) -> VolcAsrTransientError:
+    kwargs: dict = {"phase": phase, "cause_type": type(exc).__name__ if exc is not None else None}
+    if isinstance(exc, ConnectionClosed):
+        kwargs["peer_close_code"] = exc.rcvd.code if exc.rcvd is not None else None
+        kwargs["close_code"] = exc.sent.code if exc.sent is not None else None
+    elif isinstance(exc, InvalidStatus):
+        kwargs["status_code"] = exc.response.status_code
+    error = VolcAsrTransientError(message, **kwargs)
+    logger.warning(
+        "Volcengine ASR transient failure: phase=%s cause=%s peer_close_code=%s close_code=%s status=%s",
+        phase, error.cause_type, error.peer_close_code, error.close_code, error.status_code,
+    )
+    return error
+
+
 def _check_cancel(cancel: Event) -> None:
     if cancel.is_set():
         raise DownloadCancelled()
@@ -460,7 +496,7 @@ def _exchange_audio(
                 if not final:
                     raise RuntimeError("Volcengine speech finished before all audio was sent.")
                 return
-    raise RuntimeError("Volcengine speech did not confirm that the session finished.")
+    raise _transient_asr_error("Volcengine speech did not confirm that the session finished.", "finish")
 
 
 def _asr_packet(kind: int, sequence: int, payload: bytes, final: bool = False) -> bytes:
@@ -692,21 +728,33 @@ def volc_asr(
                 next_report = sent_frames + _ASR_RATE
                 on_progress(sent_frames / total_frames)
 
+        phase = "connect"
         try:
             with connect(_PLAN_ASR_URL, additional_headers=headers, open_timeout=_CONNECT_TIMEOUT,
                          close_timeout=1, compression=None) as socket:
                 _check_cancel(cancel)
+                phase = "start"
                 socket.send(_asr_packet(1, 1, json.dumps(request).encode("utf-8")))
                 started = next(_replies_until(socket, time.monotonic() + _CONNECT_TIMEOUT, cancel), None)
-                if started is None or consume(started):
+                if started is None:
+                    raise _transient_asr_error("Volcengine Agent Plan ASR did not start.", "start")
+                if consume(started):
                     raise RuntimeError("Volcengine Agent Plan ASR did not start.")
+                phase = "audio"
                 _exchange_audio(socket, packets(audio), consume, cancel, report_sent if on_progress else None)
         except InvalidStatus as exc:
             _check_cancel(cancel)
-            raise RuntimeError(
-                f"Volcengine Agent Plan ASR rejected the connection (HTTP {exc.response.status_code})."
+            status = exc.response.status_code
+            message = f"Volcengine Agent Plan ASR rejected the connection (HTTP {status})."
+            if status in _TRANSIENT_HANDSHAKE_STATUSES:
+                raise _transient_asr_error(message, "connect", exc) from None
+            raise RuntimeError(message) from None
+        except (OSError, ConnectionClosed) as exc:
+            _check_cancel(cancel)
+            raise _transient_asr_error(
+                "Could not complete the Volcengine Agent Plan ASR connection.", phase, exc,
             ) from None
-        except (OSError, WebSocketException):
+        except WebSocketException:
             _check_cancel(cancel)
             raise RuntimeError("Could not complete the Volcengine Agent Plan ASR connection.") from None
     if has_final_transcript and not segments:

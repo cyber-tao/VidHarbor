@@ -41,6 +41,17 @@ const authorized = ref(false)
 const submitting = ref(false)
 const submitError = ref('')
 
+// Language compliance (off by default)
+const complianceOn = ref(false)
+const complianceAudience = ref('')
+const complianceRegion = ref('')
+const AUDIENCES = ['all_ages', 'teen', 'adult']
+const REGION_MAX = 80
+const complianceUnsupported = computed(() => modeChoice.value === 'openai_interpret')
+const complianceActive = computed(() => complianceOn.value && !complianceUnsupported.value)
+const complianceInvalid = computed(() =>
+  complianceActive.value && !complianceAudience.value && !complianceRegion.value.trim(),
+)
 const QUICK_LANGS = ['en', 'ja', 'zh', 'ko', 'es', 'fr', 'de']
 
 watch(() => props.open, async (isOpen) => {
@@ -287,6 +298,7 @@ function handleDialogClose() {
 async function submit() {
   if (!selectedVideoId.value || !targets.value.length || submitting.value || selectedVideoBusy.value || needsProviderConfig.value) return
   if (needsCloneAuth.value && !authorized.value) return
+  if (complianceInvalid.value) return
   submitting.value = true
   submitError.value = ''
   try {
@@ -312,6 +324,13 @@ async function submit() {
         payload.tts_provider = tts.value
         if (needsCloneAuth.value) payload.clone_authorized = authorized.value
       }
+    }
+    if (complianceActive.value) {
+      const lc = {}
+      if (complianceAudience.value) lc.audience = complianceAudience.value
+      const region = complianceRegion.value.trim().slice(0, REGION_MAX)
+      if (region) lc.region = region
+      payload.language_compliance = lc
     }
     const res = await api.createGlobalLocalization(payload)
     submitting.value = false
@@ -545,6 +564,50 @@ async function submit() {
             </p>
           </section>
 
+          <!-- Language compliance -->
+          <section class="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/40 p-3">
+            <label class="flex items-start gap-2.5 text-xs" :class="complianceUnsupported ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'">
+              <input
+                v-model="complianceOn"
+                type="checkbox"
+                :disabled="complianceUnsupported"
+                class="mt-0.5 accent-indigo-500"
+              />
+              <div>
+                <div class="font-medium text-zinc-200">{{ t('localization.compliance.toggle') }}</div>
+                <div class="mt-0.5 text-[11px] text-zinc-400">{{ t('localization.compliance.toggleHint') }}</div>
+              </div>
+            </label>
+            <p v-if="complianceUnsupported" class="text-[11px] text-amber-300">
+              {{ t('localization.compliance.unsupportedInterpret') }}
+            </p>
+            <div v-else-if="complianceOn" class="grid gap-3 sm:grid-cols-2">
+              <label class="space-y-1 text-xs">
+                <span class="text-zinc-400">{{ t('localization.compliance.audience') }}</span>
+                <select v-model="complianceAudience" class="min-h-8 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 text-xs text-zinc-200">
+                  <option value="">{{ t('localization.compliance.audienceNone') }}</option>
+                  <option v-for="a in AUDIENCES" :key="a" :value="a">{{ t(`localization.compliance.audienceMap.${a}`) }}</option>
+                </select>
+              </label>
+              <label class="space-y-1 text-xs">
+                <span class="text-zinc-400">{{ t('localization.compliance.region') }}</span>
+                <input
+                  v-model="complianceRegion"
+                  type="text"
+                  :maxlength="REGION_MAX"
+                  :placeholder="t('localization.compliance.regionPlaceholder')"
+                  class="min-h-8 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-xs text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                />
+              </label>
+              <p v-if="complianceInvalid" class="text-[11px] text-amber-400 sm:col-span-2">
+                {{ t('localization.compliance.needOne') }}
+              </p>
+            </div>
+            <p v-if="complianceActive" class="text-[11px] leading-relaxed text-zinc-500">
+              {{ t('localization.compliance.disclaimer') }}
+            </p>
+          </section>
+
           <!-- Collapsible Advanced Settings -->
           <details class="rounded-xl border border-zinc-800 bg-zinc-950/40 p-3">
             <summary class="cursor-pointer select-none text-xs font-medium text-zinc-300">
@@ -620,7 +683,7 @@ async function submit() {
           </button>
           <button
             type="submit"
-            :disabled="submitting || loadingSource || !selectedVideoId || !targets.length || selectedVideoBusy || needsProviderConfig || (needsCloneAuth && !authorized)"
+            :disabled="submitting || loadingSource || !selectedVideoId || !targets.length || selectedVideoBusy || needsProviderConfig || (needsCloneAuth && !authorized) || complianceInvalid"
             class="min-h-9 rounded-lg bg-indigo-500 px-4 text-xs font-medium text-white hover:bg-indigo-400 disabled:opacity-40"
           >
             {{ submitting ? t('localization.stages.running') : t('localization.start') }}

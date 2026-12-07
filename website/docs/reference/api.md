@@ -1,6 +1,6 @@
 # REST & SSE API Reference
 
-All endpoints are served by the FastAPI application (`backend/app/main.py`, version `0.4.0`). All timestamps in API responses are ISO-8601 strings carrying an explicit UTC offset (e.g. `2026-10-24T02:00:00.000+00:00`).
+All endpoints are served by the FastAPI application (`backend/app/main.py`, version `0.5.0`). All timestamps in API responses are ISO-8601 strings carrying an explicit UTC offset (e.g. `2026-10-24T02:00:00.000+00:00`).
 
 ## 1. Authentication & Session (`backend/app/api/access.py`) {#auth-session}
 
@@ -11,7 +11,7 @@ When `VIDHARBOR_TOKEN` (`TOKEN` in `.env`) is set, every `/api/*` endpoint excep
 
 | Method & Path | Auth Required | Description |
 | --- | --- | --- |
-| `GET /api/health` | No | Returns `{"ok": true, "version": "0.4.0"}` |
+| `GET /api/health` | No | Returns `{"ok": true, "version": "0.5.0"}` |
 | `GET /api/auth/session` | No | Returns `{"required": bool, "authenticated": bool}` |
 | `POST /api/auth/session` | No | Body: `{"token": "..."}`. Validates token with `hmac.compare_digest` and sets the `HttpOnly` `vidharbor_session` cookie (30 days) |
 | `DELETE /api/auth/session` | No | Clears the `vidharbor_session` cookie |
@@ -44,10 +44,14 @@ When `VIDHARBOR_TOKEN` (`TOKEN` in `.env`) is set, every `/api/*` endpoint excep
 | --- | --- |
 | `GET /api/videos/{video_id}/localizations/source` | Returns audio and embedded text subtitle streams, configured provider flags, and provider language capabilities |
 | `GET /api/videos/{video_id}/localizations` | Returns `{"tasks": [...]}` with one result per language and URLs for completed artifacts |
-| `POST /api/videos/{video_id}/localizations` | Queues the selected `target_languages` with `mode` set to `subtitle`, `dub`, or `interpret`. Optional source selections are `audio_stream`, `source_language`, and either `subtitle_id` or `subtitle_stream`. `llm_provider`, `asr_provider`, and `tts_provider` select `openai` or `volc`. `interpret` uses the configured OpenAI speech translation protocol. An authorized OpenAI custom voice requires `clone_authorized: true` |
+| `POST /api/videos/{video_id}/localizations` | Queues `target_languages` in `subtitle`, `dub`, or `interpret` mode. Optional source selections: `audio_stream`, `source_language`, and either `subtitle_id` or `subtitle_stream`. `llm_provider`, `asr_provider`, and `tts_provider` select `openai` or `volc`. `interpret_provider` selects OpenAI direct speech translation or Volcengine source-guided dubbing; omit it for automatic selection. An authorized OpenAI custom voice requires `clone_authorized: true` |
 | `DELETE /api/videos/{video_id}/localizations/{task_id}` | Cancels a queued or running task |
-| `POST /api/videos/{video_id}/localizations/{task_id}/retry` | Requeues a failed or canceled task. For direct speech translation, the optional `interpret_protocol` field selects `realtime_translate` or `chat_audio` for this task. |
+| `POST /api/videos/{video_id}/localizations/{task_id}/retry` | Requeues a failed or canceled task. For OpenAI direct speech translation, `interpret_protocol` can select `realtime_translate` or `chat_audio` |
+| `POST /api/videos/{video_id}/localizations/{task_id}/redub` | Queues a new Volcengine dub by re-identifying speakers in a completed source-guided dub. Optional `max_speakers` sets an upper bound (1–32) |
+| `POST /api/videos/{video_id}/localizations/{task_id}/revise` | Queues a new version of a completed result, returning `202` with `batch` and `tasks`. Send `voice_overrides` keyed by speaker ID for supported Volcengine dubs, `text_overrides` keyed by cue ID for recorded compliance replacements, or both. The original result is kept |
 | `GET /api/videos/{video_id}/localizations/{task_id}/{filename}` | Serves completed MP4, SRT, or VTT artifacts with Range support. Add `?download=true` for an attachment |
+
+To ask the translation model to suggest wording changes, include `language_compliance` on creation, for example `{"audience":"teen","region":"JP"}`. Supply `audience` (`all_ages`, `teen`, or `adult`), `region`, or both. OpenAI direct speech translation does not support this option. The translation stage in the workbench shows replacements and their reasons; the model's review is not a legal determination.
 
 The `localization` SSE event carries the same per-language state as the task list. `fallback_ranges` lists the intervals with original dialogue in older results or same-language dubs as `{start_ms, end_ms}` entries. Consecutive restored lines up to 1.2 seconds apart share one interval so the original sound continues between them. Results without recorded intervals return an empty array.
 

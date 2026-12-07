@@ -32,6 +32,9 @@ _MRX_URL = (
     "https://huggingface.co/audiojs/mrx/resolve/"
     "dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx"
 )
+_ASR_CORE_MAX_MS = 300_000
+_ASR_LOOKBACK_MS = 30_000
+_ASR_FORCED_OVERLAP_MS = 5_000  # per side; ~10s shared at a forced boundary
 _FFMPEG = ["ffmpeg", "-nostdin", "-hide_banner", "-y"]
 _SILENCE_EVENT = re.compile(r"silence_(start|end): (-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)")
 
@@ -261,6 +264,48 @@ def dialogue_silences(audio: Path, duration_ms: int, cancel: threading.Event | N
                 silences.append((start, end))
             start = None
     return silences
+
+
+def plan_asr_segments(duration_ms: int, pauses: list[tuple[int, int]]) -> list[tuple[int, int, int, int]]:
+    """Split audio into ASR chunks as (core_start, core_end, read_start, read_end), in ms.
+
+    Cores tile [0, duration_ms] exactly. A core ends at the midpoint of the longest pause
+    (as returned by dialogue_silences) within the last 30s before the 300s cap; with no
+    such pause the cut is forced and both neighbours read 5s past it for shared context.
+    """
+    if duration_ms <= 0:
+        raise ValueError("The audio duration must be positive")
+    mids = []
+    for start, end in sorted(pauses):
+        if start < end:
+            mids.append(((start + end) // 2, end - start))
+    cores: list[tuple[int, int, bool]] = []
+    pos = 0
+    while pos < duration_ms:
+        limit = pos + _ASR_CORE_MAX_MS
+        if limit >= duration_ms:
+            cores.append((pos, duration_ms, False))
+            break
+        low = limit - _ASR_LOOKBACK_MS
+        best = max(
+            ((length, mid) for mid, length in mids if low <= mid <= limit and mid > pos),
+            default=None,
+        )
+        if best is None:
+            cores.append((pos, limit, True))
+            pos = limit
+        else:
+            cores.append((pos, best[1], False))
+            pos = best[1]
+    plan = []
+    for i, (start, end, forced_end) in enumerate(cores):
+        forced_start = i > 0 and cores[i - 1][2]
+        plan.append((
+            start, end,
+            max(0, start - _ASR_FORCED_OVERLAP_MS) if forced_start else start,
+            min(duration_ms, end + _ASR_FORCED_OVERLAP_MS) if forced_end else end,
+        ))
+    return plan
 
 
 def dub_window_end(end_ms: int, next_start_ms: int, silences: list[tuple[int, int]]) -> int:
