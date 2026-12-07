@@ -120,6 +120,14 @@ cd ../backend && uv run python run.py
 
 ![VidHarbor Dashboard in English Light theme](/screenshots/dashboard-en-light.png)
 
+### Translate subtitles and revise dubs {#localization}
+
+1. Configure a provider in **Settings → Subtitles and dubbing**, then start a task from a library video's details. Choose one or more target languages and a subtitle or dubbing mode.
+2. To review the translation for the intended audience or target region, turn on **Language compliance adaptation** when creating the task. Afterward, open the translation stage to compare the original translation with suggested replacements and edit the wording. This is model-assisted review, not a guarantee of legal compliance; OpenAI direct speech translation does not support it.
+3. To swap one speaker's voice in a completed Volcengine source-guided dub, open **Matching voices** and choose a compatible voice for that speaker. Click **Create new version** to apply voice changes or revised wording. The previous result remains available.
+
+See [provider settings](../reference/configuration.md#localization-config) and the [localization API](../reference/api.md#localizations-api) for details.
+
 ## 5. Common First-Run Troubleshooting {#troubleshooting}
 
 - **`未找到 ffmpeg, ffprobe` warning in logs (Bare Metal):**

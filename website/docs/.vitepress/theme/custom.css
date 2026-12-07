@@ -194,6 +194,12 @@
   margin: 0 auto 1.4rem;
 }
 
+.vh-hero-lead a {
+  color: var(--vp-c-brand-1);
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
+
 /* Three Horizontal Feature Pillars right under the Hero Title/Lead */
 .vh-feature-strip {
   display: grid;
@@ -313,12 +319,13 @@
 }
 
 .vh-quick-cmd-code {
+  margin: 0;
   font-family: var(--vp-font-family-mono);
   font-size: 0.84rem;
   line-height: 1.65;
   color: var(--vh-text-1);
-  overflow-x: auto;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .vh-quick-cmd-note {

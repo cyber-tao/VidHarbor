@@ -1,6 +1,10 @@
 <script setup>
 import { withBase } from 'vitepress'
 
+const quickDeploy = `git clone https://github.com/cyber-tao/VidHarbor.git
+cd VidHarbor
+./deploy.sh`
+
 defineProps({
   locale: {
     type: String,
@@ -28,7 +32,7 @@ defineProps({
         </div>
 
         <p class="vh-hero-lead">
-          Built for homelab operators and media archivers. VidHarbor turns messy share links, multi-platform trending charts, and scheduled feeds into a normalized MP4 archive indexed in SQLite.
+          Turn share links, trending charts, and scheduled feeds into a searchable local MP4 library. In v0.5.0, the <a :href="withBase('/guide/quickstart.html#localization')">localization workbench</a> lets you change individual speakers’ voices or edit language compliance replacements without overwriting the original result.
         </p>
 
         <!-- Call to Action Buttons -->
@@ -72,10 +76,10 @@ defineProps({
 
         <!-- Quick Start Command Box -->
         <div class="vh-quick-cmd">
-          <div class="vh-quick-cmd-code">git clone https://github.com/cyber-tao/VidHarbor.git &amp;&amp; cd VidHarbor
-./deploy.sh   # Linux / macOS / WSL / Git Bash (or .\deploy.ps1 on Windows PowerShell)</div>
+          <pre class="vh-quick-cmd-code"><code>{{ quickDeploy }}</code></pre>
           <div class="vh-quick-cmd-note">
-            Requires Docker with Compose v2. Builds the multi-stage image, provisions the optional Evil0ctal v5 fallback stack, and serves the web console at <code>http://127.0.0.1:8666</code>.
+            <p>Windows PowerShell: replace the last line with <code>.\deploy.ps1</code>.</p>
+            <p>Requires Docker with Compose v2. The script builds VidHarbor and sets up the optional Evil0ctal v5 fallback. Then open <code>http://127.0.0.1:8666</code>.</p>
           </div>
         </div>
 
@@ -235,7 +239,7 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
                 <th>Decision Criterion</th>
                 <th>Raw <code>yt-dlp</code> + <code>ffmpeg</code> CLI</th>
                 <th>Single-URL Web Wrappers (e.g. MeTube)</th>
-                <th>VidHarbor (<code>v0.3.0</code>)</th>
+                <th>VidHarbor</th>
               </tr>
             </thead>
             <tbody>
@@ -337,7 +341,7 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
         </div>
 
         <p class="vh-hero-lead">
-          专为家庭服务器（Homelab）玩家与内容归档者打造，将多平台分享口令、分类×周期热门榜单与定时追更统一转化为规范命名、可全文与标签检索的本地 MP4 视频库。
+          将多平台分享口令、热门榜单和定时追更整理成可检索的本地 MP4 视频库。v0.5.0 的<a :href="withBase('/zh/guide/quickstart.html#localization')">翻译配音工作台</a>支持按说话人换音色、审校和修改语言合规替换；修订会生成新版本，保留原结果。
         </p>
 
         <!-- 主操作按钮组 -->
@@ -381,10 +385,10 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
 
         <!-- 一键部署命令栏 -->
         <div class="vh-quick-cmd">
-          <div class="vh-quick-cmd-code">git clone https://github.com/cyber-tao/VidHarbor.git &amp;&amp; cd VidHarbor
-./deploy.sh   # Linux / macOS / WSL / Git Bash（Windows PowerShell 执行 .\deploy.ps1）</div>
+          <pre class="vh-quick-cmd-code"><code>{{ quickDeploy }}</code></pre>
           <div class="vh-quick-cmd-note">
-            仅需安装 Docker 与 Compose v2。脚本自动构建多阶段镜像、部署并接线 Evil0ctal v5 兜底服务，启动后访问 <code>http://127.0.0.1:8666</code>。
+            <p>Windows PowerShell：将最后一行换成 <code>.\deploy.ps1</code>。</p>
+            <p>需安装 Docker 与 Compose v2。脚本会构建 VidHarbor，并配置可选的 Evil0ctal v5 兜底服务。启动后访问 <code>http://127.0.0.1:8666</code>。</p>
           </div>
         </div>
 
@@ -544,7 +548,7 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
                 <th>评估维度</th>
                 <th>原生 <code>yt-dlp</code> + <code>ffmpeg</code> 命令行</th>
                 <th>通用单链接下载面板（如 MeTube）</th>
-                <th>VidHarbor 影坞（<code>v0.3.0</code>）</th>
+                <th>VidHarbor 影坞</th>
               </tr>
             </thead>
             <tbody>

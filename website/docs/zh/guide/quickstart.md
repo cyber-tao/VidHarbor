@@ -119,6 +119,14 @@ cd ../backend && uv run python run.py
 
 ![VidHarbor 中文浅色主题仪表盘实拍](/screenshots/dashboard-zh-light.png)
 
+### 翻译字幕与修订配音 {#localization}
+
+1. 先在**设置 → 字幕与配音**中配置服务，再打开已入库视频的详情页，创建任务并选择目标语种和字幕或配音模式。
+2. 如需按受众分级或目标地区审校译文，新建任务时开启**语言合规适配**。完成后打开工作台的「翻译字幕」，对照原译文和替换建议，也可以修改措辞。此功能是模型辅助审校，不保证法律合规；OpenAI 原声直译不支持此选项。
+3. 如需修改已完成的火山原声参考配音，打开「匹配音色」，为指定说话人选择兼容音色。调整音色或替换文本后，点击**生成新版本**，原结果仍保留。
+
+更多信息见[服务配置](../reference/configuration.md#localization-config)和[字幕翻译与配音 API](../reference/api.md#localizations-api)。
+
 ## 5. 首次运行常见问题排查 {#troubleshooting}
 
 - **日志提示 `未找到 ffmpeg, ffprobe`（裸机）：**
