@@ -1,6 +1,7 @@
 <script setup>
 import { withBase } from 'vitepress'
 import LandingOverview from './LandingOverview.vue'
+import LandingLocalization from './LandingLocalization.vue'
 
 defineProps({
   locale: {
@@ -100,6 +101,8 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
           </div>
         </div>
       </section>
+
+      <LandingLocalization locale="en" />
 
       <!-- Section 3: Console Walkthrough -->
       <section class="vh-section" id="console-walkthrough">
@@ -332,6 +335,8 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
           </div>
         </div>
       </section>
+
+      <LandingLocalization locale="zh" />
 
       <!-- 第三节：Web 控制台多页面实拍预览 -->
       <section class="vh-section" id="console-walkthrough">
