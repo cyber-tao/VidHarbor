@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 import segno
 from fastapi import APIRouter, HTTPException, UploadFile
 from pydantic import BaseModel
 
-from ..auth import bilibili_qr
+from ..auth import accounts, bilibili_qr
 from ..auth import cookies as cookies_mod
 from ..config import PLATFORMS, get_settings
 
@@ -26,10 +27,17 @@ def _check_platform(platform: str) -> None:
 def cookies_status():
     settings = get_settings()
     out = cookies_mod.status(settings)
-    try:
-        out["bilibili"]["nickname"] = bilibili_qr.login_nickname(settings)
-    except Exception:  # noqa: BLE001
-        out["bilibili"]["nickname"] = ""
+    active = [p for p in PLATFORMS if out[p]["exists"]]
+    for p in PLATFORMS:
+        out[p]["nickname"] = ""
+    if active:
+        with ThreadPoolExecutor(max_workers=len(active)) as pool:
+            futs = {p: pool.submit(accounts.login_nickname, settings, p) for p in active}
+            for p, fut in futs.items():
+                try:
+                    out[p]["nickname"] = fut.result()
+                except Exception:  # noqa: BLE001
+                    out[p]["nickname"] = ""
     return {"platforms": out, "browsers": list(SUPPORTED_BROWSERS)}
 
 
@@ -48,9 +56,12 @@ def bilibili_qr_create():
 def bilibili_qr_poll(qrcode_key: str):
     settings = get_settings()
     try:
-        return bilibili_qr.poll_qr(settings, qrcode_key)
+        res = bilibili_qr.poll_qr(settings, qrcode_key)
     except bilibili_qr.QRLoginError as e:
         raise HTTPException(status_code=502, detail=e.message) from e
+    if res.get("status") == "success":
+        accounts.invalidate_cache("bilibili")
+    return res
 
 
 @router.post("/api/auth/cookies/{platform}/upload")
@@ -62,7 +73,9 @@ async def cookies_upload(platform: str, file: UploadFile):
         count = cookies_mod.save_text(settings, platform, text)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    return {"ok": True, "count": count}
+    accounts.invalidate_cache(platform)
+    nickname = accounts.login_nickname(settings, platform, force_refresh=True)
+    return {"ok": True, "count": count, "nickname": nickname}
 
 
 class ImportReq(BaseModel):
@@ -83,11 +96,14 @@ def cookies_import(platform: str, req: ImportReq):
         raise HTTPException(status_code=400, detail=f"导入失败: {e}") from e
     if count == 0:
         raise HTTPException(status_code=400, detail="未从浏览器导出任何 cookie（该浏览器可能未登录此网站）")
-    return {"ok": True, "count": count}
+    accounts.invalidate_cache(platform)
+    nickname = accounts.login_nickname(settings, platform, force_refresh=True)
+    return {"ok": True, "count": count, "nickname": nickname}
 
 
 @router.delete("/api/auth/cookies/{platform}")
 def cookies_delete(platform: str):
     _check_platform(platform)
     settings = get_settings()
+    accounts.invalidate_cache(platform)
     return {"deleted": cookies_mod.delete(settings, platform)}

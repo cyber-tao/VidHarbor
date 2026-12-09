@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -15,6 +16,52 @@ log = logging.getLogger("vidharbor.ytdlp")
 
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".flv", ".ts", ".m4v", ".avi"}
 THUMB_EXTS = (".jpg", ".jpeg", ".webp", ".png")
+
+_YT_COOKIE_FALLBACK_PATTERNS = (
+    "the page needs to be reloaded",
+    "requested format is not available",
+    "only images are available",
+)
+_YT_NO_FALLBACK_PATTERNS = (
+    "sign in to confirm",
+    "private video",
+    "members-only",
+)
+
+
+def _detect_js_runtimes() -> dict[str, dict[str, str]]:
+    """探测本机可用的 JS 运行时（供 yt-dlp YouTube EJS 签名解算使用）。"""
+    runtimes: dict[str, dict[str, str]] = {}
+    for cmd, key in (
+        ("deno", "deno"),
+        ("node", "node"),
+        ("bun", "bun"),
+        ("quickjs", "quickjs"),
+        ("qjs", "quickjs"),
+    ):
+        if key in runtimes:
+            continue
+        exe = shutil.which(cmd)
+        if exe:
+            runtimes[key] = {"path": exe}
+    return runtimes
+
+
+def _should_retry_youtube_without_cookies(platform: str, opts: dict, error_text: str) -> bool:
+    if platform != "youtube" or not opts.get("cookiefile"):
+        return False
+    low = (error_text or "").lower()
+    if any(pat in low for pat in _YT_NO_FALLBACK_PATTERNS):
+        return False
+    return any(pat in low for pat in _YT_COOKIE_FALLBACK_PATTERNS)
+
+
+def _clear_temp_dir(temp_dir: Path) -> None:
+    for p in list(temp_dir.iterdir()):
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
 
 
 class DownloadCancelled(Exception):
@@ -127,11 +174,27 @@ def ytdlp_download(
         proxy = settings.proxy_for(platform)
         if proxy:
             opts["proxy"] = proxy
+    runtimes = _detect_js_runtimes()
+    if runtimes:
+        opts["js_runtimes"] = runtimes
 
     temp_dir.mkdir(parents=True, exist_ok=True)
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+        except yt_dlp.utils.DownloadError as e:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelled() from e
+            err_str = str(e).strip()
+            if _should_retry_youtube_without_cookies(platform, opts, err_str):
+                log.warning("YouTube 携带 cookies 提取失败（%s），自动回退免 cookies 重试", err_str[:160])
+                _clear_temp_dir(temp_dir)
+                opts_no_cookie = {k: v for k, v in opts.items() if k != "cookiefile"}
+                with yt_dlp.YoutubeDL(opts_no_cookie) as ydl:
+                    info = ydl.extract_info(url, download=True)
+            else:
+                raise
     except DownloadCancelled:
         raise
     except yt_dlp.utils.DownloadError as e:

@@ -298,7 +298,11 @@ function onUpload(platform, ev) {
   const file = ev.target.files?.[0]
   if (!file) return
   api.uploadCookies(platform, file)
-    .then((r) => { message.success(t('settings.uploadedCookiesMsg', { n: r.count })); loadCookies() })
+    .then((r) => {
+      const suffix = r.nickname ? ` (${r.nickname})` : ''
+      message.success(t('settings.uploadedCookiesMsg', { n: r.count }) + suffix)
+      loadCookies()
+    })
     .catch((e) => message.error(e.message))
   ev.target.value = ''
 }
@@ -307,7 +311,8 @@ async function importBrowser(platform, browser) {
   importBusy.value = platform + browser
   try {
     const r = await api.importCookies(platform, browser)
-    message.success(t('settings.importedBrowserMsg', { b: browser, n: r.count }))
+    const suffix = r.nickname ? ` (${r.nickname})` : ''
+    message.success(t('settings.importedBrowserMsg', { b: browser, n: r.count }) + suffix)
     loadCookies()
   } catch (e) {
     message.error(e.message)

@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from ..auth import bilibili_qr, cookies as cookies_mod
+from ..auth import accounts, bilibili_qr, cookies as cookies_mod
 from ..config import PLATFORM_NAMES, Settings
 from .catalogs import get_capabilities, save_bilibili_categories_cache
 
@@ -170,12 +170,27 @@ def check_platform_readiness(settings: Settings, platform: str, *, live: bool = 
             if not live_ok and live_message not in issues:
                 issues.append(live_message)
         else:
-            live_ok = cookies_valid_shape and bool(jar)
-            live_message = (
-                "已检测到有效格式的登录 Cookies（浏览器上传时将验证页面登录态）"
-                if live_ok
-                else (issues[0] if issues else "Cookies 无效")
-            )
+            if cookies_valid_shape and jar:
+                probe = accounts.probe_account(settings, platform, force_refresh=True)
+                nickname = probe.nickname
+                if probe.logged_in is True:
+                    live_ok = True
+                    live_message = probe.detail or (f"已登录：{nickname}" if nickname else "Cookies 有效")
+                elif probe.logged_in is False:
+                    live_ok = False
+                    live_message = probe.detail or f"{PLATFORM_NAMES.get(platform, platform)} Cookies 已失效，请重新导入"
+                    if live_message not in issues:
+                        issues.append(live_message)
+                else:
+                    live_ok = True
+                    live_message = (
+                        f"已检测到有效格式的登录 Cookies（{probe.detail}）"
+                        if probe.detail
+                        else "已检测到有效格式的登录 Cookies（浏览器上传时将验证页面登录态）"
+                    )
+            else:
+                live_ok = False
+                live_message = issues[0] if issues else "Cookies 无效"
     elif platform == "bilibili" and cookies_valid_shape:
         # 非 live 查询不触网，前端按需点“检查登录态”触发 live=True
         nickname = ""

@@ -1,0 +1,126 @@
+"""多平台 Cookies 账号昵称探测（SAPISIDHASH / B站 / TikTok / 抖音）、缓存与 /api/auth/cookies 集成测试。"""
+from __future__ import annotations
+
+import hashlib
+import json
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.auth import accounts, cookies as cookies_mod
+from app.config import Settings
+
+
+@pytest.fixture
+def settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(Settings, "data_dir", property(lambda self: tmp_path / "data"))
+    (tmp_path / "data" / "cookies").mkdir(parents=True, exist_ok=True)
+    accounts.invalidate_cache()
+    yield Settings()
+    accounts.invalidate_cache()
+
+
+class TestAccountProbes:
+    def test_youtube_sapisidhash_and_account_menu_parsing(self, settings, monkeypatch):
+        cookies_mod.save_text(
+            settings,
+            "youtube",
+            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsapi-secret\n"
+            ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsid-secret\n",
+        )
+        captured: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["auth"] = request.headers.get("authorization", "")
+            captured["origin"] = request.headers.get("origin", "")
+            return httpx.Response(200, json={
+                "actions": [{
+                    "openPopupAction": {
+                        "popup": {
+                            "multiPageMenuRenderer": {
+                                "header": {
+                                    "activeAccountHeaderRenderer": {
+                                        "accountName": {"simpleText": "Cyber Tao"},
+                                        "channelHandle": {"simpleText": "@cybertao"},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }]
+            })
+
+        orig_client = httpx.Client
+        monkeypatch.setattr(accounts.httpx, "Client", lambda **kw: orig_client(transport=httpx.MockTransport(handler)))
+
+        probe = accounts.probe_account(settings, "youtube")
+        assert probe.logged_in is True
+        assert probe.nickname == "Cyber Tao (@cybertao)"
+        assert captured["origin"] == "https://www.youtube.com"
+        assert captured["auth"].startswith("SAPISIDHASH ")
+        ts_part, _, sig_part = captured["auth"].removeprefix("SAPISIDHASH ").partition("_")
+        expected_sig = hashlib.sha1(f"{ts_part} sapi-secret https://www.youtube.com".encode()).hexdigest()
+        assert sig_part == expected_sig
+
+    def test_tiktok_douyin_and_bilibili_probes(self, settings, monkeypatch):
+        cookies_mod.save_text(settings, "bilibili", ".bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\ts1\n")
+        cookies_mod.save_text(settings, "tiktok", ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\ttk1\n")
+        cookies_mod.save_text(settings, "douyin", ".douyin.com\tTRUE\t/\tTRUE\t0\tsessionid\tdy1\n")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "bilibili.com" in url:
+                return httpx.Response(200, json={"code": 0, "data": {"isLogin": True, "uname": "B站测试号"}})
+            if "tiktok.com" in url:
+                return httpx.Response(200, json={"data": {"user_id": "1", "nickname": "TT Creator", "username": "tt_demo"}})
+            if "creator.douyin.com" in url:
+                return httpx.Response(200, json={"user": {"uid": "9", "nickname": "抖音创作者"}})
+            return httpx.Response(404)
+
+        orig_client = httpx.Client
+        monkeypatch.setattr(accounts.httpx, "Client", lambda **kw: orig_client(transport=httpx.MockTransport(handler)))
+
+        assert accounts.login_nickname(settings, "bilibili") == "B站测试号"
+        assert accounts.login_nickname(settings, "tiktok") == "TT Creator (@tt_demo)"
+        assert accounts.login_nickname(settings, "douyin") == "抖音创作者"
+
+    def test_ttl_cache_and_invalidation(self, settings, monkeypatch):
+        cookies_mod.save_text(settings, "youtube", ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsapi\n")
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return httpx.Response(200, json={
+                "header": {"activeAccountHeaderRenderer": {"accountName": {"simpleText": f"User-{calls['n']}"}}}
+            })
+
+        orig_client = httpx.Client
+        monkeypatch.setattr(accounts.httpx, "Client", lambda **kw: orig_client(transport=httpx.MockTransport(handler)))
+
+        assert accounts.login_nickname(settings, "youtube") == "User-1"
+        assert accounts.login_nickname(settings, "youtube") == "User-1"
+        assert calls["n"] == 1
+        accounts.invalidate_cache("youtube")
+        assert accounts.login_nickname(settings, "youtube") == "User-2"
+        assert calls["n"] == 2
+
+    def test_auth_cookies_endpoint_returns_nicknames(self, tmp_path, monkeypatch):
+        from app.main import app
+
+        monkeypatch.setattr(Settings, "data_dir", property(lambda self: tmp_path / "data"))
+        (tmp_path / "data" / "cookies").mkdir(parents=True, exist_ok=True)
+        accounts.invalidate_cache()
+        monkeypatch.setattr(accounts, "login_nickname", lambda s, p, **kw: {"youtube": "YT Demo"}.get(p, ""))
+
+        with TestClient(app) as c:
+            res = c.post(
+                "/api/auth/cookies/youtube/upload",
+                files={"file": ("cookies.txt", b".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\ts1\n", "text/plain")},
+            )
+            assert res.status_code == 200
+            assert res.json()["nickname"] == "YT Demo"
+
+            status = c.get("/api/auth/cookies").json()
+            assert status["platforms"]["youtube"]["nickname"] == "YT Demo"
+            assert status["platforms"]["tiktok"]["nickname"] == ""
