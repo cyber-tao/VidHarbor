@@ -6,6 +6,7 @@ import time
 from .base import PlatformCapabilities, PlatformUploader, UploadContext, UploadError, UploadResult
 from .browser import BrowserSession, assert_no_auth_or_captcha, capture_step, check_cancel_and_sleep, wait_first_visible
 from .catalogs import get_capabilities
+from .metadata import merge_description_and_hashtags
 
 _TIKTOK_UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload"
 _LOGIN_URL_PARTS = ("/login", "accounts/login")
@@ -72,10 +73,14 @@ class TikTokUploader(PlatformUploader):
             capture_step(page, ctx, "upload_media", "视频加载完成")
 
             title_part = str(meta.get("title") or "").strip()
-            desc_part = str(meta.get("description") or "").strip()
-            tags = [str(t).strip().lstrip("#") for t in (meta.get("tags") or []) if str(t).strip()]
-            hash_part = " ".join(f"#{t}" for t in tags[:8])
-            caption_parts = [p for p in (title_part, desc_part, hash_part) if p]
+            clean_desc, merged_tags = merge_description_and_hashtags(
+                str(meta.get("description") or ""),
+                meta.get("tags") or [],
+                max_tags=8,
+                tag_max_len=30,
+            )
+            hash_part = " ".join(f"#{t}" for t in merged_tags[:8])
+            caption_parts = [p for p in (title_part, clean_desc, hash_part) if p]
             caption_text = "\n".join(caption_parts)[:2200]
             if caption_text:
                 caption_box.click()
@@ -93,6 +98,10 @@ class TikTokUploader(PlatformUploader):
                     cancel=ctx.cancel,
                 )
                 if priv_opt is not None:
+                    try:
+                        priv_opt.scroll_into_view_if_needed()
+                    except Exception:  # noqa: BLE001
+                        pass
                     priv_opt.click()
             elif ctx.visibility == "public":
                 pub_opt = wait_first_visible(
@@ -102,22 +111,34 @@ class TikTokUploader(PlatformUploader):
                     cancel=ctx.cancel,
                 )
                 if pub_opt is not None:
+                    try:
+                        pub_opt.scroll_into_view_if_needed()
+                    except Exception:  # noqa: BLE001
+                        pass
                     pub_opt.click()
 
-            capture_step(page, ctx, "submit", f"准备提交 TikTok ({ctx.visibility})")
-
             if ctx.visibility == "draft":
-                btn = wait_first_visible(page, ("button:has-text('Save draft')", "button:has-text('Draft')"), timeout_ms=10000, cancel=ctx.cancel)
+                btn = wait_first_visible(page, ("button:text-is('Save draft')", "button:text-is('Draft')"), timeout_ms=10000, cancel=ctx.cancel)
             else:
-                btn = wait_first_visible(page, ("button:has-text('Post')", "button:has-text('Publish')"), timeout_ms=15000, cancel=ctx.cancel)
+                btn = wait_first_visible(page, ("button:text-is('Post')", "button:text-is('Publish')"), timeout_ms=15000, cancel=ctx.cancel)
             if btn is None:
                 capture_step(page, ctx, "submit", "未找到 TikTok 发布按钮")
                 raise UploadError("selector_changed", "TikTok Studio 未找到 Post / Save draft 按钮")
 
+            try:
+                btn.scroll_into_view_if_needed()
+            except Exception:  # noqa: BLE001
+                pass
+
             deadline = time.monotonic() + 1800
             while time.monotonic() < deadline:
                 ctx.check_cancel()
-                assert_no_auth_or_captcha(page, ctx, "submit", login_url_parts=_LOGIN_URL_PARTS, captcha_selectors=_CAPTCHA_SELECTORS)
+                assert_no_auth_or_captcha(
+                    page, ctx, "submit",
+                    login_url_parts=_LOGIN_URL_PARTS,
+                    captcha_selectors=_CAPTCHA_SELECTORS,
+                    captcha_keywords=("verify to continue", "drag the puzzle", "log in to tiktok"),
+                )
                 try:
                     if btn.is_enabled():
                         break
@@ -125,12 +146,46 @@ class TikTokUploader(PlatformUploader):
                     pass
                 check_cancel_and_sleep(ctx, 2.0)
 
+            capture_step(page, ctx, "submit", f"准备提交 TikTok ({ctx.visibility})")
             btn.click()
-            check_cancel_and_sleep(ctx, 4.0)
-            capture_step(page, ctx, "verify", "已提交 TikTok 作品")
-            reporter.finish_stage("submit", overall=0.96)
+            reporter.finish_stage("submit", overall=0.90)
 
-            reporter.begin_stage("verify", overall=0.98)
-            remote_url = "https://www.tiktok.com/tiktokstudio/content"
+            reporter.begin_stage("verify", overall=0.92)
+            verify_deadline = time.monotonic() + 45
+            confirmed = False
+            confirm_phrases = (
+                "your video is being uploaded",
+                "manage your posts",
+                "saved to drafts",
+                "uploaded",
+                "posted",
+            )
+            while time.monotonic() < verify_deadline:
+                ctx.check_cancel()
+                assert_no_auth_or_captcha(
+                    page, ctx, "verify",
+                    login_url_parts=_LOGIN_URL_PARTS,
+                    captcha_selectors=_CAPTCHA_SELECTORS,
+                    captcha_keywords=("verify to continue", "drag the puzzle", "log in to tiktok"),
+                )
+                cur_url = (getattr(page, "url", "") or "").lower()
+                try:
+                    lower_body = (page.locator("body").inner_text(timeout=1500) or "").lower()
+                except Exception:  # noqa: BLE001
+                    lower_body = ""
+                if (
+                    ("/upload" not in cur_url and ("/content" in cur_url or "/post" in cur_url))
+                    or any(phrase in lower_body for phrase in confirm_phrases)
+                ):
+                    confirmed = True
+                    break
+                check_cancel_and_sleep(ctx, 1.5)
+
+            if not confirmed:
+                capture_step(page, ctx, "verify", "TikTok 发布超时未确认")
+                raise UploadError("platform_rejected", "TikTok 提交后仍停留在上传页，未能确认发布结果")
+
+            capture_step(page, ctx, "verify", "已提交 TikTok 作品")
+            remote_url = getattr(page, "url", "") or "https://www.tiktok.com/tiktokstudio/content"
             reporter.finish_stage("verify", overall=1.0, detail={"remote_url": remote_url})
             return UploadResult(remote_id="", remote_url=remote_url, remote_status=ctx.visibility)

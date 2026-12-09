@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from ..auth import accounts, bilibili_qr, cookies as cookies_mod
+from ..auth import accounts, bilibili_qr, browser_login, cookies as cookies_mod
 from ..config import PLATFORM_NAMES, Settings
 from .catalogs import get_capabilities, save_bilibili_categories_cache
 
@@ -142,11 +142,14 @@ def check_platform_readiness(settings: Settings, platform: str, *, live: bool = 
     cookie_path = settings.cookie_file_for(platform)
     jar = cookies_mod.cookie_jar(settings, platform)
     cookies_valid_shape, missing_keys = _has_required_cookies(platform, jar)
+    browser_profile_saved = browser_login.has_profile(settings, platform)
+    has_profile_auth = cap.engine == "playwright" and browser_profile_saved
     issues: list[str] = []
-    if cookie_path is None or not jar:
-        issues.append(f"未导入 {PLATFORM_NAMES.get(platform, platform)} Cookies")
-    elif not cookies_valid_shape:
-        issues.append(f"Cookies 缺少登录关键字段: {', '.join(missing_keys)}")
+    if not has_profile_auth:
+        if cookie_path is None or not jar:
+            issues.append(f"未导入 {PLATFORM_NAMES.get(platform, platform)} Cookies")
+        elif not cookies_valid_shape:
+            issues.append(f"Cookies 缺少登录关键字段: {', '.join(missing_keys)}")
 
     playwright_installed = True
     browser_ready = True
@@ -170,12 +173,14 @@ def check_platform_readiness(settings: Settings, platform: str, *, live: bool = 
             if not live_ok and live_message not in issues:
                 issues.append(live_message)
         else:
-            if cookies_valid_shape and jar:
+            if (cookies_valid_shape and jar) or has_profile_auth:
                 probe = accounts.probe_account(settings, platform, force_refresh=True)
                 nickname = probe.nickname
                 if probe.logged_in is True:
                     live_ok = True
                     live_message = probe.detail or (f"已登录：{nickname}" if nickname else "Cookies 有效")
+                    if platform == "douyin" and not browser_profile_saved:
+                        live_message += "（建议点击「浏览器登录」保存完整会话，避免发布时触发设备风控）"
                 elif probe.logged_in is False:
                     live_ok = False
                     live_message = probe.detail or f"{PLATFORM_NAMES.get(platform, platform)} Cookies 已失效，请重新导入"
@@ -183,11 +188,16 @@ def check_platform_readiness(settings: Settings, platform: str, *, live: bool = 
                         issues.append(live_message)
                 else:
                     live_ok = True
-                    live_message = (
-                        f"已检测到有效格式的登录 Cookies（{probe.detail}）"
-                        if probe.detail
-                        else "已检测到有效格式的登录 Cookies（浏览器上传时将验证页面登录态）"
-                    )
+                    if has_profile_auth:
+                        live_message = "已保存持久化浏览器会话（上传时将自动复用完整登录态）"
+                    else:
+                        live_message = (
+                            f"已检测到有效格式的登录 Cookies（{probe.detail}）"
+                            if probe.detail
+                            else "已检测到有效格式的登录 Cookies（浏览器上传时将验证页面登录态）"
+                        )
+                        if platform == "douyin":
+                            live_message += "；建议改用「浏览器登录」扫码保存完整会话"
             else:
                 live_ok = False
                 live_message = issues[0] if issues else "Cookies 无效"
@@ -195,7 +205,10 @@ def check_platform_readiness(settings: Settings, platform: str, *, live: bool = 
         # 非 live 查询不触网，前端按需点“检查登录态”触发 live=True
         nickname = ""
 
-    ready = bool(jar) and cookies_valid_shape and (cap.engine != "playwright" or (playwright_installed and browser_ready))
+    ready = (
+        ((bool(jar) and cookies_valid_shape) or has_profile_auth)
+        and (cap.engine != "playwright" or (playwright_installed and browser_ready))
+    )
     if live and live_ok is False:
         ready = False
 
@@ -203,9 +216,10 @@ def check_platform_readiness(settings: Settings, platform: str, *, live: bool = 
         "platform": platform,
         "name": PLATFORM_NAMES.get(platform, platform),
         "engine": cap.engine,
-        "cookies_present": bool(jar),
+        "cookies_present": bool(jar) or has_profile_auth,
         "cookies_count": len(jar),
-        "cookies_valid_shape": cookies_valid_shape,
+        "cookies_valid_shape": cookies_valid_shape or has_profile_auth,
+        "browser_profile_saved": browser_profile_saved,
         "playwright_installed": playwright_installed,
         "browser_ready": browser_ready,
         "browser_detail": browser_detail,

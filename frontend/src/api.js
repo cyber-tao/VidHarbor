@@ -95,6 +95,9 @@ export const api = {
   },
   importCookies: (platform, browser, profile = '') =>
     api.post(`/api/auth/cookies/${platform}/import`, { browser, profile }),
+  startBrowserLogin: (platform) => api.post(`/api/auth/browser-login/${platform}`),
+  pollBrowserLogin: (platform) => api.get(`/api/auth/browser-login/${platform}`),
+  cancelBrowserLogin: (platform) => api.del(`/api/auth/browser-login/${platform}`),
   deleteCookies: (platform) => api.del(`/api/auth/cookies/${platform}`),
 
   // schedules（定时任务）

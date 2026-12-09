@@ -1,6 +1,7 @@
 """YouTube / 抖音 / TikTok Playwright 上传适配器测试（使用伪造 Playwright 替身，无真实浏览器/账号）。"""
 from __future__ import annotations
 
+import re
 import sys
 import types
 from pathlib import Path
@@ -14,6 +15,8 @@ from app.uploader.base import PreparedMedia, ProgressReporter, UploadContext, Up
 from app.uploader.douyin import DouyinUploader
 from app.uploader.tiktok import TikTokUploader
 from app.uploader.youtube import YouTubeUploader
+
+_TEXT_IS_RE = re.compile(r":text-is\(['\"]([^'\"]+)['\"]\)")
 
 
 class _FakeLocator:
@@ -36,11 +39,15 @@ class _FakeLocator:
     def count(self) -> int:
         if any(k in self._selector for k in ("captcha", "verify")):
             return 1 if self._selector in self._page.captcha_selectors else 0
+        if "知道了" in self._selector or "我知道了" in self._selector:
+            return 1 if self._page.has_guides else 0
         return 1
 
     def is_visible(self) -> bool:
         if any(k in self._selector for k in ("captcha", "verify")):
             return self._selector in self._page.captcha_selectors
+        if "知道了" in self._selector or "我知道了" in self._selector:
+            return self._page.has_guides
         return True
 
     def is_enabled(self) -> bool:
@@ -49,11 +56,17 @@ class _FakeLocator:
     def wait_for(self, **kwargs) -> None:
         return None
 
+    def scroll_into_view_if_needed(self) -> None:
+        self._page.scrolled.append(self._selector)
+
     def set_input_files(self, path: str) -> None:
         self._page.uploaded_files.append(path)
+        self._page.uploaded_selectors.append(self._selector)
 
     def click(self) -> None:
         self._page.clicked.append(self._selector)
+        if self._page.on_click is not None:
+            self._page.on_click(self._page, self._selector)
 
     def fill(self, text: str) -> None:
         self._page.filled.append((self._selector, text))
@@ -61,7 +74,9 @@ class _FakeLocator:
     def inner_text(self, **kwargs) -> str:
         if "progress" in self._selector:
             return "Checks complete. Upload complete 100%"
-        return self._page.body_text
+        if m := _TEXT_IS_RE.search(self._selector):
+            return m.group(1)
+        return self._page.current_body_text()
 
     def get_attribute(self, name: str) -> str:
         if name == "href" and ("youtu" in self._selector or "share" in self._selector):
@@ -69,6 +84,9 @@ class _FakeLocator:
         return ""
 
     def evaluate(self, script: str) -> str:
+        if "innerText" in script:
+            if m := _TEXT_IS_RE.search(self._selector):
+                return m.group(1)
         return "input"
 
 
@@ -77,23 +95,61 @@ class _FakeKeyboard:
         self._page = page
 
     def press(self, key: str) -> None:
-        pass
+        self._page.keys_pressed.append(key)
 
     def type(self, text: str) -> None:
         self._page.typed.append(text)
 
 
 class _FakePage:
-    def __init__(self, *, url: str = "", captcha_selectors: tuple[str, ...] = (), body_text: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        url: str = "",
+        captcha_selectors: tuple[str, ...] = (),
+        body_text: str = "",
+        on_click=None,
+        probe_states: list[dict] | None = None,
+        has_guides: bool = False,
+    ) -> None:
         self.url = url
         self.captcha_selectors = captcha_selectors
         self.body_text = body_text
+        self.on_click = on_click
+        self.has_guides = has_guides
+        self._probe_states = list(probe_states or [])
         self.frames = []
         self.uploaded_files: list[str] = []
+        self.uploaded_selectors: list[str] = []
         self.clicked: list[str] = []
+        self.scrolled: list[str] = []
         self.filled: list[tuple[str, str]] = []
         self.typed: list[str] = []
+        self.keys_pressed: list[str] = []
         self.keyboard = _FakeKeyboard(self)
+        if probe_states is not None:
+            self.evaluate = self._evaluate_dom
+
+    def _evaluate_dom(self, script: str):
+        if self._probe_states:
+            state = self._probe_states.pop(0) if len(self._probe_states) > 1 else self._probe_states[0]
+            self.body_text = str(state.get("text") or self.body_text)
+            return state
+        return {
+            "realDom": True,
+            "text": self.body_text,
+            "pct": 100,
+            "hasReupload": True,
+            "hasCancel": False,
+            "hasParsing": False,
+            "hasUploadingHint": False,
+            "videoReady": True,
+        }
+
+    def current_body_text(self) -> str:
+        if callable(self.body_text):
+            return self.body_text()
+        return self.body_text
 
     def goto(self, url: str, **kwargs) -> None:
         if not self.url:
@@ -212,7 +268,13 @@ class TestPlaywrightUploaders:
 
     def test_douyin_and_tiktok_happy_paths(self, tmp_path, pw_settings, monkeypatch):
         for plat, cls in (("douyin", DouyinUploader), ("tiktok", TikTokUploader)):
-            page = _FakePage()
+            def _on_click(pg, sel, platform=plat):
+                if platform == "douyin" and "text-is('发布')" in sel:
+                    pg.url = "https://creator.douyin.com/creator-micro/content/manage"
+                elif platform == "tiktok" and "text-is('Post')" in sel:
+                    pg.url = "https://www.tiktok.com/tiktokstudio/content"
+
+            page = _FakePage(on_click=_on_click)
             rec: dict = {}
             _install_fake_playwright(monkeypatch, page, rec)
             monkeypatch.setattr(f"app.uploader.{plat}.check_cancel_and_sleep", lambda ctx, s: None)
@@ -222,6 +284,180 @@ class TestPlaywrightUploaders:
             assert res.remote_status == "private"
             assert str(ctx.media.video_path) in page.uploaded_files
             assert len(ctx.reporter.snapshot()["activity"]["screenshots"]) >= 3
+
+    def test_douyin_uses_exact_publish_button_waits_for_upload_and_verifies_manage_redirect(self, tmp_path, pw_settings, monkeypatch):
+        probe_states = [
+            {
+                "realDom": True,
+                "text": "prepared.mp4 文件解析中 取消上传 58%",
+                "pct": 58,
+                "hasReupload": False,
+                "hasCancel": True,
+                "hasParsing": True,
+                "hasUploadingHint": True,
+                "videoReady": False,
+            },
+            {
+                "realDom": True,
+                "text": "prepared.mp4 取消上传 97%",
+                "pct": 97,
+                "hasReupload": False,
+                "hasCancel": True,
+                "hasParsing": False,
+                "hasUploadingHint": True,
+                "videoReady": False,
+            },
+            {
+                "realDom": True,
+                "text": "极速上传成功 重新上传 发文助手 快速检测 检测中1%",
+                "pct": 1,
+                "hasReupload": True,
+                "hasCancel": False,
+                "hasParsing": False,
+                "hasUploadingHint": False,
+                "videoReady": True,
+            },
+        ]
+
+        def _on_click(pg, sel):
+            if sel == "button:text-is('发布')":
+                pg.url = "https://creator.douyin.com/creator-micro/content/manage"
+                pg.body_text = "内容管理 作品 (26) 测试抖音标题 审核中"
+
+        page = _FakePage(on_click=_on_click, probe_states=probe_states)
+        rec: dict = {}
+        _install_fake_playwright(monkeypatch, page, rec)
+        monkeypatch.setattr("app.uploader.douyin.check_cancel_and_sleep", lambda ctx, s: None)
+
+        ctx = _ctx(tmp_path, pw_settings, "douyin", subtitle_mode="none")
+        ctx.metadata = {
+            "title": "测试抖音标题",
+            "description": "精彩后空翻合集！\n\n#IShowSpeed #后空翻 #搞笑 #才艺",
+            "tags": ["IShowSpeed", "后空翻", "极限动作", "挑战", "多余话题"],
+        }
+        res = DouyinUploader().upload(ctx)
+
+        assert res.remote_url == "https://creator.douyin.com/creator-micro/content/manage"
+        assert res.extra.get("verified_in_manage") is True
+        assert "button:text-is('发布')" in page.clicked
+        assert not any("has-text('发布')" in sel for sel in page.clicked)
+        assert not any("accept*='image'" in sel for sel in page.uploaded_selectors)
+        assert page.uploaded_files == [str(ctx.media.video_path)]
+        typed_all = " ".join(page.typed)
+        assert typed_all.count("#") <= 5
+        assert typed_all.count("#IShowSpeed") == 1
+        assert typed_all.count("#极限动作") == 1
+
+    def test_douyin_fails_when_redirected_back_to_upload_page(self, tmp_path, pw_settings, monkeypatch):
+        def _on_click(pg, sel):
+            if "text-is('发布')" in sel:
+                pg.url = "https://creator.douyin.com/creator-micro/content/upload"
+                pg.body_text = "发布视频 你还有上次未发布的视频，是否继续编辑？"
+
+        page = _FakePage(on_click=_on_click)
+        rec: dict = {}
+        _install_fake_playwright(monkeypatch, page, rec)
+        monkeypatch.setattr("app.uploader.douyin.check_cancel_and_sleep", lambda ctx, s: None)
+
+        ctx = _ctx(tmp_path, pw_settings, "douyin")
+        with pytest.raises(UploadError) as exc_info:
+            DouyinUploader().upload(ctx)
+        assert exc_info.value.code == "platform_rejected"
+        assert "退回上传页" in exc_info.value.message
+
+    def test_douyin_fails_on_publish_sms_verification(self, tmp_path, pw_settings, monkeypatch):
+        def _on_click(pg, sel):
+            if "text-is('发布')" in sel:
+                pg.body_text = "安全验证 请输入短信验证码 获取验证码"
+
+        page = _FakePage(on_click=_on_click)
+        rec: dict = {}
+        _install_fake_playwright(monkeypatch, page, rec)
+        monkeypatch.setattr("app.uploader.douyin.check_cancel_and_sleep", lambda ctx, s: None)
+
+        ctx = _ctx(tmp_path, pw_settings, "douyin")
+        with pytest.raises(UploadError) as exc_info:
+            DouyinUploader().upload(ctx)
+        assert exc_info.value.code == "captcha_required"
+
+    def test_douyin_inline_login_classified_as_cookies_expired_with_hint(self, tmp_path, pw_settings, monkeypatch):
+        page = _FakePage(body_text="扫码登录 验证码登录 密码登录")
+        rec: dict = {}
+        _install_fake_playwright(monkeypatch, page, rec)
+        monkeypatch.setattr("app.uploader.douyin.check_cancel_and_sleep", lambda ctx, s: None)
+
+        ctx = _ctx(tmp_path, pw_settings, "douyin")
+        with pytest.raises(UploadError) as exc_info:
+            DouyinUploader().upload(ctx)
+        assert exc_info.value.code == "cookies_expired"
+        assert "浏览器登录" in exc_info.value.message
+
+    def test_browser_session_uses_persistent_profile_and_syncs_cookies(self, tmp_path, pw_settings, monkeypatch):
+        from app.auth import browser_login
+        from app.uploader.browser import BrowserSession
+
+        page = _FakePage(url="https://creator.douyin.com/creator-micro/content/upload")
+        rec: dict = {}
+
+        class _FakePersistentContext:
+            def __init__(self) -> None:
+                self.pages = [page]
+
+            def add_init_script(self, script: str) -> None:
+                rec["init_script"] = script
+
+            def cookies(self) -> list[dict]:
+                return [{
+                    "name": "sessionid",
+                    "value": "fresh-from-profile",
+                    "domain": ".douyin.com",
+                    "path": "/",
+                    "httpOnly": True,
+                    "secure": True,
+                    "expires": 1900000000,
+                }]
+
+            def new_page(self):
+                return page
+
+            def close(self) -> None:
+                rec["persistent_closed"] = True
+
+        class _FakeChromium:
+            def launch_persistent_context(self, user_data_dir: str, **kwargs):
+                rec["user_data_dir"] = user_data_dir
+                rec["persistent_kwargs"] = kwargs
+                return _FakePersistentContext()
+
+        class _FakePwCM:
+            def __enter__(self):
+                return types.SimpleNamespace(chromium=_FakeChromium())
+
+            def __exit__(self, *args):
+                rec["pw_exited"] = True
+
+        fake_sync_api = types.ModuleType("playwright.sync_api")
+        fake_sync_api.sync_playwright = lambda: _FakePwCM()
+        fake_pkg = types.ModuleType("playwright")
+        fake_pkg.sync_api = fake_sync_api
+        monkeypatch.setitem(sys.modules, "playwright", fake_pkg)
+        monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+        browser_login._write_profile_meta(pw_settings, "douyin")
+        lock = browser_login.get_profile_lock("douyin")
+        assert not lock.locked()
+
+        ctx = _ctx(tmp_path, pw_settings, "douyin")
+        with BrowserSession(ctx, platform="douyin", locale="zh-CN") as session:
+            assert session.using_persistent_profile is True
+            assert lock.locked()
+            assert "user_agent" not in rec["persistent_kwargs"]
+            assert rec["user_data_dir"] == str(browser_login.profile_dir(pw_settings, "douyin"))
+
+        assert not lock.locked()
+        assert rec.get("persistent_closed") is True
+        saved = {c["name"]: c["value"] for c in cookies_mod.playwright_cookies(pw_settings, "douyin")}
+        assert saved["sessionid"] == "fresh-from-profile"
 
     def test_login_redirect_raises_cookies_expired_with_screenshot(self, tmp_path, pw_settings, monkeypatch):
         page = _FakePage(url="https://accounts.google.com/ServiceLogin")

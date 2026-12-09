@@ -244,6 +244,10 @@ class Settings(BaseModel):
     def uploads_dir(self) -> Path:
         return self.data_dir / "uploads"
 
+    @property
+    def browser_profiles_dir(self) -> Path:
+        return self.data_dir / "browser_profiles"
+
     def cookie_file_for(self, platform: str) -> Path | None:
         """平台专属 cookies 优先（扫码登录/上传/浏览器导入生成），否则回退全局配置。"""
         p = self.cookies_dir / f"{platform}.txt"

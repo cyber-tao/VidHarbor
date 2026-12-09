@@ -172,6 +172,37 @@ def playwright_cookies(settings: Settings, platform: str) -> list[dict]:
     return list(deduped.values())
 
 
+def save_playwright_cookies(settings: Settings, platform: str, pw_cookies: list[dict]) -> int:
+    """将 Playwright context.cookies() 序列化并原子写回平台 Netscape cookies.txt。"""
+    lines: list[str] = []
+    for c in pw_cookies or ():
+        domain = str(c.get("domain") or "").strip()
+        name = str(c.get("name") or "").replace("\t", " ").replace("\r", "").replace("\n", "")
+        if not domain or not name or not _domain_allowed(domain, platform):
+            continue
+        raw_path = str(c.get("path") or "/").strip()
+        path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
+        include_sub = "TRUE" if domain.startswith(".") else "FALSE"
+        secure = "TRUE" if c.get("secure") else "FALSE"
+        expires = _parse_expires(str(c.get("expires") or 0))
+        if expires < 0:
+            expires = 0
+        value = str(c.get("value") or "").replace("\r", "").replace("\n", "").replace("\t", "")
+        prefix = HTTPONLY_PREFIX if c.get("httpOnly") else ""
+        lines.append(f"{prefix}{domain}\t{include_sub}\t{path}\t{secure}\t{expires}\t{name}\t{value}")
+
+    if not lines:
+        return 0
+
+    target = cookie_path(settings, platform)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    content = "# Netscape HTTP Cookie File (exported by VidHarbor)\n" + "\n".join(lines) + "\n"
+    tmp = target.with_name(f".{target.name}.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(target)
+    return len(lines)
+
+
 def cookie_jar(settings: Settings, platform: str) -> dict[str, str]:
     """平台生效的 cookies（专属文件优先，回退全局 cookies_file）→ {name: value}，同名取后者。
 

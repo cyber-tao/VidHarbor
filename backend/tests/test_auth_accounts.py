@@ -124,3 +124,31 @@ class TestAccountProbes:
             status = c.get("/api/auth/cookies").json()
             assert status["platforms"]["youtube"]["nickname"] == "YT Demo"
             assert status["platforms"]["tiktok"]["nickname"] == ""
+
+    def test_auth_cookies_reports_browser_profile_and_delete_clears_profile(self, tmp_path, monkeypatch):
+        from app.auth import browser_login
+        from app.main import app
+
+        monkeypatch.setattr(Settings, "data_dir", property(lambda self: tmp_path / "data"))
+        (tmp_path / "data" / "cookies").mkdir(parents=True, exist_ok=True)
+        accounts.invalidate_cache()
+        monkeypatch.setattr(accounts, "login_nickname", lambda s, p, **kw: "")
+
+        settings = Settings()
+        cookies_mod.save_text(settings, "douyin", ".douyin.com\tTRUE\t/\tTRUE\t0\tsessionid\td1\n")
+        browser_login._write_profile_meta(settings, "douyin")
+        assert browser_login.has_profile(settings, "douyin") is True
+
+        with TestClient(app) as c:
+            status = c.get("/api/auth/cookies").json()
+            assert status["platforms"]["douyin"]["browser_profile"] is True
+            assert status["platforms"]["douyin"]["browser_login_supported"] is True
+            assert status["platforms"]["bilibili"]["browser_login_supported"] is False
+
+            assert c.post("/api/auth/browser-login/bilibili").status_code == 400
+            del_res = c.delete("/api/auth/cookies/douyin").json()
+            assert del_res["deleted"] is True
+            assert del_res["profile_deleted"] is True
+
+        assert browser_login.has_profile(settings, "douyin") is False
+        assert not (tmp_path / "data" / "cookies" / "douyin.txt").exists()

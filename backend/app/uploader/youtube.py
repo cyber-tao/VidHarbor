@@ -282,12 +282,19 @@ class YouTubeUploader(PlatformUploader):
                 capture_step(page, ctx, "submit", "未找到保存/发布按钮")
                 raise UploadError("selector_changed", "YouTube Studio 未找到保存/发布按钮")
             done_btn.click()
-            check_cancel_and_sleep(ctx, 3.0)
-            capture_step(page, ctx, "verify", "提交完成")
-            reporter.finish_stage("submit", overall=0.96)
+            reporter.finish_stage("submit", overall=0.90)
 
-            reporter.begin_stage("verify", overall=0.98)
-            if not remote_url:
+            reporter.begin_stage("verify", overall=0.94)
+            verify_deadline = time.monotonic() + 30
+            while time.monotonic() < verify_deadline:
+                ctx.check_cancel()
+                assert_no_auth_or_captcha(
+                    page, ctx, "verify",
+                    login_url_parts=_LOGIN_URL_PARTS,
+                    captcha_selectors=_CAPTCHA_SELECTORS,
+                    captcha_keywords=("verify it's you", "unusual traffic", "confirm you're not a robot"),
+                )
+                found_share = False
                 try:
                     share_loc = page.locator("a#share-url, a[href*='youtu.be']").first
                     if share_loc.count() > 0:
@@ -295,8 +302,27 @@ class YouTubeUploader(PlatformUploader):
                         if m := _VIDEO_ID_RE.search(href):
                             remote_id = m.group(1)
                             remote_url = f"https://youtu.be/{remote_id}"
+                            found_share = True
                 except Exception:  # noqa: BLE001
                     pass
+                try:
+                    lower_body = (page.locator("body").inner_text(timeout=1000) or "").lower()
+                except Exception:  # noqa: BLE001
+                    lower_body = ""
+                done_gone = False
+                try:
+                    done_gone = done_btn.count() == 0 or not done_btn.is_visible()
+                except Exception:  # noqa: BLE001
+                    done_gone = True
+                if (
+                    found_share
+                    or done_gone
+                    or any(kw in lower_body for kw in ("video published", "video saved", "已发布", "已保存"))
+                ):
+                    break
+                check_cancel_and_sleep(ctx, 1.5)
+
+            capture_step(page, ctx, "verify", "提交完成")
             if not remote_url:
                 remote_url = _STUDIO_URL
             reporter.finish_stage("verify", overall=1.0, detail={"remote_id": remote_id, "remote_url": remote_url})

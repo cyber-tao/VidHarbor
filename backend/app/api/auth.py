@@ -8,7 +8,7 @@ import segno
 from fastapi import APIRouter, HTTPException, UploadFile
 from pydantic import BaseModel
 
-from ..auth import accounts, bilibili_qr
+from ..auth import accounts, bilibili_qr, browser_login
 from ..auth import cookies as cookies_mod
 from ..config import PLATFORMS, get_settings
 
@@ -30,6 +30,8 @@ def cookies_status():
     active = [p for p in PLATFORMS if out[p]["exists"]]
     for p in PLATFORMS:
         out[p]["nickname"] = ""
+        out[p]["browser_profile"] = browser_login.has_profile(settings, p)
+        out[p]["browser_login_supported"] = p in browser_login.BROWSER_LOGIN_PLATFORMS
     if active:
         with ThreadPoolExecutor(max_workers=len(active)) as pool:
             futs = {p: pool.submit(accounts.login_nickname, settings, p) for p in active}
@@ -39,6 +41,35 @@ def cookies_status():
                 except Exception:  # noqa: BLE001
                     out[p]["nickname"] = ""
     return {"platforms": out, "browsers": list(SUPPORTED_BROWSERS)}
+
+
+@router.post("/api/auth/browser-login/{platform}")
+def browser_login_start(platform: str):
+    _check_platform(platform)
+    settings = get_settings()
+    try:
+        return browser_login.start_login(settings, platform)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.get("/api/auth/browser-login/{platform}")
+def browser_login_status(platform: str):
+    _check_platform(platform)
+    try:
+        return browser_login.get_login_status(platform)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.delete("/api/auth/browser-login/{platform}")
+def browser_login_cancel(platform: str):
+    _check_platform(platform)
+    try:
+        browser_login.check_supported_platform(platform)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return browser_login.cancel_login(platform)
 
 
 @router.post("/api/auth/bilibili/qr")
@@ -106,4 +137,6 @@ def cookies_delete(platform: str):
     _check_platform(platform)
     settings = get_settings()
     accounts.invalidate_cache(platform)
-    return {"deleted": cookies_mod.delete(settings, platform)}
+    deleted = cookies_mod.delete(settings, platform)
+    profile_deleted = browser_login.clear_profile(settings, platform)
+    return {"deleted": deleted or profile_deleted, "profile_deleted": profile_deleted}

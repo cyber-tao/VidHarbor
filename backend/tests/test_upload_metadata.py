@@ -11,7 +11,7 @@ from app.config import LocalizationCfg, Settings, UploadCfg
 from app.localization import providers
 from app.models import Tag, Video
 from app.uploader.base import UploadError
-from app.uploader.metadata import generate_metadata, sample_subtitle_text
+from app.uploader.metadata import generate_metadata, merge_description_and_hashtags, sample_subtitle_text
 
 
 def _sample_video():
@@ -132,3 +132,19 @@ class TestMetadataGeneration:
         with pytest.raises(UploadError) as exc_info:
             generate_metadata(settings, _sample_video(), platform="youtube", language="en")
         assert exc_info.value.code == "metadata_error"
+
+    def test_merge_description_and_hashtags_dedup_and_cap(self):
+        raw_desc = (
+            "看IShowSpeed后空翻集锦！#IShowSpeed #后空翻 #搞笑\n"
+            "参考链接 https://example.com/v#section 以及 C# 编程\n\n"
+            "#才艺 #ishowspeed"
+        )
+        raw_tags = ["#IShowSpeed", "后空翻", "极限动作", "运动", "日常", "超出上限"]
+        clean_desc, merged_tags = merge_description_and_hashtags(raw_desc, raw_tags, max_tags=5)
+
+        assert "#IShowSpeed" not in clean_desc
+        assert "#后空翻" not in clean_desc
+        assert "https://example.com/v#section" in clean_desc
+        assert "C#" in clean_desc
+        assert merged_tags == ["IShowSpeed", "后空翻", "搞笑", "才艺", "极限动作"]
+        assert len(merged_tags) == 5

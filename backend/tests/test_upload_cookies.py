@@ -64,6 +64,49 @@ class TestNetscapeFullAndPlaywrightCookies:
         pw = cookies_mod.playwright_cookies(settings, "douyin")
         assert {c["name"] for c in pw} == {"sessionid", "passport_csrf_token", "sid_tt"}
 
+    def test_save_playwright_cookies_round_trip_and_domain_filter(self, settings):
+        pw_in = [
+            {
+                "name": "sessionid",
+                "value": "s\tval\r\n",
+                "domain": ".douyin.com",
+                "path": "/",
+                "httpOnly": True,
+                "secure": True,
+                "expires": 1893456000.7,
+            },
+            {
+                "name": "ttwid",
+                "value": "tt-1",
+                "domain": ".douyin.com",
+                "path": "sub",
+                "httpOnly": False,
+                "secure": False,
+                "expires": -1,
+            },
+            {
+                "name": "LOGIN_INFO",
+                "value": "yt-secret",
+                "domain": ".youtube.com",
+                "path": "/",
+                "httpOnly": True,
+                "secure": True,
+                "expires": 0,
+            },
+        ]
+        saved = cookies_mod.save_playwright_cookies(settings, "douyin", pw_in)
+        assert saved == 2
+        assert cookies_mod.save_playwright_cookies(settings, "douyin", [pw_in[2]]) == 0
+
+        pw_out = {c["name"]: c for c in cookies_mod.playwright_cookies(settings, "douyin")}
+        assert set(pw_out) == {"sessionid", "ttwid"}
+        assert pw_out["sessionid"]["value"] == "sval"
+        assert pw_out["sessionid"]["httpOnly"] is True
+        assert pw_out["sessionid"]["secure"] is True
+        assert pw_out["sessionid"]["expires"] == 1893456000.0
+        assert pw_out["ttwid"]["path"] == "/sub"
+        assert "expires" not in pw_out["ttwid"]
+
 
 class TestReadinessChecks:
     def test_readiness_detects_missing_and_valid_cookies_without_leaking_values(self, settings, monkeypatch):

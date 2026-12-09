@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import { api } from '../api.js'
 import LocalizationSettings from '../components/LocalizationSettings.vue'
@@ -390,6 +390,94 @@ function closeQR() {
   qr.key = ''
   clearTimeout(pollTimer)
 }
+
+// Persistent Browser Login (Douyin / YouTube / TikTok)
+const browserLoginState = reactive({})
+const browserLoginTimers = new Map()
+
+function clearBrowserLoginTimer(platform) {
+  const timer = browserLoginTimers.get(platform)
+  if (timer) {
+    clearTimeout(timer)
+    browserLoginTimers.delete(platform)
+  }
+}
+
+async function startBrowserLogin(platform) {
+  try {
+    const res = await api.startBrowserLogin(platform)
+    if (res.status === 'success') {
+      browserLoginState[platform] = 'idle'
+      message.success(res.nickname ? `${t('settings.browserLoginSuccess')}: ${res.nickname}` : t('settings.browserLoginSuccess'))
+      loadCookies()
+      return
+    }
+    browserLoginState[platform] = 'running'
+    message.info(t('settings.browserLoginOpened'))
+    scheduleBrowserLoginPoll(platform)
+  } catch (e) {
+    browserLoginState[platform] = 'idle'
+    message.error(e.message)
+  }
+}
+
+function scheduleBrowserLoginPoll(platform) {
+  clearBrowserLoginTimer(platform)
+  const timer = setTimeout(async () => {
+    if (browserLoginState[platform] !== 'running') return
+    try {
+      const r = await api.pollBrowserLogin(platform)
+      if (r.status === 'success') {
+        browserLoginState[platform] = 'idle'
+        clearBrowserLoginTimer(platform)
+        message.success(r.nickname ? `${t('settings.browserLoginSuccess')}: ${r.nickname}` : t('settings.browserLoginSuccess'))
+        loadCookies()
+        return
+      }
+      if (r.status === 'canceled') {
+        browserLoginState[platform] = 'idle'
+        clearBrowserLoginTimer(platform)
+        message.info(r.message || t('settings.browserLoginCanceled'))
+        return
+      }
+      if (r.status === 'expired') {
+        browserLoginState[platform] = 'idle'
+        clearBrowserLoginTimer(platform)
+        message.warning(r.message || t('settings.browserLoginExpired'))
+        return
+      }
+      if (r.status === 'error') {
+        browserLoginState[platform] = 'idle'
+        clearBrowserLoginTimer(platform)
+        message.error(r.message || 'Browser login failed')
+        return
+      }
+    } catch { /* continue polling */ }
+    if (browserLoginState[platform] === 'running') {
+      scheduleBrowserLoginPoll(platform)
+    }
+  }, 2000)
+  browserLoginTimers.set(platform, timer)
+}
+
+async function stopBrowserLogin(platform) {
+  clearBrowserLoginTimer(platform)
+  browserLoginState[platform] = 'idle'
+  try {
+    await api.cancelBrowserLogin(platform)
+    message.info(t('settings.browserLoginCanceled'))
+  } catch (e) {
+    message.error(e.message)
+  }
+}
+
+onBeforeUnmount(() => {
+  clearTimeout(pollTimer)
+  for (const timer of browserLoginTimers.values()) {
+    clearTimeout(timer)
+  }
+  browserLoginTimers.clear()
+})
 </script>
 
 <template>
@@ -547,15 +635,33 @@ function closeQR() {
           class="rounded-lg border border-zinc-800 bg-zinc-950/40 p-3">
           <div class="flex items-center gap-2">
             <span class="text-xs font-medium text-zinc-200">{{ platformLabel(pid) }}</span>
-            <span v-if="p.exists" class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-400">
+            <span v-if="p.exists || p.browser_profile" class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-400">
               {{ t('settings.configured') }}{{ p.nickname ? ` · ${p.nickname}` : '' }}
             </span>
             <span v-else class="rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-500">{{ t('settings.notConfigured') }}</span>
+            <span v-if="p.browser_profile" class="rounded-full bg-indigo-500/15 px-2 py-0.5 text-[10px] text-indigo-300">
+              {{ t('settings.browserProfileSaved') }}
+            </span>
           </div>
           <div v-if="p.exists" class="mt-1 text-[10px] text-zinc-600">{{ t('settings.updatedAt', { t: p.updated_at }) }}</div>
           <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
             <button v-if="pid === 'bilibili'" @click="startQR"
               class="rounded border border-indigo-500/50 bg-indigo-500/10 px-2.5 py-1 text-[11px] text-indigo-300 hover:bg-indigo-500/20">{{ t('settings.qrLoginBtn') }}</button>
+            <template v-if="p.browser_login_supported">
+              <button v-if="browserLoginState[pid] !== 'running'" @click="startBrowserLogin(pid)"
+                class="rounded border border-indigo-500/50 bg-indigo-500/10 px-2.5 py-1 text-[11px] text-indigo-300 hover:bg-indigo-500/20">
+                {{ t('settings.browserLoginBtn') }}
+              </button>
+              <template v-else>
+                <button disabled class="rounded border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-[11px] text-indigo-300 opacity-75">
+                  {{ t('settings.browserLoginWaiting') }}
+                </button>
+                <button @click="stopBrowserLogin(pid)"
+                  class="rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-red-500/60 hover:text-red-300">
+                  {{ t('settings.browserLoginCancel') }}
+                </button>
+              </template>
+            </template>
             <a :href="loginUrls[pid]" target="_blank"
               class="rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-500">{{ t('settings.openLoginPage') }}</a>
             <label class="cursor-pointer rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-500">
@@ -571,11 +677,11 @@ function closeQR() {
               class="rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-emerald-500/60 hover:text-emerald-300 disabled:opacity-40">
               {{ importBusy === pid + (browserSel[pid] || 'chrome') ? t('settings.importingBtn') : t('settings.importFromBrowser') }}
             </button>
-            <button v-if="p.exists" @click="checkUploadLogin(pid)" :disabled="checkBusy === pid"
+            <button v-if="p.exists || p.browser_profile" @click="checkUploadLogin(pid)" :disabled="checkBusy === pid"
               class="rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-indigo-500/60 hover:text-indigo-300 disabled:opacity-40">
               {{ checkBusy === pid ? t('settings.checkingLogin') : t('settings.checkUploadLogin') }}
             </button>
-            <button v-if="p.exists" @click="removeCookies(pid)"
+            <button v-if="p.exists || p.browser_profile" @click="removeCookies(pid)"
               class="rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-500 hover:border-red-500/60 hover:text-red-300">{{ t('settings.clearBtn') }}</button>
           </div>
           <div v-if="uploadReadiness[pid]" class="mt-1.5 text-[10px]"
