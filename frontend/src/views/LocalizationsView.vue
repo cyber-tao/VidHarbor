@@ -847,8 +847,13 @@ async function submitRevise() {
               <p v-if="selectedTask?.error" class="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
                 {{ languageLabel(selectedTask.language) }}: {{ selectedTask.error }}
               </p>
-              <div v-if="redubTask" class="flex justify-end">
-                <button type="button" :disabled="actionBusy || isBatchActive(selectedBatch)" @click="openRedubDialog"
+              <div v-if="redubTask || (selectedTask && selectedTask.status === 'completed')" class="flex flex-wrap justify-end gap-2">
+                <router-link v-if="selectedTask && selectedTask.status === 'completed'"
+                  :to="{ path: '/uploads', query: { video: selectedBatch.video_id, localization: selectedTask.id } }"
+                  class="inline-flex min-h-8 items-center rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25">
+                  {{ t('uploads.uploadThisLang') }} ↗
+                </router-link>
+                <button v-if="redubTask" type="button" :disabled="actionBusy || isBatchActive(selectedBatch)" @click="openRedubDialog"
                   class="min-h-8 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 text-xs text-indigo-300 hover:bg-indigo-500/25 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400 disabled:opacity-40">
                   {{ t('localization.redub.action') }}
                 </button>

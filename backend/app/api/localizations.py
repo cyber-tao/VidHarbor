@@ -35,7 +35,7 @@ from ..localization.worker import (
     shared_artifact_dir,
     task_snapshot,
 )
-from ..models import LocalizationBatch, LocalizationTask, Video
+from ..models import LocalizationBatch, LocalizationTask, UploadTask, Video
 
 router = APIRouter(prefix="/api/videos/{video_id}/localizations")
 global_router = APIRouter(prefix="/api/localizations")
@@ -414,12 +414,25 @@ def revise_localization(video_id: int, task_id: int, request: Request, body: rev
     return {"batch": batch_snap, "tasks": snapshots}
 
 
+def _ensure_no_active_uploads(session, task_ids: list[int]) -> None:
+    if not task_ids:
+        return
+    busy = session.scalar(
+        select(UploadTask.id)
+        .where(UploadTask.localization_task_id.in_(task_ids), UploadTask.status.in_(("pending", "running")))
+        .limit(1)
+    )
+    if busy is not None:
+        raise HTTPException(409, "有上传任务正在使用该本地化结果，请先取消上传任务。")
+
+
 @router.delete("/{task_id}/result")
 def delete_localization_result(video_id: int, task_id: int):
     with mutation_lock, get_sessionmaker()() as session:
         task = _task(session, video_id, task_id)
         if task.status != "completed":
             raise HTTPException(409, "Only completed localization results can be deleted.")
+        _ensure_no_active_uploads(session, [task.id])
         try:
             removed = remove_result(get_settings(), session, task)
         except ValueError as exc:
@@ -556,6 +569,7 @@ def delete_or_cancel_localization_batch(batch_id: str, request: Request):
                     publish(t)
                 publish_batch(session, batch_id)
             return JSONResponse({"canceled": True}, status_code=202)
+        _ensure_no_active_uploads(session, [t.id for t in tasks])
         try:
             _, cleanup_pending = remove_batch_results(settings, session, batch)
         except ValueError as exc:

@@ -82,4 +82,21 @@ The `localization` SSE event carries the same per-language state as the task lis
 | `POST /api/auth/cookies/{platform}/import` | Body `{"browser": "firefox", "profile": ""}` — imports cookies from local browser |
 | `DELETE /api/auth/cookies/{platform}` | Deletes `data/cookies/{platform}.txt` |
 | `GET /api/stats` | Returns video count, total disk bytes, today's intake count (in `scheduler.timezone`), platform breakdown, and 14-day intake series |
-| `GET /api/events` | Server-Sent Events (`text/event-stream`) emitting `hello`, `tasks` (initial snapshot), `task` (progress updates), `log` (ring buffer of 200 entries), and `stats_dirty` |
+| `GET /api/events` | Server-Sent Events (`text/event-stream`) emitting `hello`, `tasks`, `localization_batches`, `uploads` (initial snapshots), `task`, `localization_batch`, `upload`, `log`, and `stats_dirty` |
+
+## 6. Platform Auto-Upload (`backend/app/api/uploads.py`) {#uploads-api}
+
+| Method & Path | Parameters / Body | Response & Behavior |
+| --- | --- | --- |
+| `GET /api/uploads/platforms` | — | Lists capabilities, category catalogs, and Cookie/Playwright readiness for all 4 platforms |
+| `POST /api/uploads/platforms/{platform}/check` | — | Verifies login state (checks Bilibili session live and refreshes category cache) |
+| `GET /api/uploads/sources/{video_id}` | — | Lists available dubbed tracks, subtitles, and LLM readiness for a library video |
+| `POST /api/uploads/generate-metadata` | `video_id`, `platform`, `language`, etc. | Generates and sanitizes platform-specific title, category, description, and tags with the configured LLM |
+| `GET /api/uploads` | `status`, `platform`, `video_id`, `q`, `page`, `page_size` | Paginated upload task snapshots and `active_count` |
+| `POST /api/uploads` | `CreateUploadReq` | Queues a single-platform upload or multi-platform auto-generated upload batch (`202`) |
+| `GET /api/uploads/{task_id}` | — | Returns full stage timeline, byte progress, warnings, and step screenshots |
+| `PUT /api/uploads/{task_id}` | `UpdateUploadReq` | Edits metadata, visibility, or subtitle mode on a failed/canceled task |
+| `POST /api/uploads/{task_id}/retry` | `{"regenerate_metadata": bool}` | Re-queues a failed or canceled task (`202`) |
+| `POST /api/uploads/{task_id}/upload-subtitle` | — | Attaches BCC native subtitles to a completed Bilibili submission |
+| `DELETE /api/uploads/{task_id}` | — | Cancels an active task (`202`) or deletes a finished record and its screenshots (`200`) |
+| `GET /api/uploads/{task_id}/screenshots/{filename}` | — | Serves captured Playwright step screenshots (PNG) |

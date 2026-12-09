@@ -11,6 +11,7 @@ VidHarbor is a self-hosted video library for **YouTube, Bilibili, TikTok, and Do
 - **Download and automate:** Paste links or app share text, batch-download from trending charts, and schedule recurring downloads. VidHarbor skips videos already in the library.
 - **Organize and play:** Save videos as H.265 or H.264 MP4, remuxing when possible and using hardware encoding when available. Search the library, filter by tags, and switch subtitle tracks in the player.
 - **[Translate and dub](#subtitle-translation-and-dubbing):** Create subtitles and dubs in multiple languages, review translated wording, and adjust individual voices in supported dubs.
+- **Auto-upload & monitoring:** Reuse imported platform cookies and your configured LLM to generate platform- and language-specific titles, categories, descriptions, and tags, attach native or burned-in subtitles, and monitor uploads across Bilibili, YouTube, Douyin, and TikTok.
 
 ## Quick start
 
@@ -45,6 +46,14 @@ Configure OpenAI or Volcengine in **Settings → Subtitles and dubbing**, then c
 </details>
 
 [Workbench guide](website/docs/guide/quickstart.md#localization) · [Provider settings](website/docs/reference/configuration.md#localization-config)
+
+## Multi-Platform Auto-Upload & Monitoring
+
+After importing platform cookies under **Settings → Login Management**, create upload tasks from **Uploads**, a video detail page, or a completed localization task:
+
+- **Dual-engine adapters:** Bilibili uses native HTTP UPOS chunked uploads and BCC subtitles; YouTube, Douyin, and TikTok run via Playwright browser automation with cookie injection and live step screenshots (run `playwright install chromium` for bare-metal setups; see [configuration](website/docs/reference/configuration.md#upload-config)).
+- **Subtitle delivery:** Native subtitle tracks are the default for YouTube and Bilibili, while FFmpeg hardsub burn-in is the default for Douyin and TikTok (overridable per task).
+- **LLM metadata & safe defaults:** Preview and edit LLM-generated metadata before queuing, or queue multiple platforms in one click for automatic generation and upload. New uploads default to **Draft** (Bilibili) or **Private / Only me** (YouTube, Douyin, TikTok).
 
 ## More documentation
 

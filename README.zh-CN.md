@@ -11,6 +11,7 @@ VidHarbor 是自托管的多平台视频库，支持 **YouTube、哔哩哔哩、
 - **采集与追更**：粘贴链接或 App 分享口令，从热门榜单批量下载，或设置定时任务。已入库的视频会自动跳过。
 - **入库与播放**：统一保存为 H.265 或 H.264 MP4，能无损封装时优先封装，需要转码时优先使用可用的硬件编码器。支持库内搜索、标签筛选和播放器字幕切换。
 - **[翻译配音](#字幕翻译与配音)**：生成多语种字幕和配音，审校替换措辞，并在支持的配音任务中按说话人调整音色。
+- **平台自动上传与监控**：使用已导入的平台 Cookies，调用配置好的 LLM 生成对应平台与语种的标题、分类、描述和标签，支持外挂或烧录硬字幕，将视频自动上传到哔哩哔哩、YouTube、抖音与 TikTok 并全流程监控。
 
 ## 快速开始
 
@@ -45,6 +46,14 @@ Windows PowerShell 将最后一行替换为 `.\deploy.ps1`。打开 <http://127.
 </details>
 
 [工作台操作指南](website/docs/zh/guide/quickstart.md#localization) · [服务配置](website/docs/zh/reference/configuration.md#localization-config)
+
+## 平台自动上传与监控
+
+在「设置 → 登录管理」导入目标平台 Cookies 后，可在「平台上传」工作台、视频详情页或翻译配音页发起上传：
+
+- **双引擎多平台**：哔哩哔哩走原生 HTTP UPOS 分片直传与 BCC 外挂字幕接口；YouTube、抖音与 TikTok 通过 Playwright 浏览器自动化注入 Cookies 上传并回传每一步截图（本机或容器部署需先安装 Chromium，见 `Dockerfile` 与[配置参考](website/docs/zh/reference/configuration.md#upload-config)）。
+- **字幕交付策略**：YouTube 与 B站默认挂载原生外挂字幕，抖音与 TikTok 默认使用 FFmpeg 烧录硬字幕；所有平台均可在创建任务时按需切换。
+- **LLM 元数据与安全默认**：支持先调 LLM 预览微调后再提交，或一次性勾选多个平台全自动生成并上传；默认以「草稿 / 私密仅自己可见」保存，避免误发公开。
 
 ## 更多文档
 

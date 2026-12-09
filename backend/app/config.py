@@ -187,6 +187,22 @@ class LocalizationCfg(BaseModel):
         }
 
 
+class UploadCfg(BaseModel):
+    model_config = {"str_strip_whitespace": True}
+
+    concurrency: int = Field(default=1, ge=1, le=4)
+    per_platform_concurrency: int = Field(default=1, ge=1, le=2)
+    browser_headless: bool = True
+    browser_channel: Literal["auto", "chromium", "chrome", "msedge"] = "auto"
+    burn_in_font_size: int = Field(default=22, ge=12, le=48)
+    burn_in_margin_v: int = Field(default=28, ge=8, le=120)
+    bilibili_default_copyright: Literal[1, 2] = 2
+    bilibili_line: Literal["auto", "bda2", "ws", "qn", "tx", "txa"] = "auto"
+    bilibili_chunk_size_mb: int = Field(default=5, ge=2, le=10)
+    default_visibility: Literal["private", "public", "unlisted", "draft"] = "private"
+    metadata_prompt_hint: str = ""
+
+
 class Settings(BaseModel):
     model_config = {"hide_input_in_errors": True}
 
@@ -197,6 +213,7 @@ class Settings(BaseModel):
     server: ServerCfg = Field(default_factory=ServerCfg)
     scheduler: SchedulerCfg = Field(default_factory=SchedulerCfg)
     localization: LocalizationCfg = Field(default_factory=LocalizationCfg)
+    upload: UploadCfg = Field(default_factory=UploadCfg)
 
     @property
     def library_root(self) -> Path:
@@ -222,6 +239,10 @@ class Settings(BaseModel):
     @property
     def cookies_dir(self) -> Path:
         return self.data_dir / "cookies"
+
+    @property
+    def uploads_dir(self) -> Path:
+        return self.data_dir / "uploads"
 
     def cookie_file_for(self, platform: str) -> Path | None:
         """平台专属 cookies 优先（扫码登录/上传/浏览器导入生成），否则回退全局配置。"""
@@ -262,7 +283,7 @@ def _load_file() -> dict:
     return {}
 
 
-SECTION_NAMES = ("library", "download", "evil0ctal", "youtube", "server", "scheduler", "localization")
+SECTION_NAMES = ("library", "download", "evil0ctal", "youtube", "server", "scheduler", "localization", "upload")
 
 # Web 设置页可修改的字段白名单（两级路径）。cookies_file 是服务器上的文件路径，
 # 不允许远程客户端改写（只在 config.toml / 环境变量里配置）
@@ -288,6 +309,7 @@ EDITABLE_FIELDS.update(
     ("localization", field) for field in LocalizationCfg.model_fields
     if field != "separator_model_path"
 )
+EDITABLE_FIELDS.update(("upload", field) for field in UploadCfg.model_fields)
 
 # 只写字段：GET /api/settings 只返回"是否已设置"，不回显明文
 SECRET_FIELDS: set[tuple[str, str]] = {
@@ -420,3 +442,4 @@ def ensure_dirs(settings: Settings) -> None:
     settings.tmp_dir.mkdir(parents=True, exist_ok=True)
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     settings.cookies_dir.mkdir(parents=True, exist_ok=True)
+    settings.uploads_dir.mkdir(parents=True, exist_ok=True)

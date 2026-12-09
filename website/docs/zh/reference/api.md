@@ -82,4 +82,21 @@
 | `POST /api/auth/cookies/{platform}/import` | 请求体 `{"browser": "firefox", "profile": ""}`，从本机浏览器解密导入 cookies |
 | `DELETE /api/auth/cookies/{platform}` | 删除 `data/cookies/{platform}.txt` |
 | `GET /api/stats` | 返回视频总数、磁盘总占用、今日新增（按 `scheduler.timezone` 本地日计算）、平台分布与近 14 天入库统计 |
-| `GET /api/events` | Server-Sent Events (`text/event-stream`) 实时推送 `hello`、`tasks`（初始快照）、`task`（单任务进度）、`log`（最近 200 条日志缓冲）与 `stats_dirty` |
+| `GET /api/events` | Server-Sent Events (`text/event-stream`) 实时推送 `hello`、`tasks`、`localization_batches`、`uploads`（初始快照）、`task`、`localization_batch`、`upload`、`log` 与 `stats_dirty` |
+
+## 6. 平台自动上传接口 (`backend/app/api/uploads.py`) {#uploads-api}
+
+| 方法与路径 | 参数 / 请求体 | 响应与行为说明 |
+| --- | --- | --- |
+| `GET /api/uploads/platforms` | — | 返回 4 平台能力限制、分类目录与当前 Cookies/Playwright 就绪状态 |
+| `POST /api/uploads/platforms/{platform}/check` | — | 主动校验平台登录态（B站在线验证并刷新最新分区缓存） |
+| `GET /api/uploads/sources/{video_id}` | — | 列出指定视频可用的本地化配音、库内字幕与 LLM 配置状态 |
+| `POST /api/uploads/generate-metadata` | `video_id`、`platform`、`language` 等 | 调用已配置 LLM 预览生成平台元数据并按字数/标签上限清洗 |
+| `GET /api/uploads` | `status`、`platform`、`video_id`、`q`、`page`、`page_size` | 分页返回上传任务快照与 `active_count` |
+| `POST /api/uploads` | `CreateUploadReq` | 创建单平台或全自动多平台批量上传任务（`202`） |
+| `GET /api/uploads/{task_id}` | — | 返回单任务全流程阶段时间线、字节进度、告警与步骤截图清单 |
+| `PUT /api/uploads/{task_id}` | `UpdateUploadReq` | 修改失败/取消任务的元数据、可见性或字幕模式 |
+| `POST /api/uploads/{task_id}/retry` | `{"regenerate_metadata": bool}` | 重新入队失败或已取消任务（`202`） |
+| `POST /api/uploads/{task_id}/upload-subtitle` | — | 为已完成 B站稿件单独补传 BCC 外挂字幕 |
+| `DELETE /api/uploads/{task_id}` | — | 进行中则取消（`202`），终态则删除记录与步骤截图（`200`） |
+| `GET /api/uploads/{task_id}/screenshots/{filename}` | — | 安全读取 Playwright 浏览器步骤截图 PNG |

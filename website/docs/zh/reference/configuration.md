@@ -58,6 +58,19 @@ config.toml  <  环境变量 (VIDHARBOR_<SECTION>__<FIELD>)  <  Web 设置页覆
 
 任务级选项和产物格式见[字幕翻译与配音 API](./api.md#localizations-api)。
 
+### 平台自动上传 {#upload-config}
+
+可在 `config.toml` 的 `[upload]` 段或网页的**设置 → 平台上传与监控设置**中配置。环境变量使用 `VIDHARBOR_UPLOAD__<FIELD>`。使用 YouTube、抖音或 TikTok 的 Playwright 浏览器上传时，裸机环境需在 `backend/` 下执行一次 `uv run playwright install chromium`（Docker 默认构建参数 `INSTALL_PLAYWRIGHT_BROWSER=true` 会自动安装）。
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `concurrency`、`per_platform_concurrency` | `1`、`1` | 全局同时上传任务数（`1..4`）与单平台并发上限（`1..2`） |
+| `browser_headless`、`browser_channel` | `true`、`auto` | Playwright 无头模式与浏览器通道（`auto` / `chromium` / `chrome` / `msedge`） |
+| `burn_in_font_size`、`burn_in_margin_v` | `22`、`28` | FFmpeg 烧录硬字幕的字号与底部边距（px） |
+| `bilibili_default_copyright`、`bilibili_line`、`bilibili_chunk_size_mb` | `2`、`auto`、`5` | B站默认版权（`1` 自制 / `2` 转载自动附原链接）、UPOS 线路与分片大小（MB） |
+| `default_visibility` | `private` | 默认发布可见性（`private` / `draft` / `unlisted` / `public`；B站 `private` 自动映射为 `draft` 草稿箱） |
+| `metadata_prompt_hint` | `""` | 调用 LLM 生成标题/分类/描述时的全局附加提示词 |
+
 ## 2. Docker `.env` 部署变量参考 {#docker-env}
 
 使用 `./deploy.sh`、`.\deploy.ps1` 或 `docker compose` 部署时，根目录 `.env` 控制宿主机端口、GPU 与兜底栈编排：

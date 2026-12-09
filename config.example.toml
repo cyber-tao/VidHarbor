@@ -98,3 +98,26 @@ volc_tts_volume = 1.0
 volc_voices = {}
 # 预置官方 MRX ONNX 权重的服务器绝对路径。留空时自动下载到 data/models。
 separator_model_path = ""
+
+[upload]
+# [Web] 全局同时上传任务数（1–4，建议 1 防止风控）
+concurrency = 1
+# [Web] 单平台同时上传任务数（1–2）
+per_platform_concurrency = 1
+# [Web] Playwright 无头模式（本机调试或需要观察浏览器画面时可设为 false）
+browser_headless = true
+# [Web] Playwright 浏览器通道：auto / chromium / chrome / msedge
+browser_channel = "auto"
+# [Web] 硬字幕烧录样式（字号与底部边距）
+burn_in_font_size = 22
+burn_in_margin_v = 28
+# [Web] B站默认版权声明：1=自制，2=转载（自动附带原视频链接）
+bilibili_default_copyright = 2
+# [Web] B站上传线路：auto / bda2 / ws / qn / tx / txa
+bilibili_line = "auto"
+# [Web] B站分片大小（MB，2–10）
+bilibili_chunk_size_mb = 5
+# [Web] 默认可见性（private / draft / unlisted / public；B站默认映射为草稿箱 draft）
+default_visibility = "private"
+# [Web] 调用 LLM 生成标题/分类/描述时的全局附加提示词
+metadata_prompt_hint = ""

@@ -405,7 +405,11 @@ const codecLabel = computed(() => {
                 </button>
               </div>
             </div>
-            <div class="mt-3 flex gap-2">
+            <div class="mt-3 flex flex-wrap gap-2">
+              <router-link :to="{ path: '/uploads', query: { video: video.id, ...(activeDub ? { localization: activeDub.id } : {}) } }"
+                class="flex-1 rounded-lg border border-indigo-500/50 bg-indigo-500/15 px-2 py-1.5 text-center text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/25">
+                {{ t('uploads.uploadToPlatform') }}
+              </router-link>
               <button @click="openSource" class="flex-1 rounded-lg border border-zinc-700 px-2 py-1.5 text-[11px] text-zinc-300 hover:border-indigo-500/60 hover:text-indigo-300">{{ t('videoDetail.openSource') }}</button>
               <button :disabled="deleting" @click="onDelete" class="flex-1 rounded-lg border border-red-500/40 px-2 py-1.5 text-[11px] text-red-400 hover:bg-red-500/10 disabled:opacity-40">
                 {{ deleting ? t('videoDetail.deleting') : t('videoDetail.deleteVideo') }}

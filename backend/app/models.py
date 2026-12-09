@@ -217,3 +217,46 @@ class Schedule(Base):
     last_result: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class UploadTask(Base):
+    """多平台自动上传任务与监控状态。"""
+
+    __tablename__ = "upload_tasks"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    video_id: Mapped[int] = mapped_column(ForeignKey("videos.id", ondelete="CASCADE"), index=True)
+    localization_task_id: Mapped[int | None] = mapped_column(
+        ForeignKey("localization_tasks.id", ondelete="SET NULL"), nullable=True, index=True,
+    )
+    subtitle_id: Mapped[int | None] = mapped_column(
+        ForeignKey("subtitles.id", ondelete="SET NULL"), nullable=True,
+    )
+    platform: Mapped[str] = mapped_column(String(32), index=True)
+    language: Mapped[str] = mapped_column(String(32), default="")
+    # localized_dub | original
+    video_source: Mapped[str] = mapped_column(String(32), default="localized_dub")
+    # native | burn_in | none
+    subtitle_mode: Mapped[str] = mapped_column(String(16), default="native")
+    # localized | library | none
+    subtitle_source: Mapped[str] = mapped_column(String(16), default="localized")
+    # private | unlisted | public | draft | scheduled
+    visibility: Mapped[str] = mapped_column(String(16), default="private")
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    auto_generate_metadata: Mapped[bool] = mapped_column(default=False)
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    # bilibili_http | playwright
+    engine: Mapped[str] = mapped_column(String(32), default="")
+    # pending | running | completed | failed | canceled
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    stage: Mapped[str] = mapped_column(String(32), default="pending")
+    progress: Mapped[float] = mapped_column(Float, default=0.0)
+    speed: Mapped[str] = mapped_column(String(32), default="")
+    eta: Mapped[str] = mapped_column(String(32), default="")
+    activity: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    remote_id: Mapped[str] = mapped_column(String(128), default="")
+    remote_url: Mapped[str] = mapped_column(String(1024), default="")
+    remote_status: Mapped[str] = mapped_column(String(64), default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)

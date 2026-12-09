@@ -58,6 +58,19 @@ Enter any model ID supported by your provider or choose a preset. For Volcengine
 
 See the [localization API](./api.md#localizations-api) for per-task options and output formats.
 
+### Platform Auto-Upload {#upload-config}
+
+Configure `[upload]` in `config.toml` or under **Settings → Platform Upload & Monitor Settings**. Environment variables use `VIDHARBOR_UPLOAD__<FIELD>`. Bare-metal hosts using YouTube, Douyin, or TikTok uploads should run `uv run playwright install chromium` in `backend/` once (`Dockerfile` installs Chromium by default when `INSTALL_PLAYWRIGHT_BROWSER=true`).
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `concurrency`, `per_platform_concurrency` | `1`, `1` | Global (`1..4`) and per-platform (`1..2`) simultaneous upload task limits |
+| `browser_headless`, `browser_channel` | `true`, `auto` | Playwright headless mode and browser channel (`auto` / `chromium` / `chrome` / `msedge`) |
+| `burn_in_font_size`, `burn_in_margin_v` | `22`, `28` | ASS font size and bottom margin (px) for burned-in subtitles |
+| `bilibili_default_copyright`, `bilibili_line`, `bilibili_chunk_size_mb` | `2`, `auto`, `5` | Bilibili default copyright (`1` original / `2` repost), UPOS CDN line, and chunk size in MB |
+| `default_visibility` | `private` | Default task visibility (`private` / `draft` / `unlisted` / `public`; `private` maps to `draft` on Bilibili) |
+| `metadata_prompt_hint` | `""` | Global prompt guidance appended when generating upload metadata with an LLM |
+
 ## 2. Docker `.env` Deployment Variables {#docker-env}
 
 When using `./deploy.sh`, `.\deploy.ps1`, or `docker compose`, the root `.env` file controls container port bindings and service composition:

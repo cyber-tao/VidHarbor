@@ -67,6 +67,7 @@ class SettingsUpdate(BaseModel):
     youtube: dict = Field(default_factory=dict)
     scheduler: dict = Field(default_factory=dict)
     localization: dict = Field(default_factory=dict)
+    upload: dict = Field(default_factory=dict)
 
 
 class LocalizationCheck(BaseModel):

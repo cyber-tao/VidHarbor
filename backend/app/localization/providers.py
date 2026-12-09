@@ -290,6 +290,123 @@ async def _volc_stream_text(
         await asyncio.gather(request, return_exceptions=True)
 
 
+def _call_llm_raw(
+    *,
+    instructions: str,
+    request_text: str,
+    schema: dict[str, Any],
+    provider: str,
+    cfg: Mapping[str, Any],
+    cancel: Event,
+    label: str,
+    incomplete_error: str,
+) -> str:
+    if provider == "openai":
+        headers = _auth(cfg, "openai_api_key", "OpenAI")
+        api = _openai_base(cfg)
+        model = _setting(cfg, "openai_llm_model", "gpt-6-luna")
+        protocol = _setting(cfg, "openai_llm_protocol", "responses")
+    elif provider == "volc":
+        headers = _auth(cfg, "volc_plan_api_key", "Volcengine Agent Plan")
+        api = VOLC_AGENT_PLAN_API
+        model = _setting(cfg, "volc_llm_model", "ark-code-latest")
+        protocol = _setting(cfg, "volc_llm_protocol", "chat_completions")
+    else:
+        raise RuntimeError(f"Unsupported LLM provider: {provider}")
+
+    parameters: dict[str, Any] = {}
+    if provider == "volc":
+        if cfg.get("volc_llm_temperature") is not None:
+            parameters["temperature"] = cfg["volc_llm_temperature"]
+        if model in _VOLC_DISABLE_THINKING_MODELS:
+            parameters["thinking"] = {"type": "disabled"}
+
+    if protocol == "responses":
+        body = {"model": model, "instructions": instructions, "input": request_text, **parameters}
+        if provider == "volc":
+            return asyncio.run(_volc_stream_text(f"{api}/responses", protocol, label, headers, body, cancel))
+        body.update({
+            "store": False,
+            "text": {"format": {"type": "json_schema", **schema}},
+        })
+        response = _post_json(f"{api}/responses", label, headers, cancel, json=body)
+        try:
+            if response["status"] != "completed":
+                raise ValueError
+            parts = [part for item in response["output"] if item["type"] == "message" for part in item["content"]]
+            if any(part["type"] == "refusal" for part in parts):
+                raise ValueError
+            return "".join(part["text"] for part in parts if part["type"] == "output_text")
+        except (KeyError, TypeError, ValueError):
+            raise RuntimeError(incomplete_error) from None
+    if protocol == "chat_completions":
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": request_text},
+            ],
+            **parameters,
+        }
+        if provider == "volc":
+            return asyncio.run(_volc_stream_text(f"{api}/chat/completions", protocol, label, headers, body, cancel))
+        body["response_format"] = {"type": "json_schema", "json_schema": schema}
+        response = _post_json(f"{api}/chat/completions", label, headers, cancel, json=body)
+        try:
+            choice = response["choices"][0]
+            if choice["finish_reason"] != "stop" or choice["message"].get("refusal"):
+                raise ValueError
+            raw = choice["message"]["content"]
+            if not isinstance(raw, str):
+                raise ValueError
+            return raw
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            raise RuntimeError(incomplete_error) from None
+    raise RuntimeError(f"{label} uses an unsupported protocol")
+
+
+def complete_json(
+    instructions: str,
+    payload_obj: dict[str, Any],
+    schema: dict[str, Any],
+    provider: str,
+    cfg: Mapping[str, Any],
+    cancel: Event,
+    *,
+    label: str = "LLM JSON completion",
+) -> dict[str, Any]:
+    """Call the configured OpenAI or Volcengine LLM and parse a strict JSON object."""
+    _check_cancel(cancel)
+    if provider not in {"openai", "volc"}:
+        raise RuntimeError(f"Unsupported LLM provider: {provider}")
+    request_text = json.dumps(payload_obj, ensure_ascii=False)
+    effective_instructions = instructions
+    if provider == "volc":
+        schema_json = json.dumps(schema.get("schema", {}), ensure_ascii=False, separators=(",", ":"))
+        effective_instructions = (
+            f"{instructions} Output only a valid JSON object matching this schema without markdown "
+            f"commentary: {schema_json}"
+        )
+        display_label = f"Volcengine Agent Plan {label}"
+    else:
+        display_label = f"OpenAI {label}"
+    raw = _call_llm_raw(
+        instructions=effective_instructions,
+        request_text=request_text,
+        schema=schema,
+        provider=provider,
+        cfg=cfg,
+        cancel=cancel,
+        label=display_label,
+        incomplete_error=f"{display_label} did not return a complete response",
+    )
+    if provider == "volc":
+        fenced = _FENCED_JSON.fullmatch(raw.strip())
+        if fenced:
+            raw = fenced[1]
+    return _json_object(raw, f"{display_label} returned invalid JSON")
+
+
 def translate(
     cues: list[dict], target: str, provider: str, cfg: Mapping[str, Any], cancel: Event,
     *, speaker_profiles: Mapping[str, str] | None = None,
@@ -338,68 +455,20 @@ def translate(
     json_hint = _PLAN_JSON_INSTRUCTIONS if language_compliance is None else _compliance.COMPLIANCE_JSON_INSTRUCTIONS
     if provider == "openai":
         label = "OpenAI subtitle translation"
-        headers = _auth(cfg, "openai_api_key", "OpenAI")
-        api = _openai_base(cfg)
-        model = _setting(cfg, "openai_llm_model", "gpt-6-luna")
-        protocol = _setting(cfg, "openai_llm_protocol", "responses")
         instructions = _TRANSLATION_INSTRUCTIONS + speaker_hint + review
     else:
         label = "Volcengine Agent Plan subtitle translation"
-        headers = _auth(cfg, "volc_plan_api_key", "Volcengine Agent Plan")
-        api = VOLC_AGENT_PLAN_API
-        model = _setting(cfg, "volc_llm_model", "ark-code-latest")
-        protocol = _setting(cfg, "volc_llm_protocol", "chat_completions")
         instructions = _TRANSLATION_INSTRUCTIONS + speaker_hint + review + json_hint
-    parameters = {}
-    if provider == "volc":
-        if cfg.get("volc_llm_temperature") is not None:
-            parameters["temperature"] = cfg["volc_llm_temperature"]
-        if model in _VOLC_DISABLE_THINKING_MODELS:
-            parameters["thinking"] = {"type": "disabled"}
-    if protocol == "responses":
-        body = {"model": model, "instructions": instructions, "input": request_text, **parameters}
-        if provider == "volc":
-            raw = asyncio.run(_volc_stream_text(f"{api}/responses", protocol, label, headers, body, cancel))
-        else:
-            body.update({
-                "store": False,
-                "text": {"format": {"type": "json_schema", **schema}},
-            })
-            response = _post_json(f"{api}/responses", label, headers, cancel, json=body)
-            try:
-                if response["status"] != "completed":
-                    raise ValueError
-                parts = [part for item in response["output"] if item["type"] == "message" for part in item["content"]]
-                if any(part["type"] == "refusal" for part in parts):
-                    raise ValueError
-                raw = "".join(part["text"] for part in parts if part["type"] == "output_text")
-            except (KeyError, TypeError, ValueError):
-                raise RuntimeError(f"{label} did not return a complete translation") from None
-    elif protocol == "chat_completions":
-        body = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": instructions},
-                {"role": "user", "content": request_text},
-            ],
-            **parameters,
-        }
-        if provider == "volc":
-            raw = asyncio.run(_volc_stream_text(f"{api}/chat/completions", protocol, label, headers, body, cancel))
-        else:
-            body["response_format"] = {"type": "json_schema", "json_schema": schema}
-            response = _post_json(f"{api}/chat/completions", label, headers, cancel, json=body)
-            try:
-                choice = response["choices"][0]
-                if choice["finish_reason"] != "stop" or choice["message"].get("refusal"):
-                    raise ValueError
-                raw = choice["message"]["content"]
-                if not isinstance(raw, str):
-                    raise ValueError
-            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-                raise RuntimeError(f"{label} did not return a complete translation") from None
-    else:
-        raise RuntimeError(f"{label} uses an unsupported protocol")
+    raw = _call_llm_raw(
+        instructions=instructions,
+        request_text=request_text,
+        schema=schema,
+        provider=provider,
+        cfg=cfg,
+        cancel=cancel,
+        label=label,
+        incomplete_error=f"{label} did not return a complete translation",
+    )
 
     invalid = f"{label} returned invalid subtitle translations"
 

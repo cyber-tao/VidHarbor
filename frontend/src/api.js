@@ -104,4 +104,20 @@ export const api = {
   deleteSchedule: (id) => api.del(`/api/schedules/${id}`),
   toggleSchedule: (id) => api.post(`/api/schedules/${id}/toggle`),
   runSchedule: (id) => api.post(`/api/schedules/${id}/run`),
+
+  // platform uploads
+  uploadPlatforms: () => api.get('/api/uploads/platforms'),
+  checkUploadPlatform: (platform) => api.post(`/api/uploads/platforms/${platform}/check`),
+  uploadSources: (videoId) => api.get(`/api/uploads/sources/${videoId}`),
+  generateUploadMetadata: (data) => api.post('/api/uploads/generate-metadata', data),
+  listUploads: (params = {}) => {
+    const clean = Object.fromEntries(Object.entries(params).filter(([, v]) => v !== '' && v != null))
+    return api.get('/api/uploads?' + new URLSearchParams(clean).toString())
+  },
+  createUpload: (data) => api.post('/api/uploads', data),
+  getUpload: (id) => api.get(`/api/uploads/${id}`),
+  updateUpload: (id, data) => api.put(`/api/uploads/${id}`, data),
+  retryUpload: (id, body = undefined) => api.post(`/api/uploads/${id}/retry`, body),
+  retryUploadSubtitle: (id) => api.post(`/api/uploads/${id}/upload-subtitle`),
+  deleteUpload: (id) => api.del(`/api/uploads/${id}`),
 }

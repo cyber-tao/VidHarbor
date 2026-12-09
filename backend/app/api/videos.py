@@ -15,7 +15,8 @@ from ..db import get_sessionmaker
 from ..downloader.postprocess import srt_to_vtt
 from ..events import bus
 from ..localization.worker import artifact_dir, mutation_lock, shared_artifact_dir
-from ..models import DownloadTask, LocalizationBatch, LocalizationTask, Subtitle, Tag, Video, iso_utc
+from ..models import DownloadTask, LocalizationBatch, LocalizationTask, Subtitle, Tag, UploadTask, Video, iso_utc
+from ..uploader.worker import cleanup_task_artifacts
 
 log = logging.getLogger("vidharbor.api.videos")
 router = APIRouter()
@@ -210,6 +211,10 @@ def delete_video(video_id: int, request: Request, delete_files: bool = True):
         rel_files = [v.video_path, v.thumbnail_path] + [s.file_path for s in v.subtitles]
         jobs = session.query(LocalizationTask).filter_by(video_id=video_id).all()
         batches = session.query(LocalizationBatch).filter_by(video_id=video_id).all()
+        upload_ids = [u.id for u in session.query(UploadTask).filter_by(video_id=video_id).all()]
+        upload_worker = getattr(request.app.state, "upload_worker", None)
+        if upload_worker is not None:
+            upload_worker.cancel_for_video(video_id)
         worker = getattr(request.app.state, "localization_worker", None)
         for batch in batches:
             if worker is not None:
@@ -239,10 +244,16 @@ def delete_video(video_id: int, request: Request, delete_files: bool = True):
         session.query(LocalizationBatch).filter(LocalizationBatch.video_id == v.id).delete(
             synchronize_session=False
         )
+        session.query(UploadTask).filter(UploadTask.video_id == v.id).delete(
+            synchronize_session=False
+        )
         session.delete(v)
         session.commit()
     for bid in batch_ids:
         bus.publish("localization_batch", {"id": bid, "video_id": video_id, "deleted": True})
+    for uid in upload_ids:
+        bus.publish("upload", {"id": uid, "video_id": video_id, "deleted": True})
+        cleanup_task_artifacts(settings, uid)
     removed = 0
     failed: list[str] = []
     if delete_files:

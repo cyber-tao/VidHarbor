@@ -1,0 +1,136 @@
+"""TikTok Studio Playwright 自动上传适配器：注入 Cookies → 上传视频 → 填文案 → 可见性提交。"""
+from __future__ import annotations
+
+import time
+
+from .base import PlatformCapabilities, PlatformUploader, UploadContext, UploadError, UploadResult
+from .browser import BrowserSession, assert_no_auth_or_captcha, capture_step, check_cancel_and_sleep, wait_first_visible
+from .catalogs import get_capabilities
+
+_TIKTOK_UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload"
+_LOGIN_URL_PARTS = ("/login", "accounts/login")
+_CAPTCHA_SELECTORS = ("div.captcha_verify_container", "#tiktok-verify-ele", "iframe[src*='captcha']")
+
+
+class TikTokUploader(PlatformUploader):
+    platform = "tiktok"
+    engine = "playwright"
+
+    def capabilities(self) -> PlatformCapabilities:
+        return get_capabilities("tiktok")
+
+    def upload(self, ctx: UploadContext) -> UploadResult:
+        reporter = ctx.reporter
+        meta = ctx.metadata
+        video_path = ctx.media.video_path
+
+        reporter.begin_stage("validate", overall=0.05)
+        with BrowserSession(ctx, platform="tiktok", locale="en-US") as session:
+            page = session.page
+            try:
+                page.goto(_TIKTOK_UPLOAD_URL, wait_until="domcontentloaded", timeout=45000)
+            except Exception as exc:  # noqa: BLE001
+                raise UploadError("network_error", f"打开 TikTok Studio 失败: {exc}") from exc
+            check_cancel_and_sleep(ctx, 2.5)
+            assert_no_auth_or_captcha(
+                page, ctx, "validate",
+                login_url_parts=_LOGIN_URL_PARTS,
+                captcha_selectors=_CAPTCHA_SELECTORS,
+                captcha_keywords=("verify to continue", "drag the puzzle", "log in to tiktok"),
+            )
+            capture_step(page, ctx, "validate", "进入 TikTok Studio 上传页")
+            reporter.finish_stage("validate", overall=0.14)
+
+            reporter.begin_stage("upload_media", overall=0.22, detail={"filename": video_path.name})
+            file_input = page.locator("input[type='file']").first
+            if file_input.count() == 0:
+                # 兼容旧版 /upload 路由中的 iframe
+                for frame in page.frames:
+                    try:
+                        cand = frame.locator("input[type='file']").first
+                        if cand.count() > 0:
+                            file_input = cand
+                            break
+                    except Exception:  # noqa: BLE001
+                        continue
+            try:
+                file_input.wait_for(state="attached", timeout=20000)
+                file_input.set_input_files(str(video_path))
+            except Exception as exc:  # noqa: BLE001
+                capture_step(page, ctx, "upload_media", "未找到 TikTok 文件上传框")
+                raise UploadError("selector_changed", f"无法向 TikTok Studio 提交视频文件: {exc}") from exc
+
+            caption_box = wait_first_visible(
+                page,
+                ("div.public-DraftEditor-content", "div[contenteditable='true']"),
+                timeout_ms=60000,
+                cancel=ctx.cancel,
+            )
+            if caption_box is None:
+                capture_step(page, ctx, "upload_media", "未出现文案编辑框")
+                raise UploadError("selector_changed", "TikTok Studio 未出现视频文案输入框")
+            capture_step(page, ctx, "upload_media", "视频加载完成")
+
+            title_part = str(meta.get("title") or "").strip()
+            desc_part = str(meta.get("description") or "").strip()
+            tags = [str(t).strip().lstrip("#") for t in (meta.get("tags") or []) if str(t).strip()]
+            hash_part = " ".join(f"#{t}" for t in tags[:8])
+            caption_parts = [p for p in (title_part, desc_part, hash_part) if p]
+            caption_text = "\n".join(caption_parts)[:2200]
+            if caption_text:
+                caption_box.click()
+                page.keyboard.press("Control+A")
+                page.keyboard.type(caption_text)
+
+            reporter.finish_stage("upload_media", overall=0.78)
+
+            reporter.begin_stage("submit", overall=0.84)
+            if ctx.visibility == "private":
+                priv_opt = wait_first_visible(
+                    page,
+                    ("div:has-text('Only you')", "span:has-text('Only you')", "label:has-text('Private')"),
+                    timeout_ms=5000,
+                    cancel=ctx.cancel,
+                )
+                if priv_opt is not None:
+                    priv_opt.click()
+            elif ctx.visibility == "public":
+                pub_opt = wait_first_visible(
+                    page,
+                    ("div:has-text('Everyone')", "span:has-text('Everyone')", "label:has-text('Public')"),
+                    timeout_ms=5000,
+                    cancel=ctx.cancel,
+                )
+                if pub_opt is not None:
+                    pub_opt.click()
+
+            capture_step(page, ctx, "submit", f"准备提交 TikTok ({ctx.visibility})")
+
+            if ctx.visibility == "draft":
+                btn = wait_first_visible(page, ("button:has-text('Save draft')", "button:has-text('Draft')"), timeout_ms=10000, cancel=ctx.cancel)
+            else:
+                btn = wait_first_visible(page, ("button:has-text('Post')", "button:has-text('Publish')"), timeout_ms=15000, cancel=ctx.cancel)
+            if btn is None:
+                capture_step(page, ctx, "submit", "未找到 TikTok 发布按钮")
+                raise UploadError("selector_changed", "TikTok Studio 未找到 Post / Save draft 按钮")
+
+            deadline = time.monotonic() + 1800
+            while time.monotonic() < deadline:
+                ctx.check_cancel()
+                assert_no_auth_or_captcha(page, ctx, "submit", login_url_parts=_LOGIN_URL_PARTS, captcha_selectors=_CAPTCHA_SELECTORS)
+                try:
+                    if btn.is_enabled():
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+                check_cancel_and_sleep(ctx, 2.0)
+
+            btn.click()
+            check_cancel_and_sleep(ctx, 4.0)
+            capture_step(page, ctx, "verify", "已提交 TikTok 作品")
+            reporter.finish_stage("submit", overall=0.96)
+
+            reporter.begin_stage("verify", overall=0.98)
+            remote_url = "https://www.tiktok.com/tiktokstudio/content"
+            reporter.finish_stage("verify", overall=1.0, detail={"remote_url": remote_url})
+            return UploadResult(remote_id="", remote_url=remote_url, remote_status=ctx.visibility)

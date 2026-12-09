@@ -13,7 +13,8 @@ from ..db import get_sessionmaker
 from ..downloader.engine import task_snapshot
 from ..events import bus
 from ..localization.worker import batch_snapshot
-from ..models import DownloadTask, LocalizationBatch, LocalizationTask, Video
+from ..models import DownloadTask, LocalizationBatch, LocalizationTask, UploadTask, Video
+from ..uploader.worker import upload_snapshot
 
 router = APIRouter()
 
@@ -66,6 +67,23 @@ def _localization_batches_snapshot(limit: int = 30) -> list[dict]:
         ]
 
 
+def _uploads_snapshot(limit: int = 50) -> list[dict]:
+    settings = get_settings()
+    sm = get_sessionmaker()
+    with sm() as session:
+        rows = (
+            session.query(UploadTask)
+            .order_by(UploadTask.created_at.desc(), UploadTask.id.desc())
+            .limit(limit)
+            .all()
+        )
+        if not rows:
+            return []
+        video_ids = list({r.video_id for r in rows})
+        videos_by_id = {v.id: v for v in session.query(Video).filter(Video.id.in_(video_ids)).all()}
+        return [upload_snapshot(settings, r, videos_by_id.get(r.video_id)) for r in rows]
+
+
 @router.get("/api/events")
 async def event_stream():
     q = bus.subscribe()
@@ -79,6 +97,8 @@ async def event_stream():
             yield _sse("tasks", tasks)
             batches = await run_in_threadpool(_localization_batches_snapshot)
             yield _sse("localization_batches", batches)
+            uploads = await run_in_threadpool(_uploads_snapshot)
+            yield _sse("uploads", uploads)
             while True:
                 try:
                     event = await asyncio.wait_for(q.get(), timeout=15.0)

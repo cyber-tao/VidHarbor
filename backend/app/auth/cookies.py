@@ -27,7 +27,10 @@ PLATFORM_DOMAINS: dict[str, tuple[str, ...]] = {
     "bilibili": (".bilibili.com", ".biliapi.net", ".bilivideo.com", ".hdslb.com", ".acgvideo.com"),
     "youtube": (".youtube.com", ".google.com", ".googlevideo.com", ".youtube-nocookie.com"),
     "tiktok": (".tiktok.com", ".tiktokcdn.com", ".tiktokv.com"),
-    "douyin": (".douyin.com", ".douyinpic.com", ".douyinvod.com", ".zjcdn.com", ".bytegoofp.com"),
+    "douyin": (
+        ".douyin.com", ".douyinpic.com", ".douyinvod.com", ".zjcdn.com", ".bytegoofp.com",
+        ".bytedance.com", ".snssdk.com",
+    ),
 }
 
 BROWSER_NAMES = {
@@ -57,17 +60,32 @@ class NetscapeCookie(NamedTuple):
     line: str  # 原始行，保存时原样写回（保留 #HttpOnly_ 标记）
 
 
-def parse_netscape(text: str, *, strict: bool = False) -> list[NetscapeCookie]:
-    """解析 Netscape cookies.txt（全项目唯一实现）。
+class NetscapeCookieFull(NamedTuple):
+    domain: str
+    include_subdomains: bool
+    path: str
+    secure: bool
+    expires: int
+    name: str
+    value: str
+    http_only: bool
+    line: str
 
-    `#HttpOnly_` 开头的行是 HttpOnly cookie（curl、标准库 MozillaCookieJar 等的写法），
-    不是注释——SESSDATA / sessionid 这类登录态恰恰都是 HttpOnly。
-    strict=True 时字段不足 7 列抛 ValueError（上传校验用），否则跳过该行。
-    """
-    cookies: list[NetscapeCookie] = []
+
+def _parse_expires(raw: str) -> int:
+    try:
+        return int(float(raw.strip() or "0"))
+    except (ValueError, TypeError):
+        return 0
+
+
+def parse_netscape_full(text: str, *, strict: bool = False) -> list[NetscapeCookieFull]:
+    """完整解析 Netscape cookies.txt 7 列字段与 `#HttpOnly_` 标记。"""
+    cookies: list[NetscapeCookieFull] = []
     for raw in text.removeprefix("\ufeff").splitlines():
         line = raw.strip(" ")
-        entry = line[len(HTTPONLY_PREFIX):] if line.startswith(HTTPONLY_PREFIX) else line
+        http_only = line.startswith(HTTPONLY_PREFIX)
+        entry = line[len(HTTPONLY_PREFIX):] if http_only else line
         if not entry.strip() or entry.startswith("#"):
             continue
         parts = entry.split("\t")
@@ -77,8 +95,31 @@ def parse_netscape(text: str, *, strict: bool = False) -> list[NetscapeCookie]:
                     "格式不符：需要 Netscape 格式 cookies.txt（推荐浏览器扩展 Get cookies.txt LOCALLY 导出）"
                 )
             continue
-        cookies.append(NetscapeCookie(domain=parts[0], name=parts[5], value=parts[6], line=line))
+        cookies.append(NetscapeCookieFull(
+            domain=parts[0].strip(),
+            include_subdomains=parts[1].strip().upper() == "TRUE",
+            path=parts[2].strip() or "/",
+            secure=parts[3].strip().upper() == "TRUE",
+            expires=_parse_expires(parts[4]),
+            name=parts[5],
+            value=parts[6],
+            http_only=http_only,
+            line=line,
+        ))
     return cookies
+
+
+def parse_netscape(text: str, *, strict: bool = False) -> list[NetscapeCookie]:
+    """解析 Netscape cookies.txt（全项目唯一实现）。
+
+    `#HttpOnly_` 开头的行是 HttpOnly cookie（curl、标准库 MozillaCookieJar 等的写法），
+    不是注释——SESSDATA / sessionid 这类登录态恰恰都是 HttpOnly。
+    strict=True 时字段不足 7 列抛 ValueError（上传校验用），否则跳过该行。
+    """
+    return [
+        NetscapeCookie(domain=c.domain, name=c.name, value=c.value, line=c.line)
+        for c in parse_netscape_full(text, strict=strict)
+    ]
 
 
 def cookie_path(settings: Settings, platform: str) -> Path:
@@ -92,13 +133,43 @@ def _domain_allowed(domain: str, platform: str) -> bool:
 
 def read_cookies(path: Path | None, platform: str) -> list[NetscapeCookie]:
     """读取 cookies 文件中属于该平台域名的条目；文件缺失或不可读时返回空列表。"""
+    return [
+        NetscapeCookie(domain=c.domain, name=c.name, value=c.value, line=c.line)
+        for c in read_cookies_full(path, platform)
+    ]
+
+
+def read_cookies_full(path: Path | None, platform: str) -> list[NetscapeCookieFull]:
+    """读取 cookies 文件中属于该平台域名的完整 7 列条目；文件缺失或不可读时返回空列表。"""
     if path is None:
         return []
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
-    return [c for c in parse_netscape(text) if _domain_allowed(c.domain, platform)]
+    return [c for c in parse_netscape_full(text) if _domain_allowed(c.domain, platform)]
+
+
+def playwright_cookies(settings: Settings, platform: str) -> list[dict]:
+    """将平台生效的 Netscape cookies 转为 Playwright `context.add_cookies` 字典列表。"""
+    deduped: dict[tuple[str, str, str], dict] = {}
+    for c in read_cookies_full(settings.cookie_file_for(platform), platform):
+        if not c.domain or not c.name:
+            continue
+        path = c.path if c.path.startswith("/") else f"/{c.path}"
+        item: dict = {
+            "name": c.name,
+            "value": c.value,
+            "domain": c.domain,
+            "path": path,
+            "httpOnly": c.http_only,
+            "secure": c.secure,
+            "sameSite": "Lax",
+        }
+        if c.expires > 0:
+            item["expires"] = float(c.expires)
+        deduped[(c.domain, path, c.name)] = item
+    return list(deduped.values())
 
 
 def cookie_jar(settings: Settings, platform: str) -> dict[str, str]:

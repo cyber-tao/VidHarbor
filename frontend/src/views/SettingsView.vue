@@ -42,6 +42,17 @@ const form = reactive({
   evil0ctal_enabled: true, evil0ctal_base_url: '', evil0ctal_api_key: '',
   yt_api_key: '', yt_region: 'US',
   timezone: 'Asia/Shanghai',
+  upload_concurrency: 1,
+  upload_per_platform: 1,
+  upload_default_visibility: 'private',
+  upload_browser_headless: true,
+  upload_browser_channel: 'auto',
+  upload_burn_in_font_size: 22,
+  upload_burn_in_margin_v: 28,
+  upload_bili_copyright: 2,
+  upload_bili_line: 'auto',
+  upload_bili_chunk_mb: 5,
+  upload_prompt_hint: '',
 })
 
 const heights = computed(() => [
@@ -88,6 +99,19 @@ function toPayload() {
     evil0ctal: { enabled: form.evil0ctal_enabled, base_url: form.evil0ctal_base_url.trim() },
     youtube: { region_code: (form.yt_region || 'US').trim().toUpperCase() },
     scheduler: { timezone: form.timezone.trim() },
+    upload: {
+      concurrency: Number(form.upload_concurrency),
+      per_platform_concurrency: Number(form.upload_per_platform),
+      default_visibility: form.upload_default_visibility,
+      browser_headless: form.upload_browser_headless,
+      browser_channel: form.upload_browser_channel,
+      burn_in_font_size: Number(form.upload_burn_in_font_size),
+      burn_in_margin_v: Number(form.upload_burn_in_margin_v),
+      bilibili_default_copyright: Number(form.upload_bili_copyright),
+      bilibili_line: form.upload_bili_line,
+      bilibili_chunk_size_mb: Number(form.upload_bili_chunk_mb),
+      metadata_prompt_hint: form.upload_prompt_hint.trim(),
+    },
   }
   if (localization.value) {
     const settings = localization.value
@@ -175,6 +199,18 @@ async function load() {
     keys.yt = { set: d.youtube.api_key_set, clear: false }
     form.yt_region = d.youtube.region_code
     form.timezone = d.scheduler.timezone
+    const u = d.upload || {}
+    form.upload_concurrency = u.concurrency ?? 1
+    form.upload_per_platform = u.per_platform_concurrency ?? 1
+    form.upload_default_visibility = u.default_visibility ?? 'private'
+    form.upload_browser_headless = u.browser_headless ?? true
+    form.upload_browser_channel = u.browser_channel ?? 'auto'
+    form.upload_burn_in_font_size = u.burn_in_font_size ?? 22
+    form.upload_burn_in_margin_v = u.burn_in_margin_v ?? 28
+    form.upload_bili_copyright = u.bilibili_default_copyright ?? 2
+    form.upload_bili_line = u.bilibili_line ?? 'auto'
+    form.upload_bili_chunk_mb = u.bilibili_chunk_size_mb ?? 5
+    form.upload_prompt_hint = u.metadata_prompt_hint ?? ''
     loadLocalization(d.localization)
     saved = toPayload()
     dirty.value = false
@@ -237,6 +273,8 @@ async function copyText(text) {
 const cookies = ref({})
 const browsers = ref(['chrome', 'edge', 'firefox'])
 const importBusy = ref('')
+const checkBusy = ref('')
+const uploadReadiness = reactive({})
 const browserSel = reactive({})
 const loginUrls = {
   bilibili: 'https://passport.bilibili.com/login',
@@ -281,9 +319,28 @@ async function importBrowser(platform, browser) {
 async function removeCookies(platform) {
   try {
     await api.deleteCookies(platform)
+    delete uploadReadiness[platform]
     message.success(t('settings.clearedMsg'))
     loadCookies()
   } catch (e) { message.error(e.message) }
+}
+
+async function checkUploadLogin(platform) {
+  checkBusy.value = platform
+  try {
+    const res = await api.checkUploadPlatform(platform)
+    uploadReadiness[platform] = res.readiness
+    if (res.readiness?.ready) {
+      message.success(res.readiness.live_message || t('settings.configured'))
+    } else {
+      message.warning(res.readiness?.live_message || (res.readiness?.issues || []).join('；'))
+    }
+    loadCookies()
+  } catch (e) {
+    message.error(e.message)
+  } finally {
+    checkBusy.value = ''
+  }
 }
 
 // Bilibili QR
@@ -509,10 +566,103 @@ function closeQR() {
               class="rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-emerald-500/60 hover:text-emerald-300 disabled:opacity-40">
               {{ importBusy === pid + (browserSel[pid] || 'chrome') ? t('settings.importingBtn') : t('settings.importFromBrowser') }}
             </button>
+            <button v-if="p.exists" @click="checkUploadLogin(pid)" :disabled="checkBusy === pid"
+              class="rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-indigo-500/60 hover:text-indigo-300 disabled:opacity-40">
+              {{ checkBusy === pid ? t('settings.checkingLogin') : t('settings.checkUploadLogin') }}
+            </button>
             <button v-if="p.exists" @click="removeCookies(pid)"
               class="rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-500 hover:border-red-500/60 hover:text-red-300">{{ t('settings.clearBtn') }}</button>
           </div>
+          <div v-if="uploadReadiness[pid]" class="mt-1.5 text-[10px]"
+            :class="uploadReadiness[pid].ready ? 'text-emerald-400' : 'text-amber-300'">
+            {{ uploadReadiness[pid].live_message || (uploadReadiness[pid].issues || []).join('；') }}
+          </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Platform Upload & Monitor Settings -->
+    <div class="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
+      <div class="mb-3 text-sm font-medium text-zinc-200">{{ t('settings.uploadTitle') }}</div>
+      <div class="grid gap-4 sm:grid-cols-3">
+        <label class="space-y-1.5">
+          <span class="text-xs text-zinc-400">{{ t('settings.uploadConcurrency') }}</span>
+          <select v-model.number="form.upload_concurrency" @change="dirty = true"
+            class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-indigo-500">
+            <option v-for="n in 4" :key="n" :value="n">{{ n }}</option>
+          </select>
+        </label>
+        <label class="space-y-1.5">
+          <span class="text-xs text-zinc-400">{{ t('settings.uploadPerPlatformConcurrency') }}</span>
+          <select v-model.number="form.upload_per_platform" @change="dirty = true"
+            class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-indigo-500">
+            <option v-for="n in 2" :key="n" :value="n">{{ n }}</option>
+          </select>
+        </label>
+        <label class="space-y-1.5">
+          <span class="text-xs text-zinc-400">{{ t('settings.uploadDefaultVisibility') }}</span>
+          <select v-model="form.upload_default_visibility" @change="dirty = true"
+            class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-indigo-500">
+            <option value="private">{{ t('uploads.visibilities.private') }}</option>
+            <option value="draft">{{ t('uploads.visibilities.draft') }}</option>
+            <option value="unlisted">{{ t('uploads.visibilities.unlisted') }}</option>
+            <option value="public">{{ t('uploads.visibilities.public') }}</option>
+          </select>
+        </label>
+        <label class="space-y-1.5">
+          <span class="text-xs text-zinc-400">{{ t('settings.uploadBrowserChannel') }}</span>
+          <select v-model="form.upload_browser_channel" @change="dirty = true"
+            class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-indigo-500">
+            <option value="auto">auto</option>
+            <option value="chromium">chromium</option>
+            <option value="chrome">chrome</option>
+            <option value="msedge">msedge</option>
+          </select>
+        </label>
+        <label class="space-y-1.5">
+          <span class="text-xs text-zinc-400">{{ t('settings.uploadBurnInFontSize') }}</span>
+          <input v-model.number="form.upload_burn_in_font_size" type="number" min="12" max="48" @input="dirty = true"
+            class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-200 outline-none focus:border-indigo-500" />
+        </label>
+        <label class="space-y-1.5">
+          <span class="text-xs text-zinc-400">{{ t('settings.uploadBurnInMarginV') }}</span>
+          <input v-model.number="form.upload_burn_in_margin_v" type="number" min="8" max="120" @input="dirty = true"
+            class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-200 outline-none focus:border-indigo-500" />
+        </label>
+        <label class="space-y-1.5">
+          <span class="text-xs text-zinc-400">{{ t('settings.uploadBiliCopyright') }}</span>
+          <select v-model.number="form.upload_bili_copyright" @change="dirty = true"
+            class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-indigo-500">
+            <option :value="2">{{ t('settings.uploadBiliCopyrightRepost') }}</option>
+            <option :value="1">{{ t('settings.uploadBiliCopyrightOriginal') }}</option>
+          </select>
+        </label>
+        <label class="space-y-1.5">
+          <span class="text-xs text-zinc-400">{{ t('settings.uploadBiliLine') }}</span>
+          <select v-model="form.upload_bili_line" @change="dirty = true"
+            class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-indigo-500">
+            <option value="auto">auto</option>
+            <option value="bda2">bda2 (百度)</option>
+            <option value="ws">ws (网宿)</option>
+            <option value="qn">qn (七牛)</option>
+            <option value="tx">tx (腾讯)</option>
+            <option value="txa">txa (腾讯海外)</option>
+          </select>
+        </label>
+        <label class="space-y-1.5">
+          <span class="text-xs text-zinc-400">{{ t('settings.uploadBiliChunkMb') }}</span>
+          <input v-model.number="form.upload_bili_chunk_mb" type="number" min="2" max="10" @input="dirty = true"
+            class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-200 outline-none focus:border-indigo-500" />
+        </label>
+        <label class="flex items-center gap-2 text-xs text-zinc-300 sm:col-span-3">
+          <input type="checkbox" v-model="form.upload_browser_headless" @change="dirty = true" class="accent-indigo-500" />
+          {{ t('settings.uploadBrowserHeadless') }}
+        </label>
+        <label class="space-y-1.5 sm:col-span-3">
+          <span class="text-xs text-zinc-400">{{ t('settings.uploadPromptHint') }}</span>
+          <input v-model="form.upload_prompt_hint" @input="dirty = true" :placeholder="t('settings.uploadPromptHintPlaceholder')"
+            class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-indigo-500" />
+        </label>
       </div>
     </div>
 

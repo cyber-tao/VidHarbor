@@ -14,9 +14,9 @@ RUN npm run build
 # ---------- Stage 2: backend runtime ----------
 FROM python:3.12-slim-bookworm AS runtime
 
-# ffmpeg = probe/transcode/remux; tzdata = TZ / scheduler display; ca-certificates = https
+# ffmpeg = probe/transcode/remux; fonts-noto-cjk/fontconfig = CJK burn-in subtitles; tzdata = TZ; ca-certificates = https
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg tzdata ca-certificates \
+    && apt-get install -y --no-install-recommends ffmpeg tzdata ca-certificates fontconfig fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
@@ -30,6 +30,11 @@ WORKDIR /app/backend
 # Python deps from the lockfile (cached until pyproject/uv.lock change)
 COPY backend/pyproject.toml backend/uv.lock ./
 RUN uv sync --frozen --no-dev
+
+ARG INSTALL_PLAYWRIGHT_BROWSER=true
+RUN if [ "$INSTALL_PLAYWRIGHT_BROWSER" = "true" ]; then \
+      playwright install --with-deps chromium; \
+    fi
 
 # App code + built frontend.
 # PROJECT_ROOT inside the container is /app, so the app finds:

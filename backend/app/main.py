@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 
-from .api import access, auth, charts, events, localizations, schedules, settings as settings_api, stats, tasks, videos
+from .api import access, auth, charts, events, localizations, schedules, settings as settings_api, stats, tasks, uploads, videos
 from .config import PLATFORMS, ensure_dirs, get_settings
 from .db import init_db
 from .downloader.engine import TaskQueue, evil0ctal_health
@@ -17,6 +17,7 @@ from .events import bus
 from .localization.worker import LocalizationWorker
 from .logging_setup import setup_logging
 from .scheduler import start_scheduler
+from .uploader.worker import UploadWorker
 
 setup_logging()
 log = logging.getLogger("vidharbor.main")
@@ -62,6 +63,9 @@ async def lifespan(app: FastAPI):
     localization_worker = LocalizationWorker()
     app.state.localization_worker = localization_worker
     localization_worker.start()
+    upload_worker = UploadWorker()
+    app.state.upload_worker = upload_worker
+    upload_worker.start()
     from .downloader.postprocess import set_transcode_limit
 
     set_transcode_limit(settings.library.transcode_concurrency)
@@ -76,13 +80,17 @@ async def lifespan(app: FastAPI):
         scheduler.shutdown(wait=False)
     except Exception:  # noqa: BLE001
         pass
-    await asyncio.gather(asyncio.to_thread(queue.stop), asyncio.to_thread(localization_worker.stop))
+    await asyncio.gather(
+        asyncio.to_thread(queue.stop),
+        asyncio.to_thread(localization_worker.stop),
+        asyncio.to_thread(upload_worker.stop),
+    )
 
 
 app = FastAPI(title="VidHarbor", version=VERSION, lifespan=lifespan)
 
 for r in (tasks.router, videos.router, localizations.router, localizations.global_router,
-          charts.router, stats.router, events.router, settings_api.router, auth.router, schedules.router):
+          uploads.router, charts.router, stats.router, events.router, settings_api.router, auth.router, schedules.router):
     app.include_router(r, dependencies=[Depends(access.require_token)])
 # 换取会话的接口本身不能要求已登录
 app.include_router(access.router)
