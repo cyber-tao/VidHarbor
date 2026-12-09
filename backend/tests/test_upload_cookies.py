@@ -137,7 +137,7 @@ class TestReadinessChecks:
         def handler(request: httpx.Request) -> httpx.Response:
             if "web-interface/nav" in str(request.url):
                 return httpx.Response(200, json={"code": 0, "data": {"isLogin": True, "uname": "测试UP主"}})
-            if "x/web/archive/pre" in str(request.url):
+            if "x/vupre/web/archive/pre" in str(request.url):
                 return httpx.Response(200, json={
                     "code": 0,
                     "data": {"typelist": [{"id": 36, "name": "知识", "children": [{"id": 207, "name": "科学科普"}]}]},

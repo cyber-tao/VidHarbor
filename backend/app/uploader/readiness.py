@@ -17,7 +17,7 @@ from .catalogs import get_capabilities, save_bilibili_categories_cache
 
 log = logging.getLogger("vidharbor.uploader.readiness")
 
-_BILI_ARCHIVE_PRE_URL = "https://member.bilibili.com/x/web/archive/pre"
+_BILI_ARCHIVE_PRE_URL = "https://member.bilibili.com/x/vupre/web/archive/pre"
 
 
 def _has_required_cookies(platform: str, jar: dict[str, str]) -> tuple[bool, list[str]]:

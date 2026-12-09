@@ -114,6 +114,7 @@ class TestBilibiliUploader:
         assert res.remote_url == "https://www.bilibili.com/video/BV1xx411c7m9"
         assert put_attempts["count"] == 2
         assert submitted_payloads["add"]["videos"][0]["filename"] == "test_bili_file"
+        assert submitted_payloads["add"]["videos"][0]["cid"] == 9988
         assert submitted_payloads["add"]["cover"] == "https://i0.hdslb.com/bfs/cover.jpg"
         assert submitted_payloads["add"]["source"] == "https://www.youtube.com/watch?v=demo"
         assert "csrf=csrf-token-123" in submitted_payloads["sub_body"]
@@ -121,6 +122,7 @@ class TestBilibiliUploader:
 
     def test_draft_upload_defers_subtitle_with_nonfatal_warning(self, tmp_path, bili_settings, monkeypatch):
         ctx = _make_ctx(tmp_path, bili_settings, visibility="draft", subtitle_mode="native")
+        captured: dict = {}
 
         def handler(request: httpx.Request) -> httpx.Response:
             url = str(request.url)
@@ -135,7 +137,8 @@ class TestBilibiliUploader:
                 return httpx.Response(200, json={"OK": 1, "upload_id": "u1"})
             if "/x/vu/web/cover/up" in url:
                 return httpx.Response(200, json={"code": 0, "data": {"url": "https://i0.hdslb.com/c.jpg"}})
-            if "/x/vu/web/draft/add" in url:
+            if "/x/vupre/web/draft/add" in url:
+                captured["draft"] = json.loads(request.content)
                 return httpx.Response(200, json={"code": 0, "data": {"id": 888}})
             return httpx.Response(404)
 
@@ -145,8 +148,65 @@ class TestBilibiliUploader:
         res = bili_mod.BilibiliUploader().upload(ctx)
         assert res.remote_status == "draft"
         assert res.remote_id == "888"
+        assert res.remote_url == "https://member.bilibili.com/platform/upload-manager/article?group=draft"
+        assert captured["draft"]["videos"][0]["cid"] == 1
         snap = ctx.reporter.snapshot()
         assert any("草稿箱" in w for w in snap["activity"]["warnings"])
+
+    def test_draft_upload_non_json_404_reports_http_status(self, tmp_path, bili_settings, monkeypatch):
+        ctx = _make_ctx(tmp_path, bili_settings, visibility="draft", subtitle_mode="none")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "x/web-interface/nav" in url:
+                return httpx.Response(200, json={"code": 0, "data": {"isLogin": True, "uname": "DemoUP"}})
+            if "/preupload" in url:
+                return httpx.Response(200, json={
+                    "OK": 1, "upos_uri": "upos://ugcupos/bup/draft.mp4",
+                    "endpoint": "//upos.mock.bilivideo.com", "auth": "a", "biz_id": 1, "chunk_size": 1024 * 1024,
+                })
+            if "upos.mock.bilivideo.com" in url:
+                return httpx.Response(200, json={"OK": 1, "upload_id": "u1"})
+            if "/x/vu/web/cover/up" in url:
+                return httpx.Response(200, json={"code": 0, "data": {"url": ""}})
+            if "/x/vupre/web/draft/add" in url:
+                return httpx.Response(404, text="<html><body>404 Not Found</body></html>")
+            return httpx.Response(404)
+
+        orig_client = httpx.Client
+        monkeypatch.setattr(bili_mod.httpx, "Client", lambda **kw: orig_client(transport=httpx.MockTransport(handler)))
+
+        with pytest.raises(UploadError) as exc_info:
+            bili_mod.BilibiliUploader().upload(ctx)
+        assert exc_info.value.code == "network_error"
+        assert "HTTP 404" in exc_info.value.message
+
+    def test_submit_http_412_classified_as_captcha_required(self, tmp_path, bili_settings, monkeypatch):
+        ctx = _make_ctx(tmp_path, bili_settings, visibility="public", subtitle_mode="none")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "x/web-interface/nav" in url:
+                return httpx.Response(200, json={"code": 0, "data": {"isLogin": True, "uname": "DemoUP"}})
+            if "/preupload" in url:
+                return httpx.Response(200, json={
+                    "OK": 1, "upos_uri": "upos://ugcupos/bup/p.mp4",
+                    "endpoint": "//upos.mock.bilivideo.com", "auth": "a", "biz_id": 1, "chunk_size": 1024 * 1024,
+                })
+            if "upos.mock.bilivideo.com" in url:
+                return httpx.Response(200, json={"OK": 1, "upload_id": "u1"})
+            if "/x/vu/web/cover/up" in url:
+                return httpx.Response(200, json={"code": 0, "data": {"url": ""}})
+            if "/x/vu/web/add/v3" in url:
+                return httpx.Response(412, text="Precondition Failed")
+            return httpx.Response(404)
+
+        orig_client = httpx.Client
+        monkeypatch.setattr(bili_mod.httpx, "Client", lambda **kw: orig_client(transport=httpx.MockTransport(handler)))
+
+        with pytest.raises(UploadError) as exc_info:
+            bili_mod.BilibiliUploader().upload(ctx)
+        assert exc_info.value.code == "captcha_required"
 
     def test_expired_cookies_raises_structured_error_without_secret_leak(self, tmp_path, bili_settings, monkeypatch):
         ctx = _make_ctx(tmp_path, bili_settings)

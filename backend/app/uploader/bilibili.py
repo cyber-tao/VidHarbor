@@ -31,7 +31,7 @@ from .catalogs import get_capabilities
 _PREUPLOAD_URL = "https://member.bilibili.com/preupload"
 _COVER_UP_URL = "https://member.bilibili.com/x/vu/web/cover/up"
 _ADD_V3_URL = "https://member.bilibili.com/x/vu/web/add/v3"
-_DRAFT_ADD_URL = "https://member.bilibili.com/x/vu/web/draft/add"
+_DRAFT_ADD_URL = "https://member.bilibili.com/x/vupre/web/draft/add"
 _ARCHIVE_VIEW_URL = "https://member.bilibili.com/x/vupre/web/archive/view"
 _SUBTITLE_SAVE_URL = "https://member.bilibili.com/x/v2/dm/subtitle/draft/save"
 
@@ -79,9 +79,23 @@ def _classify_bili_code(code: int, message: str) -> UploadError:
         return UploadError("cookies_expired", f"B站登录态已失效（code=-101）: {message}")
     if code in (-111, -403):
         return UploadError("cookies_expired", f"B站 CSRF 或权限校验失败（code={code}）: {message}")
-    if code in (21070, 21566, 21576) or "验证码" in message or "验证" in message:
+    if code in (21070, 21515, 21566, 21576) or "验证码" in message or "验证" in message:
         return UploadError("captcha_required", f"B站触发风控或人机验证（code={code}）: {message}")
     return UploadError("platform_rejected", f"B站投稿接口拒绝请求（code={code}）: {message}")
+
+
+def _parse_json_response(resp: httpx.Response, action: str) -> dict[str, Any]:
+    """解析 B站接口 JSON 响应，保留 HTTP 状态与非 JSON 片段用于诊断。"""
+    if resp.status_code == 412:
+        raise UploadError("captcha_required", f"{action}触发 B站风控拦截（HTTP 412），请稍后重试或重新登录")
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        snippet = " ".join((resp.text or "").split())[:120] or "empty body"
+        raise UploadError("network_error", f"{action}返回非 JSON 响应（HTTP {resp.status_code}）: {snippet}") from exc
+    if not isinstance(data, dict):
+        raise UploadError("network_error", f"{action}返回异常响应格式（HTTP {resp.status_code}）")
+    return data
 
 
 def _bili_headers(jar: dict[str, str], *, referer: str = "https://member.bilibili.com/") -> dict[str, str]:
@@ -132,9 +146,9 @@ def attach_subtitle(
                     params={"bvid": bvid} if bvid else {"aid": str(aid)},
                     headers=headers,
                 )
-                view_json = view_resp.json()
-            except (httpx.HTTPError, ValueError) as exc:
+            except httpx.HTTPError as exc:
                 raise UploadError("network_error", f"查询 B站稿件分P信息失败: {exc}") from exc
+            view_json = _parse_json_response(view_resp, "查询 B站稿件分P信息")
             code = int(view_json.get("code") or 0)
             if code == 0:
                 data = view_json.get("data") or {}
@@ -165,9 +179,9 @@ def attach_subtitle(
         }
         try:
             save_resp = client.post(_SUBTITLE_SAVE_URL, data=form, headers=headers)
-            save_json = save_resp.json()
-        except (httpx.HTTPError, ValueError) as exc:
+        except httpx.HTTPError as exc:
             raise UploadError("network_error", f"提交 B站字幕请求失败: {exc}") from exc
+        save_json = _parse_json_response(save_resp, "提交 B站字幕")
 
         save_code = int(save_json.get("code") or 0)
         if save_code != 0:
@@ -200,9 +214,9 @@ class BilibiliUploader(PlatformUploader):
             ctx.check_cancel()
             try:
                 nav_resp = client.get(bilibili_qr.NAV_URL, headers=headers)
-                nav_json = nav_resp.json()
-            except (httpx.HTTPError, ValueError) as exc:
+            except httpx.HTTPError as exc:
                 raise UploadError("network_error", f"无法连接 B站校验登录态: {exc}") from exc
+            nav_json = _parse_json_response(nav_resp, "校验 B站登录态")
             nav_data = nav_json.get("data") or {}
             if nav_json.get("code") != 0 or not nav_data.get("isLogin"):
                 raise UploadError("cookies_expired", "B站 Cookies 已失效，请在「设置 → 登录管理」重新扫码或导入")
@@ -231,9 +245,9 @@ class BilibiliUploader(PlatformUploader):
                 pre_params["upcdn"] = ctx.settings.upload.bilibili_line
             try:
                 pre_resp = client.get(_PREUPLOAD_URL, params=pre_params, headers=headers)
-                pre_json = pre_resp.json()
-            except (httpx.HTTPError, ValueError) as exc:
+            except httpx.HTTPError as exc:
                 raise UploadError("network_error", f"B站 preupload 初始化失败: {exc}") from exc
+            pre_json = _parse_json_response(pre_resp, "B站 preupload 初始化")
             if not pre_json.get("upos_uri") or not pre_json.get("auth"):
                 msg = str(pre_json.get("message") or pre_json.get("error") or "preupload 未返回上传节点")
                 raise UploadError("platform_rejected", f"B站 preupload 失败: {msg}")
@@ -254,9 +268,9 @@ class BilibiliUploader(PlatformUploader):
 
             try:
                 init_resp = client.post(f"{upload_url}?uploads&output=json", headers=upos_headers)
-                init_json = init_resp.json()
-            except (httpx.HTTPError, ValueError) as exc:
+            except httpx.HTTPError as exc:
                 raise UploadError("network_error", f"UPOS 初始化分片任务失败: {exc}") from exc
+            init_json = _parse_json_response(init_resp, "UPOS 初始化分片任务")
             upload_id = str(init_json.get("upload_id") or "")
             if not upload_id:
                 raise UploadError("platform_rejected", f"UPOS 未返回 upload_id: {init_json}")
@@ -335,9 +349,9 @@ class BilibiliUploader(PlatformUploader):
                     json={"parts": parts},
                     headers=upos_headers,
                 )
-                commit_json = commit_resp.json()
-            except (httpx.HTTPError, ValueError) as exc:
+            except httpx.HTTPError as exc:
                 raise UploadError("network_error", f"UPOS 合并分片失败: {exc}") from exc
+            commit_json = _parse_json_response(commit_resp, "UPOS 合并分片")
             if commit_json.get("OK") != 1:
                 raise UploadError("platform_rejected", f"UPOS 合并返回异常: {commit_json}")
             reporter.finish_stage("upload_media", overall=0.82, detail={"bili_filename": bili_filename})
@@ -386,6 +400,7 @@ class BilibiliUploader(PlatformUploader):
                     "filename": bili_filename,
                     "title": str(meta.get("title") or "Video")[:80],
                     "desc": "",
+                    "cid": int(biz_id or 0),
                 }],
                 "title": str(meta.get("title") or "Video")[:80],
                 "tid": int(meta.get("category_id") or 21),
@@ -415,24 +430,26 @@ class BilibiliUploader(PlatformUploader):
             try:
                 sub_resp = client.post(
                     submit_url,
-                    params={"csrf": bili_jct},
+                    params={"csrf": bili_jct, "t": str(int(time.time() * 1000))},
                     json=payload,
                     headers=headers,
                 )
-                sub_json = sub_resp.json()
-            except (httpx.HTTPError, ValueError) as exc:
+            except httpx.HTTPError as exc:
                 raise UploadError("network_error", f"B站提交稿件失败: {exc}") from exc
+            sub_json = _parse_json_response(sub_resp, "B站提交稿件")
 
             sub_code = int(sub_json.get("code") or 0)
             if sub_code != 0:
                 raise _classify_bili_code(sub_code, str(sub_json.get("message") or "提交失败"))
 
-            sub_data = sub_json.get("data") or {}
+            sub_data = sub_json.get("data")
+            if not isinstance(sub_data, dict):
+                sub_data = {"id": sub_data} if sub_data else {}
             aid = str(sub_data.get("aid") or "")
             bvid = str(sub_data.get("bvid") or "")
             if ctx.visibility == "draft":
-                remote_id = bvid or aid or str(sub_data.get("id") or "")
-                remote_url = "https://member.bilibili.com/platform/upload-manager/draft"
+                remote_id = bvid or aid or str(sub_data.get("id") or sub_data.get("draft_id") or "")
+                remote_url = "https://member.bilibili.com/platform/upload-manager/article?group=draft"
                 remote_status = "draft"
             else:
                 remote_id = bvid or aid

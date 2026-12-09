@@ -188,7 +188,7 @@ def _bilibili_cache_path(settings: Settings) -> Path:
 
 
 def save_bilibili_categories_cache(settings: Settings, typelist: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """将 member.bilibili.com/x/web/archive/pre 返回的分区树扁平化后缓存到本地。"""
+    """将 member.bilibili.com/x/vupre/web/archive/pre 返回的分区树扁平化后缓存到本地。"""
     flat: list[dict[str, str]] = []
     seen: set[str] = set()
     for parent in typelist or []:
