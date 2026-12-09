@@ -391,9 +391,17 @@ function closeQR() {
   clearTimeout(pollTimer)
 }
 
-// Persistent Browser Login (Douyin / YouTube / TikTok)
+// Persistent Browser Login (Douyin in-page QR modal / YouTube & TikTok window)
 const browserLoginState = reactive({})
 const browserLoginTimers = new Map()
+const browserModal = reactive({
+  show: false,
+  platform: '',
+  stage: 'loading',
+  qrDataUrl: '',
+  nickname: '',
+  message: '',
+})
 
 function clearBrowserLoginTimer(platform) {
   const timer = browserLoginTimers.get(platform)
@@ -408,12 +416,22 @@ async function startBrowserLogin(platform) {
     const res = await api.startBrowserLogin(platform)
     if (res.status === 'success') {
       browserLoginState[platform] = 'idle'
+      if (browserModal.platform === platform) browserModal.show = false
       message.success(res.nickname ? `${t('settings.browserLoginSuccess')}: ${res.nickname}` : t('settings.browserLoginSuccess'))
       loadCookies()
       return
     }
     browserLoginState[platform] = 'running'
-    message.info(t('settings.browserLoginOpened'))
+    if (res.mode === 'qr') {
+      browserModal.show = true
+      browserModal.platform = platform
+      browserModal.stage = res.stage || 'loading'
+      browserModal.qrDataUrl = res.qr_data_url || ''
+      browserModal.nickname = ''
+      browserModal.message = res.message || ''
+    } else {
+      message.info(t('settings.browserLoginOpened'))
+    }
     scheduleBrowserLoginPoll(platform)
   } catch (e) {
     browserLoginState[platform] = 'idle'
@@ -427,28 +445,48 @@ function scheduleBrowserLoginPoll(platform) {
     if (browserLoginState[platform] !== 'running') return
     try {
       const r = await api.pollBrowserLogin(platform)
-      if (r.status === 'success') {
+      if (r.status === 'running') {
+        if (r.mode === 'qr' && browserModal.show && browserModal.platform === platform) {
+          browserModal.stage = r.stage || browserModal.stage
+          browserModal.message = r.message || ''
+          if (r.qr_data_url) browserModal.qrDataUrl = r.qr_data_url
+        }
+      } else if (r.status === 'success') {
         browserLoginState[platform] = 'idle'
         clearBrowserLoginTimer(platform)
+        if (browserModal.show && browserModal.platform === platform) {
+          browserModal.stage = 'success'
+          browserModal.nickname = r.nickname || ''
+          browserModal.message = r.message || ''
+          setTimeout(() => {
+            if (browserModal.platform === platform) browserModal.show = false
+          }, 1200)
+        }
         message.success(r.nickname ? `${t('settings.browserLoginSuccess')}: ${r.nickname}` : t('settings.browserLoginSuccess'))
         loadCookies()
         return
-      }
-      if (r.status === 'canceled') {
+      } else if (r.status === 'canceled') {
         browserLoginState[platform] = 'idle'
         clearBrowserLoginTimer(platform)
+        if (browserModal.show && browserModal.platform === platform) browserModal.show = false
         message.info(r.message || t('settings.browserLoginCanceled'))
         return
-      }
-      if (r.status === 'expired') {
+      } else if (r.status === 'expired') {
         browserLoginState[platform] = 'idle'
         clearBrowserLoginTimer(platform)
+        if (browserModal.show && browserModal.platform === platform) {
+          browserModal.stage = 'qr_expired'
+          browserModal.message = r.message || t('settings.browserLoginExpired')
+        }
         message.warning(r.message || t('settings.browserLoginExpired'))
         return
-      }
-      if (r.status === 'error') {
+      } else if (r.status === 'error') {
         browserLoginState[platform] = 'idle'
         clearBrowserLoginTimer(platform)
+        if (browserModal.show && browserModal.platform === platform) {
+          browserModal.stage = 'error'
+          browserModal.message = r.message || 'Browser login failed'
+        }
         message.error(r.message || 'Browser login failed')
         return
       }
@@ -456,8 +494,24 @@ function scheduleBrowserLoginPoll(platform) {
     if (browserLoginState[platform] === 'running') {
       scheduleBrowserLoginPoll(platform)
     }
-  }, 2000)
+  }, 1500)
   browserLoginTimers.set(platform, timer)
+}
+
+async function refreshBrowserQr() {
+  const platform = browserModal.platform
+  if (!platform) return
+  browserModal.stage = 'loading'
+  browserModal.qrDataUrl = ''
+  if (browserLoginState[platform] === 'running') {
+    try {
+      await api.refreshBrowserLogin(platform)
+    } catch (e) {
+      message.error(e.message)
+    }
+  } else {
+    await startBrowserLogin(platform)
+  }
 }
 
 async function stopBrowserLogin(platform) {
@@ -468,6 +522,15 @@ async function stopBrowserLogin(platform) {
     message.info(t('settings.browserLoginCanceled'))
   } catch (e) {
     message.error(e.message)
+  }
+}
+
+async function closeBrowserModal() {
+  const platform = browserModal.platform
+  browserModal.show = false
+  browserModal.qrDataUrl = ''
+  if (platform && browserLoginState[platform] === 'running') {
+    await stopBrowserLogin(platform)
   }
 }
 
@@ -650,7 +713,7 @@ onBeforeUnmount(() => {
             <template v-if="p.browser_login_supported">
               <button v-if="browserLoginState[pid] !== 'running'" @click="startBrowserLogin(pid)"
                 class="rounded border border-indigo-500/50 bg-indigo-500/10 px-2.5 py-1 text-[11px] text-indigo-300 hover:bg-indigo-500/20">
-                {{ t('settings.browserLoginBtn') }}
+                {{ pid === 'douyin' ? t('settings.douyinQrBtn') : t('settings.browserLoginBtn') }}
               </button>
               <template v-else>
                 <button disabled class="rounded border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-[11px] text-indigo-300 opacity-75">
@@ -894,6 +957,37 @@ onBeforeUnmount(() => {
         <div class="mt-3 flex justify-center gap-2">
           <button v-if="qr.status === 'expired'" @click="startQR" class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-500">{{ t('settings.qrRegenerate') }}</button>
           <button @click="closeQR" class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-500">{{ t('settings.qrClose') }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Persistent Browser QR Modal (Douyin) -->
+    <div v-if="browserModal.show" class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6" @click.self="closeBrowserModal">
+      <div class="w-full max-w-sm overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900 p-5 text-center">
+        <div class="mb-1 text-sm font-medium">{{ t('settings.browserQrModalTitle', { platform: platformLabel(browserModal.platform) }) }}</div>
+        <div class="mb-3 text-[11px] text-zinc-500">{{ t('settings.browserQrModalSub') }}</div>
+        <div class="mx-auto flex h-60 w-60 items-center justify-center rounded-lg bg-white p-2">
+          <img v-if="browserModal.qrDataUrl" :src="browserModal.qrDataUrl" class="max-h-full max-w-full rounded object-contain" :alt="t('settings.qrAlt')" />
+          <span v-else class="text-xs text-zinc-500">{{ t('settings.browserQrLoading') }}</span>
+        </div>
+        <div class="mt-3 text-xs" :class="{
+          'text-zinc-400': browserModal.stage === 'loading' || browserModal.stage === 'waiting',
+          'text-indigo-300': browserModal.stage === 'scanned',
+          'text-emerald-400': browserModal.stage === 'success',
+          'text-red-400': browserModal.stage === 'qr_expired' || browserModal.stage === 'error',
+        }">
+          {{ {
+            loading: t('settings.browserQrLoading'),
+            waiting: t('settings.browserQrWaiting'),
+            scanned: t('settings.browserQrScanned'),
+            qr_expired: t('settings.browserQrExpired'),
+            success: `${t('settings.qrSuccess')}${browserModal.nickname ? ': ' + browserModal.nickname : ''}`,
+            error: browserModal.message || 'Error',
+          }[browserModal.stage] || browserModal.message || browserModal.stage }}
+        </div>
+        <div class="mt-3 flex justify-center gap-2">
+          <button @click="refreshBrowserQr" class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-500">{{ t('settings.browserQrRefresh') }}</button>
+          <button @click="closeBrowserModal" class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-500">{{ t('settings.qrClose') }}</button>
         </div>
       </div>
     </div>

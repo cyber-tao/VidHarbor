@@ -459,6 +459,51 @@ class TestPlaywrightUploaders:
         saved = {c["name"]: c["value"] for c in cookies_mod.playwright_cookies(pw_settings, "douyin")}
         assert saved["sessionid"] == "fresh-from-profile"
 
+    def test_browser_login_qr_snapshot_stages_and_logged_in_check(self):
+        from app.auth import browser_login
+
+        clips: list[dict] = []
+
+        class _QrPage:
+            viewport_size = {"width": 1280, "height": 860}
+
+            def evaluate(self, script: str):
+                return {"x": 600, "y": 350, "w": 178, "h": 178, "vw": 1280, "vh": 860}
+
+            def screenshot(self, *, clip: dict):
+                clips.append(clip)
+                return b"\x89PNG\r\n\x1a\nqr-img"
+
+        pg = _QrPage()
+        url_wait, stage_wait = browser_login._capture_qr_snapshot(pg, "douyin", body_text="扫码登录 打开抖音APP")
+        assert stage_wait == "waiting"
+        assert url_wait.startswith("data:image/png;base64,")
+        assert clips[-1] == {"x": 555, "y": 305, "width": 268, "height": 293}
+
+        _, stage_scanned = browser_login._capture_qr_snapshot(pg, "douyin", body_text="扫描成功，请在手机上确认")
+        assert stage_scanned == "scanned"
+
+        _, stage_expired = browser_login._capture_qr_snapshot(pg, "douyin", body_text="二维码已过期")
+        assert stage_expired == "qr_expired"
+
+        pg.evaluate = lambda script: None
+        url_loading, stage_loading = browser_login._capture_qr_snapshot(pg, "douyin", body_text="扫码登录")
+        assert stage_loading == "loading"
+        assert url_loading == ""
+
+        assert browser_login._is_logged_in(
+            "douyin",
+            "https://creator.douyin.com/creator-micro/content/upload",
+            "扫码登录 作品发布",
+            [{"name": "sessionid", "value": "s1"}],
+        ) is False
+        assert browser_login._is_logged_in(
+            "douyin",
+            "https://creator.douyin.com/creator-micro/content/upload",
+            "作品发布 上传视频 内容管理",
+            [{"name": "sessionid", "value": "s1"}],
+        ) is True
+
     def test_login_redirect_raises_cookies_expired_with_screenshot(self, tmp_path, pw_settings, monkeypatch):
         page = _FakePage(url="https://accounts.google.com/ServiceLogin")
         rec: dict = {}

@@ -62,6 +62,15 @@ def browser_login_status(platform: str):
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+@router.post("/api/auth/browser-login/{platform}/refresh")
+def browser_login_refresh(platform: str):
+    _check_platform(platform)
+    try:
+        return browser_login.refresh_login(platform)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 @router.delete("/api/auth/browser-login/{platform}")
 def browser_login_cancel(platform: str):
     _check_platform(platform)
