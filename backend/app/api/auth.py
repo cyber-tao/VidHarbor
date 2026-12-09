@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from typing import Literal
 
 import segno
 from fastapi import APIRouter, HTTPException, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..auth import accounts, bilibili_qr, browser_login
 from ..auth import cookies as cookies_mod
@@ -69,6 +70,31 @@ def browser_login_refresh(platform: str):
         return browser_login.refresh_login(platform)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+class BrowserLoginActionReq(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    action: Literal["click", "drag", "text", "key", "scroll"]
+    x: float | None = Field(default=None, ge=0.0, le=1.0)
+    y: float | None = Field(default=None, ge=0.0, le=1.0)
+    x2: float | None = Field(default=None, ge=0.0, le=1.0)
+    y2: float | None = Field(default=None, ge=0.0, le=1.0)
+    text: str = Field(default="", max_length=500)
+    submit: bool = False
+    key: str = ""
+    delta_y: int = Field(default=0, ge=-1200, le=1200)
+
+
+@router.post("/api/auth/browser-login/{platform}/action")
+def browser_login_action(platform: str, req: BrowserLoginActionReq):
+    _check_platform(platform)
+    try:
+        return browser_login.send_action(platform, req.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
 
 
 @router.delete("/api/auth/browser-login/{platform}")

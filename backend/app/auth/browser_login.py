@@ -1,9 +1,10 @@
-"""多平台持久化浏览器登录与会话管理（抖音支持页内实时扫码，完整保留 Cookies + localStorage/IndexedDB 设备密钥）。"""
+"""多平台持久化浏览器登录与会话管理（页内可交互实时视口，保留 Cookies + localStorage/IndexedDB 设备密钥）。"""
 from __future__ import annotations
 
 import base64
 import json
 import logging
+import queue
 import shutil
 import threading
 import time
@@ -17,7 +18,20 @@ from . import cookies as cookies_mod
 log = logging.getLogger("vidharbor.auth.browser_login")
 
 BROWSER_LOGIN_PLATFORMS: tuple[str, ...] = ("douyin", "youtube", "tiktok")
-_QR_MODAL_PLATFORMS: frozenset[str] = frozenset({"douyin"})
+_INTERACTIVE_PLATFORMS: frozenset[str] = frozenset(BROWSER_LOGIN_PLATFORMS)
+_LOGIN_VIEWPORT: dict[str, int] = {"width": 1280, "height": 800}
+_ALLOWED_KEYS: frozenset[str] = frozenset({
+    "Enter",
+    "Backspace",
+    "Tab",
+    "Escape",
+    "ArrowLeft",
+    "ArrowRight",
+    "ArrowUp",
+    "ArrowDown",
+    "Control+A",
+    "Delete",
+})
 
 _LOGIN_URLS: dict[str, str] = {
     "douyin": "https://creator.douyin.com/creator-micro/content/upload",
@@ -29,7 +43,7 @@ _DEFAULT_LOCALES: dict[str, str] = {
     "youtube": "en-US",
     "tiktok": "en-US",
 }
-_LOGIN_TIMEOUT_SEC = 300.0
+_LOGIN_TIMEOUT_SEC = 420.0
 _SESSION_META_FILE = ".vidharbor_session.json"
 
 _locks_guard = threading.Lock()
@@ -156,10 +170,11 @@ def _is_logged_in(platform: str, url: str, body_text: str, pw_cookies: list[dict
     names = {str(c.get("name") or "") for c in (pw_cookies or ()) if c.get("value")}
     low_url = (url or "").lower()
     if platform == "douyin":
+        blocked_kws = ("扫码登录", "验证码登录", "密码登录", "身份验证", "手机刷脸验证", "接收短信验证码", "发送短信验证")
         return (
             ("sessionid" in names or "sessionid_ss" in names)
             and "creator.douyin.com" in low_url
-            and not any(k in body_text for k in ("扫码登录", "验证码登录", "密码登录"))
+            and not any(k in body_text for k in blocked_kws)
             and any(k in body_text for k in ("作品发布", "上传视频", "内容管理", "首页"))
         )
     if platform == "youtube":
@@ -177,82 +192,140 @@ def _is_logged_in(platform: str, url: str, body_text: str, pw_cookies: list[dict
     return False
 
 
-def _capture_qr_snapshot(page: Any, platform: str, body_text: str | None = None) -> tuple[str, str]:
-    """从持久化浏览器登录页截取实时二维码快照并识别扫码阶段。"""
+def _has_douyin_qr_loaded(page: Any) -> bool:
+    if not hasattr(page, "evaluate"):
+        return True
+    try:
+        return bool(page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('img'));
+                for (const img of imgs) {
+                    const src = String(img.src || '');
+                    if (!src || src.startsWith('data:image/svg+xml')) continue;
+                    if (!(src.startsWith('data:image/png;base64,') || src.startsWith('blob:') || src.includes('qrcode'))) continue;
+                    if (!img.complete || (img.naturalWidth || 0) < 80) continue;
+                    const r = img.getBoundingClientRect();
+                    if (r.width >= 100 && r.height >= 100 && Math.abs(r.width - r.height) <= 40) {
+                        return true;
+                    }
+                }
+                return false;
+            }"""
+        ))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _capture_viewport_snapshot(page: Any, platform: str, body_text: str | None = None) -> tuple[str, str]:
+    """截取登录浏览器完整可视画面并识别当前验证阶段。"""
     if body_text is None:
         try:
             body_text = page.locator("body").inner_text(timeout=1000) or ""
         except Exception:  # noqa: BLE001
             body_text = ""
 
-    if any(k in body_text for k in ("请在手机", "扫描成功", "扫码成功", "确认登录")):
+    stripped = body_text.strip()
+    verify_kws = ("身份验证", "手机刷脸验证", "接收短信验证码", "发送短信验证", "安全验证", "短信验证码", "验证后继续", "请完成验证")
+    if any(k in body_text for k in verify_kws):
+        stage = "verify"
+    elif any(k in body_text for k in ("请在手机", "扫描成功", "扫码成功", "确认登录")):
         stage = "scanned"
     elif any(k in body_text for k in ("二维码已过期", "二维码失效", "点击刷新")):
         stage = "qr_expired"
+    elif not stripped or (len(stripped) < 30 and ("加载中" in stripped or "loading" in stripped.lower())):
+        return "", "loading"
+    elif platform == "douyin" and "我是创作者" in body_text and not any(k in body_text for k in ("扫码登录", "验证码登录", "密码登录", "安全验证", "短信验证")):
+        return "", "loading"
+    elif platform == "douyin" and "扫码登录" in body_text and not _has_douyin_qr_loaded(page):
+        return "", "loading"
     else:
         stage = "waiting"
 
-    if platform != "douyin":
-        return "", stage
+    try:
+        png = page.screenshot(full_page=False)
+        return "data:image/png;base64," + base64.b64encode(png).decode("ascii"), stage
+    except Exception:  # noqa: BLE001
+        return "", "loading"
 
-    rect = None
-    if hasattr(page, "evaluate"):
-        try:
-            rect = page.evaluate(
-                """() => {
-                    const vw = window.innerWidth || 1280;
-                    const vh = window.innerHeight || 860;
-                    const imgs = Array.from(document.querySelectorAll('img'));
-                    for (const img of imgs) {
-                        const src = String(img.src || '');
-                        if (!src || src.startsWith('data:image/svg+xml')) continue;
-                        if (!(src.startsWith('data:image/png;base64,') || src.startsWith('blob:') || src.includes('qrcode'))) continue;
-                        if (!img.complete || (img.naturalWidth || 0) < 80) continue;
-                        const r = img.getBoundingClientRect();
-                        if (r.width >= 100 && r.height >= 100 && Math.abs(r.width - r.height) <= 40) {
-                            return {x: r.x, y: r.y, w: r.width, h: r.height, vw, vh};
-                        }
-                    }
-                    return null;
-                }"""
-            )
-        except Exception:  # noqa: BLE001
-            rect = None
 
-    if isinstance(rect, dict) and rect.get("w") and rect.get("h"):
-        vw = max(1, int(rect.get("vw") or 1280))
-        vh = max(1, int(rect.get("vh") or 860))
-        x = max(0, int(rect["x"]) - 45)
-        y = max(0, int(rect["y"]) - 45)
-        w = min(vw - x, int(rect["w"]) + 90)
-        h = min(vh - y, int(rect["h"]) + 115)
-        if w > 0 and h > 0:
+def _clamp01(val: Any) -> float:
+    return max(0.0, min(1.0, float(val)))
+
+
+def _apply_action(page: Any, action: dict[str, Any], *, viewport: dict[str, int]) -> None:
+    vw = max(1, int(viewport.get("width") or 1280))
+    vh = max(1, int(viewport.get("height") or 800))
+    kind = str(action.get("action") or "")
+
+    if kind == "click":
+        px = round(_clamp01(action["x"]) * vw)
+        py = round(_clamp01(action["y"]) * vh)
+        page.mouse.click(px, py)
+    elif kind == "drag":
+        x1 = round(_clamp01(action["x"]) * vw)
+        y1 = round(_clamp01(action["y"]) * vh)
+        x2 = round(_clamp01(action["x2"]) * vw)
+        y2 = round(_clamp01(action["y2"]) * vh)
+        page.mouse.move(x1, y1)
+        page.mouse.down()
+        page.mouse.move(x2, y2, steps=12)
+        page.mouse.up()
+    elif kind == "text":
+        text = str(action.get("text") or "")
+        if text:
+            page.keyboard.insert_text(text)
+        if action.get("submit"):
+            page.keyboard.press("Enter")
+    elif kind == "key":
+        key = str(action.get("key") or "")
+        if key not in _ALLOWED_KEYS:
+            raise ValueError(f"不支持的按键: {key}")
+        page.keyboard.press(key)
+    elif kind == "scroll":
+        delta_y = max(-1200, min(1200, int(action.get("delta_y") or 0)))
+        page.mouse.wheel(0, delta_y)
+    else:
+        raise ValueError(f"不支持的交互动作: {kind}")
+
+
+def send_action(platform: str, action: dict[str, Any]) -> dict[str, Any]:
+    check_supported_platform(platform)
+    kind = str(action.get("action") or "")
+    if kind == "click":
+        if action.get("x") is None or action.get("y") is None:
+            raise ValueError("点击动作缺少 x / y 坐标")
+    elif kind == "drag":
+        if any(action.get(k) is None for k in ("x", "y", "x2", "y2")):
+            raise ValueError("拖拽动作缺少起止坐标")
+    elif kind == "key":
+        key = str(action.get("key") or "")
+        if key not in _ALLOWED_KEYS:
+            raise ValueError(f"不支持的按键: {key}")
+    elif kind == "text":
+        if not str(action.get("text") or ""):
+            raise ValueError("文本动作不能为空")
+    elif kind != "scroll":
+        raise ValueError(f"不支持的交互动作: {kind}")
+
+    with _sessions_lock:
+        entry = _sessions.get(platform)
+        if not entry or entry.get("status") != "running":
+            raise RuntimeError("当前没有进行中的浏览器登录会话")
+        q = entry.get("actions")
+        if not isinstance(q, queue.Queue):
+            raise RuntimeError("当前登录会话不支持交互输入")
+        if q.full():
             try:
-                png = page.screenshot(clip={"x": x, "y": y, "width": w, "height": h})
-                return "data:image/png;base64," + base64.b64encode(png).decode("ascii"), stage
-            except Exception:  # noqa: BLE001
+                q.get_nowait()
+            except queue.Empty:
                 pass
+        q.put_nowait(dict(action))
 
-    if any(k in body_text for k in ("安全验证", "短信验证", "验证后继续")):
-        vp = getattr(page, "viewport_size", None) or {}
-        vw = max(1, int(vp.get("width") or 1280))
-        vh = max(1, int(vp.get("height") or 860))
-        x = min(460, max(0, vw - 200))
-        y = min(140, max(0, vh - 200))
-        w = min(780, vw - x)
-        h = min(580, vh - y)
-        if w > 0 and h > 0:
-            try:
-                png = page.screenshot(clip={"x": x, "y": y, "width": w, "height": h})
-                return "data:image/png;base64," + base64.b64encode(png).decode("ascii"), stage
-            except Exception:  # noqa: BLE001
-                pass
-
-    return "", "loading"
+    return _session_snapshot(platform)
 
 
 def _session_snapshot(platform: str) -> dict[str, Any]:
-    mode = "qr" if platform in _QR_MODAL_PLATFORMS else "window"
+    mode = "interactive" if platform in _INTERACTIVE_PLATFORMS else "window"
     with _sessions_lock:
         entry = _sessions.get(platform)
         if not entry:
@@ -262,6 +335,7 @@ def _session_snapshot(platform: str) -> dict[str, Any]:
                 "status": "idle",
                 "stage": "idle",
                 "qr_data_url": "",
+                "viewport": dict(_LOGIN_VIEWPORT),
                 "nickname": "",
                 "count": 0,
                 "message": "",
@@ -272,6 +346,7 @@ def _session_snapshot(platform: str) -> dict[str, Any]:
             "status": str(entry.get("status") or "idle"),
             "stage": str(entry.get("stage") or "idle"),
             "qr_data_url": str(entry.get("qr_data_url") or ""),
+            "viewport": dict(entry.get("viewport") or _LOGIN_VIEWPORT),
             "nickname": str(entry.get("nickname") or ""),
             "count": int(entry.get("count") or 0),
             "message": str(entry.get("message") or ""),
@@ -299,7 +374,7 @@ def refresh_login(platform: str) -> dict[str, Any]:
                 ev.set()
             entry["stage"] = "loading"
             entry["qr_data_url"] = ""
-            entry["message"] = "正在刷新登录二维码..."
+            entry["message"] = "正在刷新登录页面..."
     return _session_snapshot(platform)
 
 
@@ -330,6 +405,7 @@ def _run_login_worker(
     platform: str,
     cancel_ev: threading.Event,
     refresh_ev: threading.Event,
+    actions_q: queue.Queue[dict[str, Any]],
     gen: int,
 ) -> None:
     lock = get_profile_lock(platform)
@@ -345,7 +421,6 @@ def _run_login_worker(
                 })
         return
 
-    is_qr_mode = platform in _QR_MODAL_PLATFORMS
     pw_cm = None
     context = None
     try:
@@ -362,10 +437,10 @@ def _run_login_worker(
             pw,
             pdir,
             channel=channel,
-            headless=is_qr_mode,
+            headless=True,
             proxy=proxy,
             locale=locale,
-            viewport={"width": 1280, "height": 860},
+            viewport=dict(_LOGIN_VIEWPORT),
         )
         context.add_init_script("Object.defineProperties(navigator, {webdriver: {get: () => false}});")
         page = context.pages[0] if getattr(context, "pages", None) else context.new_page()
@@ -376,12 +451,14 @@ def _run_login_worker(
         final_msg = "浏览器登录超时，请重试"
         nickname = ""
         count = 0
+        last_capture_at = 0.0
 
         stage_messages = {
+            "verify": "检测到二次身份验证，请在画面中点击验证方式并输入验证码完成验证",
             "scanned": "已扫描，请在手机上确认登录",
-            "qr_expired": "二维码已过期，请点击刷新",
-            "waiting": "请使用手机 App 扫码登录",
-            "loading": "正在加载登录二维码...",
+            "qr_expired": "二维码已过期，请点击刷新页面",
+            "waiting": "请直接在画面中完成扫码或登录操作",
+            "loading": "正在加载登录页面...",
         }
 
         while time.monotonic() < deadline:
@@ -389,6 +466,19 @@ def _run_login_worker(
                 final_status = "canceled"
                 final_msg = "已取消浏览器登录"
                 break
+
+            try:
+                pages = [p for p in context.pages if not p.is_closed()]
+                if not pages:
+                    final_status = "canceled"
+                    final_msg = "登录窗口已关闭"
+                    break
+                page = pages[-1]
+            except Exception:  # noqa: BLE001
+                final_status = "canceled"
+                final_msg = "登录窗口已关闭"
+                break
+
             if refresh_ev.is_set():
                 refresh_ev.clear()
                 try:
@@ -400,56 +490,76 @@ def _run_login_worker(
                     if cur and cur.get("gen") == gen and cur.get("status") == "running":
                         cur["stage"] = "loading"
                         cur["qr_data_url"] = ""
-                        cur["message"] = "正在刷新登录二维码..."
+                        cur["message"] = "正在刷新登录页面..."
+                last_capture_at = 0.0
                 continue
 
-            try:
-                if page.is_closed() or not context.pages:
+            did_action = False
+            while not actions_q.empty():
+                try:
+                    act = actions_q.get_nowait()
+                except queue.Empty:
+                    break
+                did_action = True
+                try:
+                    _apply_action(page, act, viewport=_LOGIN_VIEWPORT)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("%s 登录交互动作失败 (%s): %s", platform, act.get("action"), exc)
+
+            if did_action:
+                try:
+                    page.wait_for_timeout(300)
+                    pages = [p for p in context.pages if not p.is_closed()]
+                    if pages:
+                        page = pages[-1]
+                except Exception:  # noqa: BLE001
+                    pass
+
+            with _sessions_lock:
+                cur_stage = str((_sessions.get(platform) or {}).get("stage") or "loading")
+            interval = 0.5 if cur_stage == "loading" else 1.0
+            now = time.monotonic()
+            if did_action or (now - last_capture_at >= interval):
+                try:
+                    cur_url = page.url or ""
+                    try:
+                        body_text = page.locator("body").inner_text(timeout=1000) or ""
+                    except Exception:  # noqa: BLE001
+                        body_text = ""
+                    pw_cookies = context.cookies()
+                except Exception:  # noqa: BLE001
                     final_status = "canceled"
                     final_msg = "登录窗口已关闭"
                     break
-                cur_url = page.url or ""
-                try:
-                    body_text = page.locator("body").inner_text(timeout=1000) or ""
-                except Exception:  # noqa: BLE001
-                    body_text = ""
-                pw_cookies = context.cookies()
-            except Exception:  # noqa: BLE001
-                final_status = "canceled"
-                final_msg = "登录窗口已关闭"
-                break
 
-            if _is_logged_in(platform, cur_url, body_text, pw_cookies):
-                # 预留时间等待页面写入 localStorage / IndexedDB（如抖音 bd_ticket_guard 密钥）
-                try:
-                    page.wait_for_timeout(2500)
-                    settled_cookies = context.cookies()
-                except Exception:  # noqa: BLE001
-                    settled_cookies = pw_cookies
-                count = cookies_mod.save_playwright_cookies(settings, platform, settled_cookies)
-                _write_profile_meta(settings, platform)
-                accounts.invalidate_cache(platform)
-                nickname = accounts.login_nickname(settings, platform, force_refresh=True)
-                final_status = "success"
-                final_msg = f"浏览器会话已保存：{nickname}" if nickname else "浏览器会话已保存"
-                log.info("%s 浏览器持久化登录成功: cookies=%d nickname=%s", platform, count, nickname or "-")
-                break
+                if _is_logged_in(platform, cur_url, body_text, pw_cookies):
+                    # 预留时间等待页面写入 localStorage / IndexedDB（如抖音 bd_ticket_guard 密钥）
+                    try:
+                        page.wait_for_timeout(2500)
+                        settled_cookies = context.cookies()
+                    except Exception:  # noqa: BLE001
+                        settled_cookies = pw_cookies
+                    count = cookies_mod.save_playwright_cookies(settings, platform, settled_cookies)
+                    _write_profile_meta(settings, platform)
+                    accounts.invalidate_cache(platform)
+                    nickname = accounts.login_nickname(settings, platform, force_refresh=True)
+                    final_status = "success"
+                    final_msg = f"浏览器会话已保存：{nickname}" if nickname else "浏览器会话已保存"
+                    log.info("%s 浏览器持久化登录成功: cookies=%d nickname=%s", platform, count, nickname or "-")
+                    break
 
-            if is_qr_mode:
-                qr_data_url, qr_stage = _capture_qr_snapshot(page, platform, body_text)
+                shot_url, view_stage = _capture_viewport_snapshot(page, platform, body_text)
+                last_capture_at = time.monotonic()
                 with _sessions_lock:
                     cur = _sessions.get(platform)
                     if cur and cur.get("gen") == gen and cur.get("status") == "running":
-                        cur["stage"] = qr_stage
-                        cur["message"] = stage_messages.get(qr_stage, "请使用手机 App 扫码登录")
-                        if qr_data_url:
-                            cur["qr_data_url"] = qr_data_url
-                poll_ms = 500 if qr_stage == "loading" else 1200
-            else:
-                poll_ms = 1200
+                        cur["stage"] = view_stage
+                        cur["message"] = stage_messages.get(view_stage, "请直接在画面中完成登录")
+                        if shot_url:
+                            cur["qr_data_url"] = shot_url
 
             try:
-                page.wait_for_timeout(poll_ms)
+                page.wait_for_timeout(200)
             except Exception:  # noqa: BLE001
                 final_status = "canceled"
                 final_msg = "登录窗口已关闭"
@@ -494,9 +604,9 @@ def _run_login_worker(
 
 
 def start_login(settings: Settings, platform: str) -> dict[str, Any]:
-    """异步拉起持久化浏览器会话（抖音自动截取页面二维码供弹窗扫描，其余平台打开浏览器窗口）。"""
+    """启动持久化可交互浏览器会话，并将完整可视页面推流给前端设置页弹窗操作。"""
     check_supported_platform(platform)
-    mode = "qr" if platform in _QR_MODAL_PLATFORMS else "window"
+    mode = "interactive" if platform in _INTERACTIVE_PLATFORMS else "window"
     with _sessions_lock:
         cur = _sessions.get(platform)
         if cur and cur.get("status") == "running":
@@ -506,6 +616,7 @@ def start_login(settings: Settings, platform: str) -> dict[str, Any]:
                 "status": "running",
                 "stage": str(cur.get("stage") or "loading"),
                 "qr_data_url": str(cur.get("qr_data_url") or ""),
+                "viewport": dict(cur.get("viewport") or _LOGIN_VIEWPORT),
                 "nickname": "",
                 "count": 0,
                 "message": str(cur.get("message") or ""),
@@ -513,22 +624,25 @@ def start_login(settings: Settings, platform: str) -> dict[str, Any]:
         gen = int((cur or {}).get("gen") or 0) + 1
         cancel_ev = threading.Event()
         refresh_ev = threading.Event()
+        actions_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=32)
         _sessions[platform] = {
             "gen": gen,
             "mode": mode,
             "status": "running",
             "stage": "loading",
             "qr_data_url": "",
+            "viewport": dict(_LOGIN_VIEWPORT),
             "nickname": "",
             "count": 0,
-            "message": "正在加载登录二维码..." if mode == "qr" else "正在打开登录窗口...",
+            "message": "正在加载登录页面...",
             "cancel": cancel_ev,
             "refresh": refresh_ev,
+            "actions": actions_q,
         }
 
     thread = threading.Thread(
         target=_run_login_worker,
-        args=(settings, platform, cancel_ev, refresh_ev, gen),
+        args=(settings, platform, cancel_ev, refresh_ev, actions_q, gen),
         name=f"browser-login-{platform}",
         daemon=True,
     )

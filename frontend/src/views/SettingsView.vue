@@ -391,7 +391,7 @@ function closeQR() {
   clearTimeout(pollTimer)
 }
 
-// Persistent Browser Login (Douyin in-page QR modal / YouTube & TikTok window)
+// Persistent Browser Login (in-page interactive viewport for Douyin / YouTube / TikTok)
 const browserLoginState = reactive({})
 const browserLoginTimers = new Map()
 const browserModal = reactive({
@@ -401,7 +401,11 @@ const browserModal = reactive({
   qrDataUrl: '',
   nickname: '',
   message: '',
+  inputText: '',
+  clickDot: null,
 })
+let dragStart = null
+let clickDotTimer = null
 
 function clearBrowserLoginTimer(platform) {
   const timer = browserLoginTimers.get(platform)
@@ -409,6 +413,14 @@ function clearBrowserLoginTimer(platform) {
     clearTimeout(timer)
     browserLoginTimers.delete(platform)
   }
+}
+
+function showClickMarker(nx, ny) {
+  clearTimeout(clickDotTimer)
+  browserModal.clickDot = { x: nx * 100, y: ny * 100 }
+  clickDotTimer = setTimeout(() => {
+    browserModal.clickDot = null
+  }, 650)
 }
 
 async function startBrowserLogin(platform) {
@@ -422,31 +434,33 @@ async function startBrowserLogin(platform) {
       return
     }
     browserLoginState[platform] = 'running'
-    if (res.mode === 'qr') {
+    if (res.mode === 'interactive' || res.mode === 'qr') {
       browserModal.show = true
       browserModal.platform = platform
       browserModal.stage = res.stage || 'loading'
       browserModal.qrDataUrl = res.qr_data_url || ''
       browserModal.nickname = ''
       browserModal.message = res.message || ''
+      browserModal.inputText = ''
+      browserModal.clickDot = null
     } else {
       message.info(t('settings.browserLoginOpened'))
     }
-    scheduleBrowserLoginPoll(platform)
+    scheduleBrowserLoginPoll(platform, 600)
   } catch (e) {
     browserLoginState[platform] = 'idle'
     message.error(e.message)
   }
 }
 
-function scheduleBrowserLoginPoll(platform) {
+function scheduleBrowserLoginPoll(platform, delayMs = 1000) {
   clearBrowserLoginTimer(platform)
   const timer = setTimeout(async () => {
     if (browserLoginState[platform] !== 'running') return
     try {
       const r = await api.pollBrowserLogin(platform)
       if (r.status === 'running') {
-        if (r.mode === 'qr' && browserModal.show && browserModal.platform === platform) {
+        if ((r.mode === 'interactive' || r.mode === 'qr') && browserModal.show && browserModal.platform === platform) {
           browserModal.stage = r.stage || browserModal.stage
           browserModal.message = r.message || ''
           if (r.qr_data_url) browserModal.qrDataUrl = r.qr_data_url
@@ -492,10 +506,70 @@ function scheduleBrowserLoginPoll(platform) {
       }
     } catch { /* continue polling */ }
     if (browserLoginState[platform] === 'running') {
-      scheduleBrowserLoginPoll(platform)
+      scheduleBrowserLoginPoll(platform, 1000)
     }
-  }, 1500)
+  }, delayMs)
   browserLoginTimers.set(platform, timer)
+}
+
+async function dispatchBrowserAction(payload) {
+  const platform = browserModal.platform
+  if (!platform || browserLoginState[platform] !== 'running') return
+  try {
+    await api.sendBrowserLoginAction(platform, payload)
+    scheduleBrowserLoginPoll(platform, 450)
+  } catch (e) {
+    message.error(e.message)
+  }
+}
+
+function normalizedPoint(ev) {
+  const el = ev.currentTarget
+  if (!el) return null
+  const rect = el.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return null
+  return {
+    nx: Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)),
+    ny: Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height)),
+    px: ev.clientX,
+    py: ev.clientY,
+  }
+}
+
+function onViewportPointerDown(ev) {
+  if (!browserModal.qrDataUrl || browserLoginState[browserModal.platform] !== 'running') return
+  if (ev.button !== 0) return
+  dragStart = normalizedPoint(ev)
+}
+
+async function onViewportPointerUp(ev) {
+  const start = dragStart
+  dragStart = null
+  if (!start || !browserModal.qrDataUrl || browserLoginState[browserModal.platform] !== 'running') return
+  const end = normalizedPoint(ev)
+  if (!end) return
+  const moved = Math.hypot(end.px - start.px, end.py - start.py)
+  showClickMarker(end.nx, end.ny)
+  if (moved >= 8) {
+    await dispatchBrowserAction({ action: 'drag', x: start.nx, y: start.ny, x2: end.nx, y2: end.ny })
+  } else {
+    await dispatchBrowserAction({ action: 'click', x: end.nx, y: end.ny })
+  }
+}
+
+async function onViewportWheel(ev) {
+  if (!browserModal.qrDataUrl || browserLoginState[browserModal.platform] !== 'running') return
+  const deltaY = Math.max(-1200, Math.min(1200, Math.round(ev.deltaY || 0)))
+  if (deltaY !== 0) {
+    await dispatchBrowserAction({ action: 'scroll', delta_y: deltaY })
+  }
+}
+
+async function sendModalText(submit = false) {
+  const text = browserModal.inputText
+  if (!text) return
+  browserModal.inputText = ''
+  await dispatchBrowserAction({ action: 'text', text, submit })
 }
 
 async function refreshBrowserQr() {
@@ -506,6 +580,7 @@ async function refreshBrowserQr() {
   if (browserLoginState[platform] === 'running') {
     try {
       await api.refreshBrowserLogin(platform)
+      scheduleBrowserLoginPoll(platform, 600)
     } catch (e) {
       message.error(e.message)
     }
@@ -529,6 +604,9 @@ async function closeBrowserModal() {
   const platform = browserModal.platform
   browserModal.show = false
   browserModal.qrDataUrl = ''
+  browserModal.inputText = ''
+  browserModal.clickDot = null
+  dragStart = null
   if (platform && browserLoginState[platform] === 'running') {
     await stopBrowserLogin(platform)
   }
@@ -536,6 +614,7 @@ async function closeBrowserModal() {
 
 onBeforeUnmount(() => {
   clearTimeout(pollTimer)
+  clearTimeout(clickDotTimer)
   for (const timer of browserLoginTimers.values()) {
     clearTimeout(timer)
   }
@@ -961,33 +1040,94 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Persistent Browser QR Modal (Douyin) -->
-    <div v-if="browserModal.show" class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6" @click.self="closeBrowserModal">
-      <div class="w-full max-w-sm overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900 p-5 text-center">
-        <div class="mb-1 text-sm font-medium">{{ t('settings.browserQrModalTitle', { platform: platformLabel(browserModal.platform) }) }}</div>
-        <div class="mb-3 text-[11px] text-zinc-500">{{ t('settings.browserQrModalSub') }}</div>
-        <div class="mx-auto flex h-60 w-60 items-center justify-center rounded-lg bg-white p-2">
-          <img v-if="browserModal.qrDataUrl" :src="browserModal.qrDataUrl" class="max-h-full max-w-full rounded object-contain" :alt="t('settings.qrAlt')" />
-          <span v-else class="text-xs text-zinc-500">{{ t('settings.browserQrLoading') }}</span>
+    <!-- Persistent Browser Interactive Modal (Douyin / YouTube / TikTok) -->
+    <div v-if="browserModal.show" class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4" @click.self="closeBrowserModal">
+      <div class="w-full max-w-4xl max-h-[94vh] overflow-y-auto rounded-xl border border-zinc-700 bg-zinc-900 p-4 sm:p-5">
+        <div class="mb-2 flex items-start justify-between gap-3">
+          <div>
+            <div class="text-sm font-medium text-zinc-100">{{ t('settings.browserQrModalTitle', { platform: platformLabel(browserModal.platform) }) }}</div>
+            <div class="mt-0.5 text-[11px] text-zinc-400">{{ t('settings.browserQrModalSub') }}</div>
+          </div>
+          <button @click="closeBrowserModal" class="shrink-0 rounded-lg border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-500">
+            {{ t('settings.qrClose') }}
+          </button>
         </div>
-        <div class="mt-3 text-xs" :class="{
-          'text-zinc-400': browserModal.stage === 'loading' || browserModal.stage === 'waiting',
-          'text-indigo-300': browserModal.stage === 'scanned',
-          'text-emerald-400': browserModal.stage === 'success',
-          'text-red-400': browserModal.stage === 'qr_expired' || browserModal.stage === 'error',
-        }">
-          {{ {
-            loading: t('settings.browserQrLoading'),
-            waiting: t('settings.browserQrWaiting'),
-            scanned: t('settings.browserQrScanned'),
-            qr_expired: t('settings.browserQrExpired'),
-            success: `${t('settings.qrSuccess')}${browserModal.nickname ? ': ' + browserModal.nickname : ''}`,
-            error: browserModal.message || 'Error',
-          }[browserModal.stage] || browserModal.message || browserModal.stage }}
+
+        <div class="relative mx-auto w-full max-w-3xl aspect-[16/10] overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 select-none">
+          <img
+            v-if="browserModal.qrDataUrl"
+            :src="browserModal.qrDataUrl"
+            draggable="false"
+            class="h-full w-full cursor-pointer object-contain select-none"
+            :alt="t('settings.qrAlt')"
+            @pointerdown="onViewportPointerDown"
+            @pointerup="onViewportPointerUp"
+            @wheel.prevent="onViewportWheel"
+          />
+          <div v-else class="flex h-full w-full items-center justify-center text-xs text-zinc-400">
+            {{ t('settings.browserQrLoading') }}
+          </div>
+          <span
+            v-if="browserModal.clickDot"
+            class="pointer-events-none absolute size-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-indigo-400 bg-indigo-400/20"
+            :style="{ left: `${browserModal.clickDot.x}%`, top: `${browserModal.clickDot.y}%` }"
+          />
         </div>
-        <div class="mt-3 flex justify-center gap-2">
-          <button @click="refreshBrowserQr" class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-500">{{ t('settings.browserQrRefresh') }}</button>
-          <button @click="closeBrowserModal" class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-500">{{ t('settings.qrClose') }}</button>
+
+        <div class="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span :class="{
+            'text-zinc-400': browserModal.stage === 'loading' || browserModal.stage === 'waiting',
+            'text-amber-300': browserModal.stage === 'verify',
+            'text-indigo-300': browserModal.stage === 'scanned',
+            'text-emerald-400': browserModal.stage === 'success',
+            'text-red-400': browserModal.stage === 'qr_expired' || browserModal.stage === 'error',
+          }">
+            {{ {
+              loading: t('settings.browserQrLoading'),
+              waiting: t('settings.browserQrWaiting'),
+              scanned: t('settings.browserQrScanned'),
+              verify: t('settings.browserQrVerify'),
+              qr_expired: t('settings.browserQrExpired'),
+              success: `${t('settings.qrSuccess')}${browserModal.nickname ? ': ' + browserModal.nickname : ''}`,
+              error: browserModal.message || 'Error',
+            }[browserModal.stage] || browserModal.message || browserModal.stage }}
+          </span>
+          <span class="text-[11px] text-zinc-500">{{ t('settings.browserInteractiveHint') }}</span>
+        </div>
+
+        <div class="mt-3 flex flex-wrap items-center gap-2">
+          <input
+            v-model="browserModal.inputText"
+            type="text"
+            :placeholder="t('settings.browserInputPlaceholder')"
+            :disabled="browserLoginState[browserModal.platform] !== 'running'"
+            @keydown.enter.prevent="sendModalText(true)"
+            class="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-indigo-500 disabled:opacity-40"
+          />
+          <button
+            @click="sendModalText(false)"
+            :disabled="!browserModal.inputText || browserLoginState[browserModal.platform] !== 'running'"
+            class="rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-400 disabled:opacity-40">
+            {{ t('settings.browserSendText') }}
+          </button>
+          <button
+            @click="dispatchBrowserAction({ action: 'key', key: 'Enter' })"
+            :disabled="browserLoginState[browserModal.platform] !== 'running'"
+            class="rounded-lg border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-500 disabled:opacity-40">
+            {{ t('settings.browserPressEnter') }}
+          </button>
+          <button
+            @click="dispatchBrowserAction({ action: 'key', key: 'Backspace' })"
+            :disabled="browserLoginState[browserModal.platform] !== 'running'"
+            class="rounded-lg border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-500 disabled:opacity-40">
+            {{ t('settings.browserPressBackspace') }}
+          </button>
+          <button @click="refreshBrowserQr" class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-500">
+            {{ t('settings.browserRefreshPage') }}
+          </button>
+          <button @click="closeBrowserModal" class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-500">
+            {{ t('settings.qrClose') }}
+          </button>
         </div>
       </div>
     </div>

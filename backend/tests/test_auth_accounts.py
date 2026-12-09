@@ -153,35 +153,50 @@ class TestAccountProbes:
         assert browser_login.has_profile(settings, "douyin") is False
         assert not (tmp_path / "data" / "cookies" / "douyin.txt").exists()
 
-    def test_douyin_browser_login_qr_endpoints_contract(self, tmp_path, monkeypatch):
+    def test_douyin_browser_login_interactive_endpoints_contract(self, tmp_path, monkeypatch):
         from app.auth import browser_login
         from app.main import app
 
         monkeypatch.setattr(Settings, "data_dir", property(lambda self: tmp_path / "data"))
         (tmp_path / "data" / "cookies").mkdir(parents=True, exist_ok=True)
         monkeypatch.setattr(browser_login, "_sessions", {})
-        monkeypatch.setattr(browser_login, "_run_login_worker", lambda s, p, c_ev, r_ev, gen: None)
+        monkeypatch.setattr(browser_login, "_run_login_worker", lambda s, p, c_ev, r_ev, a_q, gen: None)
 
         with TestClient(app) as c:
             start_res = c.post("/api/auth/browser-login/douyin")
             assert start_res.status_code == 200
             start_data = start_res.json()
             assert start_data["platform"] == "douyin"
-            assert start_data["mode"] == "qr"
+            assert start_data["mode"] == "interactive"
+            assert start_data["viewport"] == {"width": 1280, "height": 800}
             assert start_data["status"] == "running"
             assert start_data["stage"] == "loading"
             assert "qr_data_url" in start_data
 
             with browser_login._sessions_lock:
-                browser_login._sessions["douyin"]["stage"] = "waiting"
+                browser_login._sessions["douyin"]["stage"] = "verify"
                 browser_login._sessions["douyin"]["qr_data_url"] = "data:image/png;base64,ZmFrZQ=="
 
             poll_res = c.get("/api/auth/browser-login/douyin")
             assert poll_res.status_code == 200
             poll_data = poll_res.json()
-            assert poll_data["mode"] == "qr"
-            assert poll_data["stage"] == "waiting"
+            assert poll_data["mode"] == "interactive"
+            assert poll_data["stage"] == "verify"
             assert poll_data["qr_data_url"] == "data:image/png;base64,ZmFrZQ=="
+
+            assert c.post("/api/auth/browser-login/douyin/action", json={"action": "click", "x": 0.5, "y": 0.6}).status_code == 200
+            assert c.post("/api/auth/browser-login/douyin/action", json={"action": "drag", "x": 0.2, "y": 0.5, "x2": 0.7, "y2": 0.5}).status_code == 200
+            assert c.post("/api/auth/browser-login/douyin/action", json={"action": "text", "text": "123456", "submit": True}).status_code == 200
+            assert c.post("/api/auth/browser-login/douyin/action", json={"action": "key", "key": "Backspace"}).status_code == 200
+            assert c.post("/api/auth/browser-login/douyin/action", json={"action": "scroll", "delta_y": 240}).status_code == 200
+
+            q = browser_login._sessions["douyin"]["actions"]
+            queued = [q.get_nowait()["action"] for _ in range(5)]
+            assert queued == ["click", "drag", "text", "key", "scroll"]
+
+            assert c.post("/api/auth/browser-login/douyin/action", json={"action": "click"}).status_code == 400
+            assert c.post("/api/auth/browser-login/douyin/action", json={"action": "key", "key": "F12"}).status_code == 400
+            assert c.post("/api/auth/browser-login/douyin/action", json={"action": "click", "x": 1.5, "y": 0.5}).status_code == 422
 
             ref_res = c.post("/api/auth/browser-login/douyin/refresh")
             assert ref_res.status_code == 200
@@ -194,4 +209,6 @@ class TestAccountProbes:
             assert cancel_res.status_code == 200
             assert cancel_res.json()["status"] == "canceled"
 
+            assert c.post("/api/auth/browser-login/douyin/action", json={"action": "click", "x": 0.5, "y": 0.5}).status_code == 409
             assert c.post("/api/auth/browser-login/bilibili/refresh").status_code == 400
+            assert c.post("/api/auth/browser-login/bilibili/action", json={"action": "click", "x": 0.5, "y": 0.5}).status_code == 400

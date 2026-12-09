@@ -98,6 +98,7 @@ export const api = {
   startBrowserLogin: (platform) => api.post(`/api/auth/browser-login/${platform}`),
   pollBrowserLogin: (platform) => api.get(`/api/auth/browser-login/${platform}`),
   refreshBrowserLogin: (platform) => api.post(`/api/auth/browser-login/${platform}/refresh`),
+  sendBrowserLoginAction: (platform, payload) => api.post(`/api/auth/browser-login/${platform}/action`, payload),
   cancelBrowserLogin: (platform) => api.del(`/api/auth/browser-login/${platform}`),
   deleteCookies: (platform) => api.del(`/api/auth/cookies/${platform}`),
 

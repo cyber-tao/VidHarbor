@@ -459,42 +459,100 @@ class TestPlaywrightUploaders:
         saved = {c["name"]: c["value"] for c in cookies_mod.playwright_cookies(pw_settings, "douyin")}
         assert saved["sessionid"] == "fresh-from-profile"
 
-    def test_browser_login_qr_snapshot_stages_and_logged_in_check(self):
+    def test_browser_login_viewport_snapshot_actions_and_logged_in_check(self):
         from app.auth import browser_login
 
-        clips: list[dict] = []
+        events: list[tuple] = []
 
-        class _QrPage:
-            viewport_size = {"width": 1280, "height": 860}
+        class _Mouse:
+            def click(self, x, y):
+                events.append(("click", x, y))
+
+            def move(self, x, y, steps=1):
+                events.append(("move", x, y, steps))
+
+            def down(self):
+                events.append(("down",))
+
+            def up(self):
+                events.append(("up",))
+
+            def wheel(self, dx, dy):
+                events.append(("wheel", dx, dy))
+
+        class _Keyboard:
+            def insert_text(self, txt):
+                events.append(("insert_text", txt))
+
+            def press(self, key):
+                events.append(("press", key))
+
+        class _InteractivePage:
+            viewport_size = {"width": 1280, "height": 800}
+
+            def __init__(self) -> None:
+                self.mouse = _Mouse()
+                self.keyboard = _Keyboard()
+                self.qr_ready = True
 
             def evaluate(self, script: str):
-                return {"x": 600, "y": 350, "w": 178, "h": 178, "vw": 1280, "vh": 860}
+                return self.qr_ready
 
-            def screenshot(self, *, clip: dict):
-                clips.append(clip)
-                return b"\x89PNG\r\n\x1a\nqr-img"
+            def screenshot(self, *, full_page: bool = False):
+                events.append(("screenshot", full_page))
+                return b"\x89PNG\r\n\x1a\nfull-view"
 
-        pg = _QrPage()
-        url_wait, stage_wait = browser_login._capture_qr_snapshot(pg, "douyin", body_text="扫码登录 打开抖音APP")
+        pg = _InteractivePage()
+        url_wait, stage_wait = browser_login._capture_viewport_snapshot(pg, "douyin", body_text="扫码登录 打开抖音APP")
         assert stage_wait == "waiting"
         assert url_wait.startswith("data:image/png;base64,")
-        assert clips[-1] == {"x": 555, "y": 305, "width": 268, "height": 293}
+        assert ("screenshot", False) in events
 
-        _, stage_scanned = browser_login._capture_qr_snapshot(pg, "douyin", body_text="扫描成功，请在手机上确认")
+        _, stage_verify = browser_login._capture_viewport_snapshot(pg, "douyin", body_text="身份验证 接收短信验证码")
+        assert stage_verify == "verify"
+
+        _, stage_scanned = browser_login._capture_viewport_snapshot(pg, "douyin", body_text="扫描成功，请在手机上确认")
         assert stage_scanned == "scanned"
 
-        _, stage_expired = browser_login._capture_qr_snapshot(pg, "douyin", body_text="二维码已过期")
+        _, stage_expired = browser_login._capture_viewport_snapshot(pg, "douyin", body_text="二维码已过期")
         assert stage_expired == "qr_expired"
 
-        pg.evaluate = lambda script: None
-        url_loading, stage_loading = browser_login._capture_qr_snapshot(pg, "douyin", body_text="扫码登录")
+        pg.qr_ready = False
+        url_loading, stage_loading = browser_login._capture_viewport_snapshot(pg, "douyin", body_text="扫码登录")
         assert stage_loading == "loading"
         assert url_loading == ""
+
+        url_spin, stage_spin = browser_login._capture_viewport_snapshot(pg, "douyin", body_text="加载中...")
+        assert stage_spin == "loading"
+        assert url_spin == ""
+
+        vp = {"width": 1280, "height": 800}
+        browser_login._apply_action(pg, {"action": "click", "x": 0.5, "y": 0.25}, viewport=vp)
+        browser_login._apply_action(pg, {"action": "drag", "x": 0.1, "y": 0.5, "x2": 0.6, "y2": 0.5}, viewport=vp)
+        browser_login._apply_action(pg, {"action": "text", "text": "654321", "submit": True}, viewport=vp)
+        browser_login._apply_action(pg, {"action": "key", "key": "Backspace"}, viewport=vp)
+        browser_login._apply_action(pg, {"action": "scroll", "delta_y": -300}, viewport=vp)
+
+        assert ("click", 640, 200) in events
+        assert ("move", 128, 400, 1) in events
+        assert ("down",) in events
+        assert ("move", 768, 400, 12) in events
+        assert ("up",) in events
+        assert ("insert_text", "654321") in events
+        assert ("press", "Enter") in events
+        assert ("press", "Backspace") in events
+        assert ("wheel", 0, -300) in events
 
         assert browser_login._is_logged_in(
             "douyin",
             "https://creator.douyin.com/creator-micro/content/upload",
             "扫码登录 作品发布",
+            [{"name": "sessionid", "value": "s1"}],
+        ) is False
+        assert browser_login._is_logged_in(
+            "douyin",
+            "https://creator.douyin.com/creator-micro/content/upload",
+            "身份验证 接收短信验证码 作品发布",
             [{"name": "sessionid", "value": "s1"}],
         ) is False
         assert browser_login._is_logged_in(
