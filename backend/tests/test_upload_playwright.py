@@ -37,6 +37,8 @@ class _FakeLocator:
         return _FakeLocator(self._page, self._selector, idx)
 
     def count(self) -> int:
+        if self._selector == "ytcp-uploads-dialog [role='dialog']:visible":
+            return int(self._page.keep_youtube_wizard_open or "#done-button" not in self._page.clicked)
         if any(k in self._selector for k in ("captcha", "verify")):
             return 1 if self._selector in self._page.captcha_selectors else 0
         if "知道了" in self._selector or "我知道了" in self._selector:
@@ -134,6 +136,7 @@ class _FakePage:
         self.visibility_available = True
         self.visibility_selectable = True
         self.visibility_label = "Everyone"
+        self.keep_youtube_wizard_open = False
         self.uploaded_files: list[str] = []
         self.uploaded_selectors: list[str] = []
         self.clicked: list[str] = []
@@ -274,12 +277,44 @@ class TestPlaywrightUploaders:
         assert res.remote_id == "dQw4w9WgXcQ"
         assert res.remote_url == "https://youtu.be/dQw4w9WgXcQ"
         assert rec["launch_kwargs"]["proxy"] == {"server": "http://127.0.0.1:7890"}
+        assert "user_agent" not in rec["context_kwargs"]
         assert rec["cookies"][0]["name"] == "LOGIN_INFO"
         assert str(ctx.media.video_path) in page.uploaded_files
         assert str(ctx.media.subtitle_path) in page.uploaded_files
         shots = ctx.reporter.snapshot()["activity"]["screenshots"]
         assert len(shots) >= 4
         assert (ctx.screenshots_dir / shots[0]["filename"]).is_file()
+
+    def test_youtube_does_not_count_an_existing_share_link_as_save_confirmation(self, tmp_path, pw_settings, monkeypatch):
+        page = _FakePage()
+        page.keep_youtube_wizard_open = True
+        _install_fake_playwright(monkeypatch, page, {})
+        monkeypatch.setattr("app.uploader.youtube.check_cancel_and_sleep", lambda ctx, s: None)
+        monkeypatch.setattr("app.uploader.youtube._SAVE_CONFIRM_TIMEOUT", 0.01)
+
+        with pytest.raises(UploadError, match="未确认保存完成"):
+            YouTubeUploader().upload(_ctx(tmp_path, pw_settings, "youtube"))
+        assert "#done-button" in page.clicked
+
+    def test_youtube_closes_unmatched_category_menu(self, tmp_path, pw_settings, monkeypatch):
+        from app.uploader.browser import wait_first_visible
+
+        page = _FakePage()
+        _install_fake_playwright(monkeypatch, page, {})
+        monkeypatch.setattr("app.uploader.youtube.check_cancel_and_sleep", lambda ctx, s: None)
+        monkeypatch.setattr(
+            "app.uploader.youtube.wait_first_visible",
+            lambda page, selectors, *args, **kwargs: (
+                None if all(selector.startswith("tp-yt-paper-item:has-text") for selector in selectors)
+                else wait_first_visible(page, selectors, *args, **kwargs)
+            ),
+        )
+        ctx = _ctx(tmp_path, pw_settings, "youtube")
+        ctx.metadata["category_id"] = "22"
+
+        assert YouTubeUploader().upload(ctx).remote_status == "private"
+        assert "Escape" in page.keys_pressed
+        assert any("保留当前分类" in warning for warning in ctx.reporter.snapshot()["activity"]["warnings"])
 
     @pytest.mark.parametrize("available", [False, True], ids=["missing", "not-selected"])
     def test_youtube_never_saves_when_private_not_confirmed(self, tmp_path, pw_settings, monkeypatch, available):

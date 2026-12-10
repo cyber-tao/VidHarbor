@@ -22,5 +22,5 @@ uv run --locked python -m scripts.cross_platform_smoke --base-url http://127.0.0
 
 - 默认路线为 YouTube ↔ 哔哩哔哩、抖音 ↔ TikTok。用 `--all-pairs` 运行全部 12 个方向，或重复指定 `--route youtube:bilibili` 选择子集。一次运行中，同一个来源只下载和配音一次。
 - 启用实例鉴权时，通过本地环境变量 `VIDHARBOR_SMOKE_TOKEN` 提供访问令牌；脚本只接受回环地址，上传前会拒绝未声明可见性保护的旧服务。哔哩哔哩使用草稿，抖音、YouTube 和 TikTok 使用仅自己可见。
-- `events.jsonl` 保存任务 ID、阶段、相关服务日志和上传回执；PNG 保存页面、配音字幕预览和平台步骤。运行在服务所在工作树时，脚本用本机同一实例配置只读核对哔哩哔哩草稿、抖音私密作品和 TikTok 私密作品。没有平台侧证据时会标为待核验，不以单个“已完成”状态当作验证通过。
+- `events.jsonl` 保存任务 ID、阶段、相关服务日志和上传回执；PNG 保存页面、配音字幕预览和平台步骤。脚本在实例所在工作树运行时，会只读核对创作者后台。YouTube 核验需要已导入能进入 Studio 的频道会话，并使用可见的 Chrome；若 Studio 提示浏览器不受支持，可在桌面测试实例暂时关闭 `upload.browser_headless`。若作品仍为 YouTube 草稿，脚本会单独记录实际状态为 `draft`，不会当成已私密保存。没有平台侧证据时标为待核验。
 - 退出码：`0` 为所选检查全部完成，`1` 为路线失败，`2`（同时见 `summary.platform_review_pending`）为上传已完成但仍缺平台侧核验。不要在提交超时或结果不明时直接重跑；先用任务 ID 和唯一标题查是否已经生成作品。

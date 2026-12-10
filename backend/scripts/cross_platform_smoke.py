@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from itertools import permutations
 from pathlib import Path
@@ -192,9 +193,10 @@ class SmokeRun:
         self.page.screenshot(path=str(self.output / f"{platform}-dub-preview.png"))
         return cues
 
-    def verify_creator_entry(self, platform, title, filename):
+    def verify_creator_entry(self, platform, title, filename, *, accept_draft=False):
         sites = {
             "bilibili": "https://member.bilibili.com/platform/upload-manager/article?group=draft",
+            "youtube": "https://studio.youtube.com/",
             "douyin": "https://creator.douyin.com/creator-micro/content/manage",
             "tiktok": "https://www.tiktok.com/tiktokstudio/content",
         }
@@ -206,13 +208,37 @@ class SmokeRun:
             return False
         proxy = settings.proxy_for(platform)
         context_options = {"proxy": {"server": proxy}} if proxy else {}
-        with self.page.context.browser.new_context(locale="en-US" if platform == "tiktok" else "zh-CN",
-                                                    viewport={"width": 1440, "height": 1000},
-                                                    **context_options) as context:
+        with ExitStack() as stack:
+            browser = self.page.context.browser
+            if platform == "youtube":
+                visible_browser = browser.browser_type.launch(channel="chrome", headless=False)
+                stack.callback(visible_browser.close)
+                browser = visible_browser
+            context = stack.enter_context(browser.new_context(
+                locale="en-US" if platform in {"tiktok", "youtube"} else "zh-CN",
+                viewport={"width": 1440, "height": 1000}, **context_options,
+            ))
             context.add_cookies(cookies)
             page = context.new_page()
-            page.goto(sites[platform], wait_until="domcontentloaded", timeout=30_000)
             try:
+                page.goto(sites[platform], wait_until="domcontentloaded", timeout=30_000)
+                if platform == "youtube":
+                    page.wait_for_function("""() => location.hostname === 'studio.youtube.com' &&
+                        location.pathname.startsWith('/channel/') && document.querySelector('ytcp-app')""",
+                                           timeout=20_000)
+                    channel = re.match(r"/channel/[A-Za-z0-9_-]+", urlsplit(page.url).path)
+                    if channel is None:
+                        return False
+                    page.goto(f"https://studio.youtube.com{channel.group()}/videos/upload",
+                              wait_until="domcontentloaded", timeout=30_000)
+                    row = page.locator("ytcp-video-row").filter(has_text=title)
+                    safe_labels = r"Private|私享|私密|私人"
+                    labels = safe_labels + (r"|Draft|草稿" if accept_draft else "")
+                    label = row.get_by_text(re.compile(rf"^(?:{labels})$", re.I)).first
+                    label.wait_for(timeout=15_000)
+                    if urlsplit(page.url).hostname != "studio.youtube.com" or row.count() != 1:
+                        return False
+                    return "draft" if label.inner_text().strip().lower() in {"draft", "草稿"} else "private"
                 if urlsplit(page.url)[:4] != urlsplit(sites[platform])[:4]:
                     return False
                 if platform == "bilibili":
@@ -271,10 +297,11 @@ class SmokeRun:
         finally:
             if result["status"] != "completed" or result.get("remote_status") != visibility:
                 raise RuntimeError(f"Upload #{task_id}: {result.get('error') or result['status']}")
-        if dest in {"bilibili", "douyin", "tiktok"} and self.verify_creator_entry(
-            dest, result["metadata"]["title"], f"{name}-creator-entry.png",
-        ):
-            self.event("upload.platform_verified", id=task_id, route=name, visibility=visibility, marker=marker)
+        observed = self.verify_creator_entry(dest, result["metadata"]["title"], f"{name}-creator-entry.png",
+                                             accept_draft=(dest == "youtube"))
+        if observed:
+            self.event("upload.platform_verified", id=task_id, route=name, requested_visibility=visibility,
+                       visibility=observed if isinstance(observed, str) else visibility, marker=marker)
             return True
         self.event("upload.review_required", id=task_id, route=name, marker=marker,
                    reason="Verify the uniquely marked work and its visibility in the platform UI")

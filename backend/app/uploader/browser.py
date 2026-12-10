@@ -174,10 +174,12 @@ class BrowserSession(AbstractContextManager["BrowserSession"]):
                 if proxy:
                     launch_kwargs["proxy"] = {"server": proxy}
                 self._browser = self._launch_with_fallback(launch_kwargs, channel)
+                # Studio checks browser support; use the installed browser's actual user agent.
+                agent_options = {} if self.platform == "youtube" else {"user_agent": _DEFAULT_USER_AGENT}
                 self.context = self._browser.new_context(
-                    user_agent=_DEFAULT_USER_AGENT,
                     viewport={"width": 1366, "height": 900},
                     locale=self.locale,
+                    **agent_options,
                 )
                 self.context.add_init_script(
                     "Object.defineProperties(navigator, {webdriver: {get: () => false}});"

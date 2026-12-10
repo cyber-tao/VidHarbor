@@ -11,6 +11,7 @@ from .catalogs import YOUTUBE_CATEGORIES, get_capabilities
 _STUDIO_URL = "https://studio.youtube.com"
 _LOGIN_URL_PARTS = ("accounts.google.com", "signin", "ServiceLogin")
 _CAPTCHA_SELECTORS = ("iframe[src*='recaptcha']", "#captcha-form")
+_SAVE_CONFIRM_TIMEOUT = 60
 _VIDEO_ID_RE = re.compile(r"(?:youtu\.be/|youtube\.com/watch\?v=|/video/)([A-Za-z0-9_-]{11})")
 
 
@@ -171,6 +172,10 @@ class YouTubeUploader(PlatformUploader):
                                 cat_item = wait_first_visible(page, selectors, timeout_ms=3000, cancel=ctx.cancel)
                                 if cat_item is not None:
                                     cat_item.click()
+                                else:
+                                    # Close the category menu so its overlay cannot block Next.
+                                    page.keyboard.press("Escape")
+                                    reporter.add_warning("未找到 YouTube 分类选项，保留当前分类")
                         except UploadCancelled:
                             raise
                         except Exception:  # noqa: BLE001
@@ -293,7 +298,8 @@ class YouTubeUploader(PlatformUploader):
             reporter.finish_stage("submit", overall=0.90)
 
             reporter.begin_stage("verify", overall=0.94)
-            verify_deadline = time.monotonic() + 30
+            wizard = page.locator("ytcp-uploads-dialog [role='dialog']:visible")
+            verify_deadline = time.monotonic() + _SAVE_CONFIRM_TIMEOUT
             while time.monotonic() < verify_deadline:
                 ctx.check_cancel()
                 assert_no_auth_or_captcha(
@@ -302,7 +308,6 @@ class YouTubeUploader(PlatformUploader):
                     captcha_selectors=_CAPTCHA_SELECTORS,
                     captcha_keywords=("verify it's you", "unusual traffic", "confirm you're not a robot"),
                 )
-                found_share = False
                 try:
                     share_loc = page.locator("a#share-url, a[href*='youtu.be']").first
                     if share_loc.count() > 0:
@@ -310,25 +315,15 @@ class YouTubeUploader(PlatformUploader):
                         if m := _VIDEO_ID_RE.search(href):
                             remote_id = m.group(1)
                             remote_url = f"https://youtu.be/{remote_id}"
-                            found_share = True
                 except Exception:  # noqa: BLE001
                     pass
-                try:
-                    lower_body = (page.locator("body").inner_text(timeout=1000) or "").lower()
-                except Exception:  # noqa: BLE001
-                    lower_body = ""
-                done_gone = False
-                try:
-                    done_gone = done_btn.count() == 0 or not done_btn.is_visible()
-                except Exception:  # noqa: BLE001
-                    done_gone = True
-                if (
-                    found_share
-                    or done_gone
-                    or any(kw in lower_body for kw in ("video published", "video saved", "已发布", "已保存"))
-                ):
+                # A share link is already present while upload/save is pending; keep the browser open.
+                if wizard.count() == 0:
                     break
                 check_cancel_and_sleep(ctx, 1.5)
+            else:
+                capture_step(page, ctx, "verify", "YouTube 保存尚未确认")
+                raise UploadError("platform_rejected", "YouTube 未确认保存完成；请先在创作后台核对现有稿件")
 
             capture_step(page, ctx, "verify", "提交完成")
             if not remote_url:
