@@ -44,6 +44,12 @@ class _FakeLocator:
         return 1
 
     def is_visible(self) -> bool:
+        if ("name='PRIVATE'" in self._selector or self._selector == "#private-radio-button"
+                or "Who can see this post" in self._selector) and not self._page.visibility_available:
+            return False
+        if any(title in self._selector for title in ("Turn on automatic content checks?", "New editing features added")):
+            return any(title in self._page.current_body_text() for title in
+                       ("Turn on automatic content checks?", "New editing features added") if title in self._selector)
         if any(k in self._selector for k in ("captcha", "verify")):
             return self._selector in self._page.captcha_selectors
         if "知道了" in self._selector or "我知道了" in self._selector:
@@ -63,8 +69,10 @@ class _FakeLocator:
         self._page.uploaded_files.append(path)
         self._page.uploaded_selectors.append(self._selector)
 
-    def click(self) -> None:
+    def click(self, **kwargs) -> None:
         self._page.clicked.append(self._selector)
+        if self._selector == 'text="Only you"' and self._page.visibility_selectable:
+            self._page.visibility_label = "Only you"
         if self._page.on_click is not None:
             self._page.on_click(self._page, self._selector)
 
@@ -72,6 +80,8 @@ class _FakeLocator:
         self._page.filled.append((self._selector, text))
 
     def inner_text(self, **kwargs) -> str:
+        if "Who can see this post" in self._selector:
+            return self._page.visibility_label
         if "progress" in self._selector:
             return "Checks complete. Upload complete 100%"
         if m := _TEXT_IS_RE.search(self._selector):
@@ -83,7 +93,9 @@ class _FakeLocator:
             return "https://youtu.be/dQw4w9WgXcQ"
         return ""
 
-    def evaluate(self, script: str) -> str:
+    def evaluate(self, script: str):
+        if "input?.checked" in script or "el.checked" in script:
+            return self._page.visibility_selectable and self._selector in self._page.clicked
         if "innerText" in script:
             if m := _TEXT_IS_RE.search(self._selector):
                 return m.group(1)
@@ -119,6 +131,9 @@ class _FakePage:
         self.has_guides = has_guides
         self._probe_states = list(probe_states or [])
         self.frames = []
+        self.visibility_available = True
+        self.visibility_selectable = True
+        self.visibility_label = "Everyone"
         self.uploaded_files: list[str] = []
         self.uploaded_selectors: list[str] = []
         self.clicked: list[str] = []
@@ -266,6 +281,27 @@ class TestPlaywrightUploaders:
         assert len(shots) >= 4
         assert (ctx.screenshots_dir / shots[0]["filename"]).is_file()
 
+    @pytest.mark.parametrize("available", [False, True], ids=["missing", "not-selected"])
+    def test_youtube_never_saves_when_private_not_confirmed(self, tmp_path, pw_settings, monkeypatch, available):
+        page = _FakePage()
+        page.visibility_available = available
+        page.visibility_selectable = False
+        _install_fake_playwright(monkeypatch, page, {})
+        monkeypatch.setattr("app.uploader.youtube.check_cancel_and_sleep", lambda ctx, s: None)
+        from app.uploader.browser import wait_first_visible
+
+        monkeypatch.setattr(
+            "app.uploader.youtube.wait_first_visible",
+            lambda page, selectors, timeout_ms, **kw: wait_first_visible(page, selectors, min(timeout_ms, 20), **kw),
+        )
+        ctx = _ctx(tmp_path, pw_settings, "youtube")
+
+        with pytest.raises(UploadError, match="未点击保存或发布"):
+            YouTubeUploader().upload(ctx)
+
+        assert not any("done-button" in selector for selector in page.clicked)
+        assert ctx.reporter.snapshot()["activity"]["screenshots"][-1]["stage"] == "submit"
+
     def test_douyin_and_tiktok_happy_paths(self, tmp_path, pw_settings, monkeypatch):
         for plat, cls in (("douyin", DouyinUploader), ("tiktok", TikTokUploader)):
             def _on_click(pg, sel, platform=plat):
@@ -284,6 +320,18 @@ class TestPlaywrightUploaders:
             assert res.remote_status == "private"
             assert str(ctx.media.video_path) in page.uploaded_files
             assert len(ctx.reporter.snapshot()["activity"]["screenshots"]) >= 3
+
+    def test_tiktok_dismisses_known_prompts_and_never_posts_without_only_you(self, tmp_path, pw_settings, monkeypatch):
+        page = _FakePage(body_text="Turn on automatic content checks? New editing features added")
+        page.visibility_selectable = False
+        _install_fake_playwright(monkeypatch, page, {})
+        monkeypatch.setattr("app.uploader.tiktok.check_cancel_and_sleep", lambda ctx, s: None)
+        ctx = _ctx(tmp_path, pw_settings, "tiktok")
+
+        with pytest.raises(UploadError, match="未点击发布"):
+            TikTokUploader().upload(ctx)
+        assert page.clicked.index('text="Cancel"') < page.clicked.index('text="Got it"')
+        assert not any("text-is('Post')" in selector for selector in page.clicked)
 
     def test_douyin_uses_exact_publish_button_waits_for_upload_and_verifies_manage_redirect(self, tmp_path, pw_settings, monkeypatch):
         probe_states = [
@@ -347,6 +395,45 @@ class TestPlaywrightUploaders:
         assert typed_all.count("#") <= 5
         assert typed_all.count("#IShowSpeed") == 1
         assert typed_all.count("#极限动作") == 1
+
+    def test_douyin_verifies_a_new_resumable_draft_without_opening_it(self, tmp_path, pw_settings, monkeypatch):
+        def on_click(page, selector):
+            if selector == "button:text-is('暂存离开')":
+                page.url = "https://creator.douyin.com/creator-micro/content/upload"
+                page.body_text = "你还有上次未发布的视频，是否继续编辑？"
+
+        page = _FakePage(on_click=on_click)
+        _install_fake_playwright(monkeypatch, page, {})
+        monkeypatch.setattr("app.uploader.douyin.check_cancel_and_sleep", lambda ctx, s: None)
+        ctx = _ctx(tmp_path, pw_settings, "douyin")
+        ctx.visibility = "draft"
+
+        assert DouyinUploader().upload(ctx).remote_status == "draft"
+        assert 'text="继续编辑"' not in page.clicked
+        assert "button:text-is('发布')" not in page.clicked
+        assert ctx.reporter.snapshot()["activity"]["steps"]["verify"]["detail"]["draft_resume_available"]
+
+    def test_douyin_never_posts_when_private_not_confirmed(self, tmp_path, pw_settings, monkeypatch):
+        page = _FakePage()
+        page.visibility_selectable = False
+        _install_fake_playwright(monkeypatch, page, {})
+        monkeypatch.setattr("app.uploader.douyin.check_cancel_and_sleep", lambda ctx, s: None)
+        ctx = _ctx(tmp_path, pw_settings, "douyin")
+
+        with pytest.raises(UploadError, match="未点击发布"):
+            DouyinUploader().upload(ctx)
+        assert "button:text-is('发布')" not in page.clicked
+
+    def test_douyin_does_not_overwrite_existing_draft(self, tmp_path, pw_settings, monkeypatch):
+        page = _FakePage(body_text="你还有上次未发布的视频，是否继续编辑？")
+        _install_fake_playwright(monkeypatch, page, {})
+        monkeypatch.setattr("app.uploader.douyin.check_cancel_and_sleep", lambda ctx, s: None)
+        ctx = _ctx(tmp_path, pw_settings, "douyin")
+        ctx.visibility = "draft"
+
+        with pytest.raises(UploadError, match="未上传以免覆盖现有草稿"):
+            DouyinUploader().upload(ctx)
+        assert not page.uploaded_files
 
     def test_douyin_fails_when_redirected_back_to_upload_page(self, tmp_path, pw_settings, monkeypatch):
         def _on_click(pg, sel):

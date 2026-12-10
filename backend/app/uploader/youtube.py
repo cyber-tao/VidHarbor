@@ -276,6 +276,14 @@ class YouTubeUploader(PlatformUploader):
                 vis_btn.click()
                 check_cancel_and_sleep(ctx, 0.5)
 
+            if ctx.visibility in {"private", "unlisted"}:
+                selected = vis_btn is not None and vis_btn.evaluate(
+                    "el => el.checked === true || el.getAttribute('aria-checked') === 'true'"
+                ) is True
+                if not selected:
+                    capture_step(page, ctx, "submit", "未确认非公开可见性，已停止提交")
+                    raise UploadError("selector_changed", "未能确认 YouTube 的非公开可见性，未点击保存或发布")
+
             capture_step(page, ctx, "submit", f"已设置可见性 ({ctx.visibility})")
             done_btn = wait_first_visible(page, ("#done-button", "ytcp-button#done-button"), timeout_ms=10000, cancel=ctx.cancel)
             if done_btn is None:

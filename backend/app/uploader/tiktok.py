@@ -11,6 +11,44 @@ from .metadata import merge_description_and_hashtags
 _TIKTOK_UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload"
 _LOGIN_URL_PARTS = ("/login", "accounts/login")
 _CAPTCHA_SELECTORS = ("div.captcha_verify_container", "#tiktok-verify-ele", "iframe[src*='captcha']")
+_VISIBILITY_CONTROL = "button[role='combobox']:near(:text-is('Who can see this post'))"
+_UPLOAD_PROMPTS = (
+    ("Turn on automatic content checks?", "Cancel"),
+    ("New editing features added", "Got it"),
+)
+
+
+def _dismiss_upload_prompts(page, ctx: UploadContext) -> None:
+    for title, label in _UPLOAD_PROMPTS:
+        prompt = wait_first_visible(page, (f'text="{title}"',), timeout_ms=4000, cancel=ctx.cancel)
+        if prompt is not None:
+            button = wait_first_visible(page, (f'text="{label}"',), timeout_ms=4000, cancel=ctx.cancel)
+            if button is None:
+                capture_step(page, ctx, "upload_media", f"无法关闭 TikTok 提示：{title}")
+                raise UploadError("selector_changed", "TikTok 上传提示未能关闭")
+            button.click(timeout=5000)
+
+
+def _select_private_visibility(page, ctx: UploadContext):
+    control = wait_first_visible(page, (_VISIBILITY_CONTROL,), timeout_ms=8000, cancel=ctx.cancel)
+    if control is None:
+        capture_step(page, ctx, "submit", "未找到 TikTok 可见性控件，已停止提交")
+        raise UploadError("selector_changed", "未能确认 TikTok 的私密可见性，未点击发布")
+    if control.inner_text().strip() != "Only you":
+        control.click()
+        option = wait_first_visible(
+            page, ('text="Only you"',), timeout_ms=5000, cancel=ctx.cancel,
+        )
+        if option is not None:
+            option.click()
+    _assert_private_visibility(control, page, ctx)
+    return control
+
+
+def _assert_private_visibility(control, page, ctx: UploadContext) -> None:
+    if control.inner_text().strip() != "Only you":
+        capture_step(page, ctx, "submit", "TikTok 未选中 Only you，已停止提交")
+        raise UploadError("selector_changed", "未能确认 TikTok 的私密可见性，未点击发布")
 
 
 class TikTokUploader(PlatformUploader):
@@ -71,6 +109,7 @@ class TikTokUploader(PlatformUploader):
                 capture_step(page, ctx, "upload_media", "未出现文案编辑框")
                 raise UploadError("selector_changed", "TikTok Studio 未出现视频文案输入框")
             capture_step(page, ctx, "upload_media", "视频加载完成")
+            _dismiss_upload_prompts(page, ctx)
 
             title_part = str(meta.get("title") or "").strip()
             clean_desc, merged_tags = merge_description_and_hashtags(
@@ -90,19 +129,9 @@ class TikTokUploader(PlatformUploader):
             reporter.finish_stage("upload_media", overall=0.78)
 
             reporter.begin_stage("submit", overall=0.84)
+            private_control = None
             if ctx.visibility == "private":
-                priv_opt = wait_first_visible(
-                    page,
-                    ("div:has-text('Only you')", "span:has-text('Only you')", "label:has-text('Private')"),
-                    timeout_ms=5000,
-                    cancel=ctx.cancel,
-                )
-                if priv_opt is not None:
-                    try:
-                        priv_opt.scroll_into_view_if_needed()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    priv_opt.click()
+                private_control = _select_private_visibility(page, ctx)
             elif ctx.visibility == "public":
                 pub_opt = wait_first_visible(
                     page,
@@ -117,10 +146,9 @@ class TikTokUploader(PlatformUploader):
                         pass
                     pub_opt.click()
 
-            if ctx.visibility == "draft":
-                btn = wait_first_visible(page, ("button:text-is('Save draft')", "button:text-is('Draft')"), timeout_ms=10000, cancel=ctx.cancel)
-            else:
-                btn = wait_first_visible(page, ("button:text-is('Post')", "button:text-is('Publish')"), timeout_ms=15000, cancel=ctx.cancel)
+            commit_labels = ("Save draft", "Draft") if ctx.visibility == "draft" else ("Post", "Publish")
+            btn_selectors = tuple(f"button:is(:text-is('{label}'), :has(:text-is('{label}')))" for label in commit_labels)
+            btn = wait_first_visible(page, btn_selectors, timeout_ms=15000, cancel=ctx.cancel)
             if btn is None:
                 capture_step(page, ctx, "submit", "未找到 TikTok 发布按钮")
                 raise UploadError("selector_changed", "TikTok Studio 未找到 Post / Save draft 按钮")
@@ -146,6 +174,12 @@ class TikTokUploader(PlatformUploader):
                     pass
                 check_cancel_and_sleep(ctx, 2.0)
 
+            else:
+                capture_step(page, ctx, "submit", "TikTok 提交按钮长时间不可点击")
+                raise UploadError("platform_rejected", "TikTok 提交按钮未能激活")
+
+            if private_control is not None:
+                _assert_private_visibility(private_control, page, ctx)
             capture_step(page, ctx, "submit", f"准备提交 TikTok ({ctx.visibility})")
             btn.click()
             reporter.finish_stage("submit", overall=0.90)
@@ -154,11 +188,8 @@ class TikTokUploader(PlatformUploader):
             verify_deadline = time.monotonic() + 45
             confirmed = False
             confirm_phrases = (
-                "your video is being uploaded",
-                "manage your posts",
-                "saved to drafts",
-                "uploaded",
-                "posted",
+                ("saved to drafts", "draft saved") if ctx.visibility == "draft" else
+                ("your video has been posted", "video posted successfully", "post published successfully")
             )
             while time.monotonic() < verify_deadline:
                 ctx.check_cancel()

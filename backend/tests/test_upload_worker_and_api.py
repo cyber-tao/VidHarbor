@@ -97,6 +97,10 @@ class TestUploadsAPIAndWorker:
         plats = {p["platform"]: p for p in res.json()["platforms"]}
         assert set(plats) == {"bilibili", "youtube", "douyin", "tiktok"}
         assert plats["bilibili"]["default_visibility"] == "draft"
+        assert {p: set(data["guarded_visibilities"]) for p, data in plats.items()} == {
+            "bilibili": {"draft"}, "youtube": {"private", "unlisted"},
+            "douyin": {"draft", "private"}, "tiktok": {"draft", "private"},
+        }
         assert plats["bilibili"]["default_subtitle_mode"] == "native"
         assert plats["douyin"]["default_visibility"] == "private"
         assert plats["douyin"]["default_subtitle_mode"] == "burn_in"

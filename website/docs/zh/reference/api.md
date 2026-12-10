@@ -88,7 +88,7 @@
 
 | 方法与路径 | 参数 / 请求体 | 响应与行为说明 |
 | --- | --- | --- |
-| `GET /api/uploads/platforms` | — | 返回 4 平台能力限制、分类目录与当前 Cookies/Playwright 就绪状态 |
+| `GET /api/uploads/platforms` | — | 返回 4 平台能力限制、分类目录与当前 Cookies/Playwright 就绪状态；`guarded_visibilities` 列出使用专用草稿操作或在提交前确认已选可见性的非公开模式。 |
 | `POST /api/uploads/platforms/{platform}/check` | — | 主动校验平台登录态（B站在线验证并刷新最新分区缓存） |
 | `GET /api/uploads/sources/{video_id}` | — | 列出指定视频可用的本地化配音、库内字幕与 LLM 配置状态 |
 | `POST /api/uploads/generate-metadata` | `video_id`、`platform`、`language` 等 | 调用已配置 LLM 预览生成平台元数据并按字数/标签上限清洗 |

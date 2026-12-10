@@ -237,12 +237,22 @@ def get_categories(settings: Settings, platform: str) -> list[dict[str, str]]:
     raise ValueError(f"Unsupported upload platform: {platform}")
 
 
+# These modes use a dedicated draft action or verify the selected visibility before posting.
+_GUARDED_VISIBILITIES = {
+    "bilibili": ("draft",),
+    "youtube": ("private", "unlisted"),
+    "douyin": ("draft", "private"),
+    "tiktok": ("draft", "private"),
+}
+
+
 def capabilities_dict(settings: Settings, platform: str) -> dict[str, Any]:
     cap = get_capabilities(platform)
     return {
         "platform": cap.platform,
         "engine": cap.engine,
         "visibilities": list(cap.visibilities),
+        "guarded_visibilities": list(_GUARDED_VISIBILITIES[platform]),
         "default_visibility": default_visibility_for(platform, settings),
         "subtitle_modes": list(cap.subtitle_modes),
         "default_subtitle_mode": cap.default_subtitle_mode,

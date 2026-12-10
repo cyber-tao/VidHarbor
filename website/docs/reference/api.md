@@ -88,7 +88,7 @@ The `localization` SSE event carries the same per-language state as the task lis
 
 | Method & Path | Parameters / Body | Response & Behavior |
 | --- | --- | --- |
-| `GET /api/uploads/platforms` | — | Lists capabilities, category catalogs, and Cookie/Playwright readiness for all 4 platforms |
+| `GET /api/uploads/platforms` | — | Lists capabilities, category catalogs, and Cookie/Playwright readiness for all 4 platforms. `guarded_visibilities` lists the non-public modes that use a draft-specific action or validate the selection before posting. |
 | `POST /api/uploads/platforms/{platform}/check` | — | Verifies login state (checks Bilibili session live and refreshes category cache) |
 | `GET /api/uploads/sources/{video_id}` | — | Lists available dubbed tracks, subtitles, and LLM readiness for a library video |
 | `POST /api/uploads/generate-metadata` | `video_id`, `platform`, `language`, etc. | Generates and sanitizes platform-specific title, category, description, and tags with the configured LLM |

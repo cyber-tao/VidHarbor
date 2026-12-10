@@ -12,6 +12,13 @@ from .metadata import merge_description_and_hashtags
 
 _DOUYIN_UPLOAD_URL = "https://creator.douyin.com/creator-micro/content/upload"
 _DOUYIN_MANAGE_URL = "https://creator.douyin.com/creator-micro/content/manage"
+_DRAFT_RESUME_PROMPT = "你还有上次未发布的视频"
+_TITLE_SELECTORS = (
+    "input[placeholder*='填写作品标题']",
+    "input[placeholder*='标题']",
+    "div.notranslate[contenteditable='true']",
+    "div[contenteditable='true']",
+)
 _LOGIN_URL_PARTS = ("login", "passport")
 _LOGIN_KEYWORDS = ("扫码登录", "验证码登录", "密码登录")
 _CAPTCHA_SELECTORS = ("#captcha_container", "div[class*='captcha']", "iframe[src*='verify']")
@@ -106,6 +113,22 @@ def _probe_upload_state(page: Any) -> dict[str, Any]:
     }
 
 
+def _assert_private_visibility(option, page: Any, ctx: UploadContext) -> None:
+    selected = option is not None and option.evaluate(
+        """el => {
+            const label = el.closest('label');
+            if ((label || el).innerText.trim() !== '仅自己可见') return false;
+            if (label?.hasAttribute('data-checked')) return label.getAttribute('data-checked') === 'true';
+            const radio = el.closest('[role=radio]') || el.querySelector('[role=radio]');
+            const input = (label || el).querySelector('input[type=radio]');
+            return radio?.getAttribute('aria-checked') === 'true' || input?.checked === true;
+        }"""
+    ) is True
+    if not selected:
+        capture_step(page, ctx, "submit", "未确认抖音仅自己可见，已停止提交")
+        raise UploadError("selector_changed", "未能确认抖音的私密可见性，未点击发布")
+
+
 class DouyinUploader(PlatformUploader):
     platform = "douyin"
     engine = "playwright"
@@ -142,6 +165,8 @@ class DouyinUploader(PlatformUploader):
             )
             _dismiss_guides(page)
             capture_step(page, ctx, "validate", "进入抖音创作者上传页")
+            if ctx.visibility in {"draft", "private"} and _DRAFT_RESUME_PROMPT in _safe_body_text(page):
+                raise UploadError("platform_rejected", "抖音已有未发布的暂存作品，未上传以免覆盖现有草稿")
             reporter.finish_stage("validate", overall=0.14)
 
             reporter.begin_stage("upload_media", overall=0.22, detail={"filename": video_path.name})
@@ -156,15 +181,9 @@ class DouyinUploader(PlatformUploader):
                 raise UploadError("selector_changed", f"无法向抖音上传页面选择视频文件: {exc}") from exc
 
             # 等待发布表单出现
-            title_selectors = (
-                "input[placeholder*='填写作品标题']",
-                "input[placeholder*='标题']",
-                "div.notranslate[contenteditable='true']",
-                "div[contenteditable='true']",
-            )
             title_box = wait_first_visible(
                 page,
-                title_selectors,
+                _TITLE_SELECTORS,
                 timeout_ms=60000,
                 cancel=ctx.cancel,
             )
@@ -286,14 +305,12 @@ class DouyinUploader(PlatformUploader):
             # 可见性设置与提交
             reporter.begin_stage("submit", overall=0.84)
             _dismiss_guides(page)
+            priv = None
             if ctx.visibility == "private":
-                priv = wait_first_visible(page, ("label:has-text('仅自己可见')", "span:has-text('仅自己可见')"), timeout_ms=5000, cancel=ctx.cancel)
+                priv = wait_first_visible(page, ("label:has-text('仅自己可见')", "span:text-is('仅自己可见')"), timeout_ms=5000, cancel=ctx.cancel)
                 if priv is not None:
-                    try:
-                        priv.scroll_into_view_if_needed()
-                    except Exception:  # noqa: BLE001
-                        pass
                     priv.click()
+                _assert_private_visibility(priv, page, ctx)
             elif ctx.visibility == "public":
                 pub = wait_first_visible(page, ("label:has-text('公开')", "span:has-text('所有人可见')"), timeout_ms=5000, cancel=ctx.cancel)
                 if pub is not None:
@@ -350,6 +367,8 @@ class DouyinUploader(PlatformUploader):
                 capture_step(page, ctx, "submit", "发布按钮长时间不可点击")
                 raise UploadError("platform_rejected", "抖音发布按钮未能激活")
 
+            if ctx.visibility == "private":
+                _assert_private_visibility(priv, page, ctx)
             capture_step(page, ctx, "submit", f"准备提交抖音作品 ({ctx.visibility})")
             btn.click()
             reporter.finish_stage("submit", overall=0.90)
@@ -358,6 +377,7 @@ class DouyinUploader(PlatformUploader):
             reporter.begin_stage("verify", overall=0.92)
             verify_deadline = time.monotonic() + 90
             confirmed = False
+            draft_resume_available = False
             while time.monotonic() < verify_deadline:
                 ctx.check_cancel()
                 assert_no_auth_or_captcha(
@@ -379,11 +399,16 @@ class DouyinUploader(PlatformUploader):
                         capture_step(page, ctx, "verify", "提交后退回上传页")
                         raise UploadError("platform_rejected", "提交后页面退回上传页，作品未成功发布")
                 else:
-                    if (
-                        "/creator-micro/content/manage" in cur_url
-                        or "/creator-micro/content/draft" in cur_url
-                        or any(kw in body_text for kw in ("暂存成功", "已存草稿", "保存草稿成功"))
-                    ):
+                    if "/creator-micro/content/upload" in cur_url and _DRAFT_RESUME_PROMPT in body_text:
+                        # Opening the draft can consume the resume state. Leave it available for the creator.
+                        resume = wait_first_visible(page, ('text="继续编辑"',), timeout_ms=5000, cancel=ctx.cancel)
+                        if resume is not None:
+                            confirmed = draft_resume_available = True
+                            break
+                    if any(kw in body_text for kw in ("暂存成功", "已存草稿", "保存草稿成功")):
+                        confirmed = True
+                        break
+                    if "/creator-micro/content/draft" in cur_url and title_text in body_text:
                         confirmed = True
                         break
 
@@ -399,10 +424,19 @@ class DouyinUploader(PlatformUploader):
                 check_cancel_and_sleep(ctx, 1.5)
 
             if not confirmed:
+                if ctx.visibility == "draft":
+                    capture_step(page, ctx, "verify", "暂存草稿超时未确认")
+                    raise UploadError("platform_rejected", "抖音未确认草稿已暂存，请检查详情截图后再重试")
                 capture_step(page, ctx, "verify", "发布提交超时未确认")
                 raise UploadError("platform_rejected", "点击发布后超时未确认发布成功，请查看步骤截图检查抖音页面提示")
 
             check_cancel_and_sleep(ctx, 2.5)
+            if ctx.visibility == "draft":
+                capture_step(page, ctx, "verify", "抖音暂存草稿已确认")
+                reporter.finish_stage("verify", overall=1.0,
+                                      detail={"remote_status": "draft", "draft_resume_available": draft_resume_available})
+                return UploadResult(remote_id="", remote_url=_DOUYIN_UPLOAD_URL, remote_status="draft")
+
             manage_text = _safe_body_text(page)
             title_snippet = title_text.replace(" ", "")[:8]
             verified_in_manage = bool(
