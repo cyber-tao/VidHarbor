@@ -10,11 +10,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 from ..config import Settings, get_settings
-from ..db import get_sessionmaker
+from ..db import get_sessionmaker, lifecycle_lock
 from ..events import bus
 from ..models import DownloadTask, Video, iso_utc
 from .evil0ctal import Evil0ctalClient, evil0ctal_download
 from .options import parse_options_json, resolve_options, source_id_candidates
+from .postprocess import media_available
 from .ytdlp import DownloadCancelled, ytdlp_download
 
 log = logging.getLogger("vidharbor.engine")
@@ -50,9 +51,6 @@ def active_task_keys(session) -> set[str]:
     return {dedup_key(platform, url) for platform, url in rows if url}
 
 
-_task_creation_lock = threading.Lock()
-
-
 @contextmanager
 def task_creation(session):
     """互斥地取得进行中任务的去重键集合；调用方须在 with 块内完成插入并 commit。
@@ -60,7 +58,7 @@ def task_creation(session):
     所有建任务路径（手动提交、重试、定时触发、立即运行）共用这把锁：
     "查进行中 → 插入 → 提交"若不互斥，并发路径各拿一份快照，会为同一视频各建一个任务。
     """
-    with _task_creation_lock:
+    with lifecycle_lock:
         yield active_task_keys(session)
 
 
@@ -189,7 +187,12 @@ class TaskQueue:
             # 还没轮到执行的任务直接出队（DB 状态由调用方更新）
             if any(tid == task_id for tid, _ in self._pending):
                 self._pending = deque(x for x in self._pending if x[0] != task_id)
+                self.cancel_flags.pop(task_id, None)
         return ev is not None
+
+    def in_flight(self, task_id: int) -> bool:
+        with self._lock:
+            return task_id in self._running
 
     # ---- 调度：全局 + 每平台并发上限，每轮重新读 settings ----
 
@@ -248,36 +251,40 @@ class TaskQueue:
                 return  # 关闭中不再开始新任务：库里仍是 pending，下次启动重新入队
             with self._lock:
                 cancel = self.cancel_flags.get(task_id)
-            task = session.get(DownloadTask, task_id)
-            if task is None or task.status != "pending":
-                return
-
-            task.status = "running"
-            task.stage = "downloading"
-            task.engine = "yt-dlp"
-            task.progress = 0
-            task.error = ""
-            session.commit()
-            bus.publish("task", task_snapshot(task))
+            with lifecycle_lock:
+                task = session.get(DownloadTask, task_id)
+                if task is None or task.status != "pending":
+                    return
+                if cancel is not None and cancel.is_set():
+                    raise DownloadCancelled()
+                task.status = "running"
+                task.stage = "downloading"
+                task.engine = "yt-dlp"
+                task.progress = 0
+                task.error = ""
+                session.commit()
+                bus.publish("task", task_snapshot(task))
+                bus.mark_stats_dirty()
             log.info("任务 #%d 开始: %s", task_id, task.url)
 
             # 下载前查库去重：URL 能解析出视频 id 且库中已有（含等价 id）→ 直接完成
             candidates = source_id_candidates(task.platform, task.url)
             if candidates:
-                existing = session.query(Video).filter(
-                    Video.platform == task.platform, Video.source_id.in_(candidates)
-                ).first()
-                if existing is not None:
-                    task.status = "completed"
-                    task.stage = "done"
-                    task.progress = 1.0
-                    task.video_id = existing.id
-                    task.error = "已在库中，未重复下载"
-                    session.commit()
-                    bus.publish("task", task_snapshot(task))
-                    log.info("任务 #%d 跳过: [%s] %s 已在库中", task_id, task.platform,
-                             existing.source_id)
-                    return
+                with lifecycle_lock:
+                    existing = session.query(Video).filter(
+                        Video.platform == task.platform, Video.source_id.in_(candidates)
+                    ).first()
+                    if existing is not None and media_available(settings, existing):
+                        task.status = "completed"
+                        task.stage = "done"
+                        task.progress = 1.0
+                        task.video_id = existing.id
+                        task.error = "已在库中，未重复下载"
+                        session.commit()
+                        bus.publish("task", task_snapshot(task))
+                        log.info("任务 #%d 跳过: [%s] %s 已在库中", task_id, task.platform,
+                                 existing.source_id)
+                        return
 
             eff = resolve_options(settings, parse_options_json(task.options))
             temp_dir.mkdir(parents=True, exist_ok=True)
@@ -343,7 +350,6 @@ class TaskQueue:
                 task.error = "已在库中，已关联现有条目"
             session.commit()
             bus.publish("task", task_snapshot(task))
-            bus.mark_stats_dirty()
             log.info("任务 #%d 完成: %s", task_id, video.title[:60])
         except DownloadCancelled:
             if self._stopped.is_set():
@@ -361,4 +367,5 @@ class TaskQueue:
                 self.cancel_flags.pop(task_id, None)
                 self._running.pop(task_id, None)
             session.close()
+            bus.mark_stats_dirty()
             self._wake.set()  # 腾出的槽位立即调度下一个任务

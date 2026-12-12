@@ -98,7 +98,7 @@ def _failed(error: str, leftovers: list):
 
 
 class TestAlreadyInLibrary:
-    def test_anthology_url_without_p_matches_stored_p1(self, run_task, monkeypatch):
+    def test_anthology_url_without_p_matches_stored_p1(self, run_task, monkeypatch, library_file):
         """合集链接不带 p 时 yt-dlp 存为 BVxxx_p1：再次提交同一链接要在下载前直接完成。"""
         from app.db import get_sessionmaker
         from app.downloader import engine
@@ -107,7 +107,7 @@ class TestAlreadyInLibrary:
         monkeypatch.setattr(engine, "ytdlp_download", _must_not_call("库中已有的视频不应再下载"))
         sm = get_sessionmaker()
         with sm() as s:
-            video = Video(platform="bilibili", source_id="BV1WORKER001_p1")
+            video = Video(platform="bilibili", source_id="BV1WORKER001_p1", video_path=library_file)
             s.add(video)
             s.commit()
             vid = video.id

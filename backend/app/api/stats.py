@@ -8,7 +8,7 @@ from sqlalchemy import func
 
 from ..config import local_timezone
 from ..db import get_sessionmaker
-from ..models import DownloadTask, Video
+from ..models import DownloadTask, LocalizationBatch, UploadTask, Video
 
 router = APIRouter()
 
@@ -79,4 +79,11 @@ def stats():
                 "last14": last14,
             },
             "tasks": task_counts,
+            "active_counts": {
+                "downloads": task_counts["running"] + task_counts["pending"],
+                "localizations": session.query(LocalizationBatch).filter(
+                    LocalizationBatch.status.in_(("running", "pending"))
+                ).count(),
+                "uploads": session.query(UploadTask).filter(UploadTask.status.in_(("running", "pending"))).count(),
+            },
         }

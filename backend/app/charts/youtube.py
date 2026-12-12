@@ -221,6 +221,18 @@ def _item_from_api_video(rank: int, v: dict) -> TrendingItem:
     )
 
 
+def within_period(published: str, extra: dict, period: str) -> bool:
+    """Scheduled downloads require positive evidence of the requested time range."""
+    days = PERIOD_MAX_DAYS.get(period)
+    if days is None:
+        return True
+    timestamp = extra.get("published_ts")
+    if timestamp:
+        return 0 <= time.time() - timestamp < days * 86400
+    age = _text_to_days(published)
+    return age is not None and age < days
+
+
 def _filter_by_ts(items: list[TrendingItem], period: str,
                   min_keep: int = 8) -> list[TrendingItem]:
     """按发布时间 epoch 过滤；过滤后不足 min_keep 条则保留完整列表。"""
@@ -384,6 +396,6 @@ class YoutubeProvider(ChartProvider):
                 cover=f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
                 duration=float(e.get("duration") or 0),
                 views=int(e.get("view_count") or 0),
-                extra={"rank": rank},
+                extra={"rank": rank, "published_ts": e.get("timestamp") or 0},
             ))
         return items

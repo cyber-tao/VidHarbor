@@ -54,6 +54,19 @@ def _isolated_project_root():
 
 
 @pytest.fixture
+def library_file():
+    from uuid import uuid4
+    from app.config import get_settings
+
+    rel = f"videos/fixtures/{uuid4().hex}.mp4"
+    path = get_settings().library_root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"fixture")
+    yield rel
+    path.unlink(missing_ok=True)
+
+
+@pytest.fixture
 def restore_settings_overlay():
     """用例结束后把 Web 设置覆盖层（app_settings 行）还原为用例开始前的内容。"""
     from app.config import invalidate_settings_cache

@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ..config import PLATFORMS, Settings
+from ..db import lifecycle_lock
 from ..models import DownloadTask, Subtitle, Tag, Video
 from ..naming import build_filename, build_relpath
 from .options import EffectiveOptions, equivalent_source_ids
@@ -235,6 +236,38 @@ def _resolve_platform(task: DownloadTask, info: dict) -> str:
     return "other"
 
 
+def media_available(settings: Settings, video: Video) -> bool:
+    """Distinguish a missing file from an unavailable media directory."""
+    root = settings.library_root
+    path = (root / video.video_path).resolve()
+    if not video.video_path or not path.is_relative_to(root):
+        raise ValueError("Invalid library path. Check the video record before repairing it.")
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        if not path.parent.is_dir():
+            raise RuntimeError("Media directory unavailable. Check the library mount before retrying.")
+        return False
+    if not path.is_file():
+        raise ValueError("The video path does not identify a regular file.")
+    return size > 0
+
+
+def _install_file(source: Path, target: Path, owned: list[Path]) -> None:
+    # Staging and the library normally share a filesystem. Both paths below
+    # create exclusively, so failed imports can only roll back their own files.
+    try:
+        target.hardlink_to(source)
+    except FileExistsError:
+        raise
+    except OSError:
+        with source.open("rb") as src, target.open("xb") as dst:
+            owned.append(target)
+            shutil.copyfileobj(src, dst, length=1024 * 1024)
+    else:
+        owned.append(target)
+
+
 def ingest(
     raw: RawDownload, task: DownloadTask, session, settings: Settings,
     eff: EffectiveOptions | None = None, cancel: threading.Event | None = None,
@@ -249,7 +282,7 @@ def ingest(
     same_video = (Video.platform == platform) & Video.source_id.in_(
         equivalent_source_ids(platform, source_id))
     existing = session.query(Video).filter(same_video).first()
-    if existing is not None:
+    if existing is not None and media_available(settings, existing):
         log.info("库中已存在 [%s] %s，跳过重复入库", platform, existing.source_id)
         return existing, False
 
@@ -257,6 +290,18 @@ def ingest(
     final, action = ensure_mp4(raw.media_path, raw.temp_dir / "out", codec,
                                settings.library.hw_encoder, cancel=cancel)
     probe = run_ffprobe(final)
+    with lifecycle_lock:
+        if cancel is not None and cancel.is_set():
+            raise DownloadCancelled()
+        # Transcoding can be long. Recheck identity inside the commit section.
+        existing = session.query(Video).populate_existing().filter(same_video).first()
+        if existing is not None and media_available(settings, existing):
+            return existing, False
+        return _commit_media(raw, task, session, settings, platform, source_id, final, action, probe, existing)
+
+
+def _commit_media(raw, task, session, settings, platform, source_id, final, action, probe, existing):
+    info = raw.info
     v = _first_stream(probe, "video") or {}
     a = _first_stream(probe, "audio") or {}
     fmt = probe.get("format") or {}
@@ -269,10 +314,23 @@ def ingest(
         str(info.get("title") or ""), source_id,
     )
     target_dir = settings.videos_dir / rel_dir
+    if not target_dir.resolve().is_relative_to(settings.library_root):
+        raise ValueError("Invalid media directory.")
     target_dir.mkdir(parents=True, exist_ok=True)
+    thumbnail = raw.thumbnail_path
+    ext = (thumbnail.suffix.lower() or ".jpg") if thumbnail and thumbnail.is_file() else ""
+    subtitles = {}
+    if existing is None:
+        for path in raw.subtitle_files:
+            if path.is_file():
+                lang = _lang_of(path)
+                subtitles.setdefault((lang, _is_auto(lang, info)), path)
+    suffixes = [".mp4", *(f".{lang}{'.auto' if auto else ''}.srt" for lang, auto in subtitles)]
+    if ext and existing is None:
+        suffixes.append(ext)
     target = target_dir / f"{filename}.mp4"
     n = 2
-    while target.exists():
+    while any(target.with_name(target.stem + suffix).exists() for suffix in suffixes):
         target = target_dir / f"{filename} ({n}).mp4"
         n += 1
 
@@ -283,15 +341,25 @@ def ingest(
     # 否则留下无 DB 记录的孤儿文件（如并发下载撞 uq_video_platform_source）
     moved: list[Path] = []
     try:
-        shutil.move(str(final), str(target))
-        moved.append(target)
+        _install_file(final, target, moved)
+        if existing is not None:
+            # Repair the media without replacing user tags, subtitles, or dependent IDs.
+            existing.video_path = rel(target)
+            existing.file_size = target.stat().st_size
+            existing.duration = float(fmt.get("duration") or existing.duration)
+            existing.width = int(v.get("width") or existing.width)
+            existing.height = int(v.get("height") or existing.height)
+            existing.fps = parse_fps(v.get("avg_frame_rate")) or existing.fps
+            existing.vcodec = str(v.get("codec_name") or existing.vcodec)
+            existing.acodec = str(a.get("codec_name") or existing.acodec)
+            session.commit()
+            log.info("Repaired missing media for video #%d", existing.id)
+            return existing, True
 
         thumbnail_rel = ""
-        if raw.thumbnail_path and raw.thumbnail_path.exists():
-            ext = raw.thumbnail_path.suffix.lower() or ".jpg"
+        if ext:
             t_target = target.with_name(f"{target.stem}{ext}")
-            shutil.move(str(raw.thumbnail_path), str(t_target))
-            moved.append(t_target)
+            _install_file(thumbnail, t_target, moved)
             thumbnail_rel = rel(t_target)
 
         video = Video(
@@ -319,18 +387,11 @@ def ingest(
         session.add(video)
         session.flush()
 
-        for srt in raw.subtitle_files:
-            if not srt.exists():
-                continue
-            lang = _lang_of(srt)
-            auto = _is_auto(lang, info)
+        for (lang, auto), srt in subtitles.items():
             suffix = f"{lang}.auto" if auto else lang
             s_target = target.with_name(f"{target.stem}.{suffix}.srt")
-            if s_target.exists():
-                s_target.unlink()
             content = srt.read_text(encoding="utf-8-sig", errors="replace")
-            shutil.move(str(srt), str(s_target))
-            moved.append(s_target)
+            _install_file(srt, s_target, moved)
             session.add(Subtitle(
                 video_id=video.id, lang=lang, auto_generated=auto,
                 format="srt", content=content, file_path=rel(s_target),
@@ -355,8 +416,11 @@ def ingest(
         except OSError:
             pass
         # 并发下载同视频时唯一约束冲突：此时库中已有同 ID 条目，按"已存在"收敛
-        winner = session.query(Video).filter(same_video).first()
-        if winner is not None:
+        winner = session.query(Video).filter(
+            Video.platform == platform,
+            Video.source_id.in_(equivalent_source_ids(platform, source_id)),
+        ).first()
+        if existing is None and winner is not None and media_available(settings, winner):
             log.info("入库提交失败但库中已有 [%s] %s，关联现有条目", platform, source_id)
             return winner, False
         raise

@@ -134,7 +134,7 @@ class TestDispatch:
             assert q.cancel(2) is True
             with q._lock:
                 assert list(q._pending) == [(1, "bilibili")]  # 只移除被取消的
-                assert q.cancel_flags[2].is_set()
+                assert 2 not in q.cancel_flags
             assert q._dispatch_one() is True   # 取 #1
             assert q._dispatch_one() is False  # #2 已被取消出队
         finally:

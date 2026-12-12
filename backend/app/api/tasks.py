@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import logging
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ..config import get_settings
-from ..db import get_sessionmaker
+from ..db import get_sessionmaker, lifecycle_lock
 from ..downloader.engine import dedup_key, detect_platform, task_creation, task_snapshot
 from ..downloader.options import DownloadOptions
 from ..downloader.urlnorm import normalize_inputs
@@ -53,15 +54,20 @@ def create_tasks(req: CreateTasksReq, request: Request):
                 session.add(t)
                 tasks.append(t)
             session.commit()
-        for t in tasks:
-            queue.submit(t.id, t.platform)
-        snapshots = [task_snapshot(t) for t in tasks]
+            snapshots = [task_snapshot(t) for t in tasks]
+            for t, snapshot in zip(tasks, snapshots, strict=True):
+                bus.publish("task", snapshot)
+                queue.submit(t.id, t.platform)
+            if tasks:
+                bus.mark_stats_dirty()
     log.info("创建 %d 个下载任务（跳过 %d 个已在队列）", len(snapshots), skipped)
     return {"tasks": snapshots, "skipped": skipped}
 
 
 @router.get("/api/tasks")
-def list_tasks(limit: int = 200, schedule_id: int = 0):
+def list_tasks(limit: int = 200, schedule_id: int = 0, page: int = 1, page_size: int | None = None):
+    if page < 1 or (page_size is not None and not 1 <= page_size <= 1000):
+        raise HTTPException(422, "Invalid page or page_size")
     if limit < 1 or limit > 1000:
         limit = 200
     sm = get_sessionmaker()
@@ -69,38 +75,51 @@ def list_tasks(limit: int = 200, schedule_id: int = 0):
         query = session.query(DownloadTask)
         if schedule_id:
             query = query.filter(DownloadTask.schedule_id == schedule_id)
+        limit = page_size or limit
         rows = (
             query.order_by(DownloadTask.id.desc())
+            .offset((page - 1) * limit)
             .limit(limit)
             .all()
         )
-        return {"tasks": [task_snapshot(t) for t in rows]}
+        return {
+            "tasks": [task_snapshot(t) for t in rows],
+            "total": query.count(), "page": page, "page_size": limit,
+            "active_count": query.filter(DownloadTask.status.in_(("pending", "running"))).count(),
+        }
 
 
 @router.delete("/api/tasks/{task_id}")
-def cancel_task(task_id: int, request: Request):
+def cancel_task(task_id: int, request: Request, intent: Literal["cancel", "delete"] = "cancel"):
     queue = request.app.state.queue
     sm = get_sessionmaker()
-    with sm() as session:
+    with lifecycle_lock, sm() as session:
         t = session.get(DownloadTask, task_id)
         if t is None:
             raise HTTPException(status_code=404, detail="任务不存在")
         if t.status in ("pending", "running"):
+            if intent != "cancel":
+                raise HTTPException(409, "Cancel the active download before deleting it.")
             queue.cancel(task_id)
             if t.status == "pending":
                 t.status = "canceled"
                 session.commit()
                 bus.publish("task", task_snapshot(t))
+                bus.mark_stats_dirty()
             return {"canceled": True}
+        if intent != "delete" or queue.in_flight(task_id):
+            raise HTTPException(409, "Download has ended. Refresh before deleting the record.")
         session.delete(t)
         session.commit()
+        bus.publish("task", {"id": task_id, "deleted": True})
+        bus.mark_stats_dirty()
         return {"deleted": True}
 
 
 @router.post("/api/tasks/{task_id}/retry")
 def retry_task(task_id: int, request: Request):
     sm = get_sessionmaker()
-    with sm() as session:
+    with lifecycle_lock, sm() as session:
         old = session.get(DownloadTask, task_id)
         if old is None:
             raise HTTPException(status_code=404, detail="任务不存在")
@@ -113,5 +132,7 @@ def retry_task(task_id: int, request: Request):
                              options=old.options, schedule_id=old.schedule_id)
             session.add(t)
             session.commit()
-    request.app.state.queue.submit(t.id, t.platform)
+            bus.publish("task", task_snapshot(t))
+            bus.mark_stats_dirty()
+            request.app.state.queue.submit(t.id, t.platform)
     return {"task": task_snapshot(t)}

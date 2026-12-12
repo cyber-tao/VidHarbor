@@ -271,6 +271,16 @@ class TestFmtPublished:
 
 
 class TestYoutubeInnertube:
+    def test_scheduled_items_require_known_dates_inside_period(self):
+        import time
+        from app.charts.youtube import within_period
+
+        assert within_period("2小时前", {}, "day")
+        assert not within_period("20天前", {}, "day")
+        assert not within_period("", {}, "day")
+        assert not within_period("", {"published_ts": time.time() - 9 * 86400}, "week")
+        assert within_period("", {"published_ts": time.time() - 3600}, "day")
+
     def test_text_to_days(self):
         from app.charts.youtube import _text_to_days
 
@@ -821,3 +831,35 @@ class TestDouyinSearch:
         with pytest.raises(ChartError) as exc:
             p.search_videos("猫咪")
         assert "拦截" in exc.value.message and "cookies" in exc.value.message
+
+
+def test_cold_cache_concurrent_refresh_converges(monkeypatch):
+    from app.api import charts
+    from app.charts.base import TrendingItem
+    from app.db import get_sessionmaker
+    from app.models import ChartCache
+
+    class Provider:
+        calls = 0
+
+        def categories(self):
+            return []
+
+        def normalize(self, category, period):
+            return category, period
+
+        def fetch(self, category, period):
+            self.calls += 1
+            if self.calls == 1:
+                charts.get_charts("youtube", category, period)
+            return [TrendingItem(published="20天前")]
+
+    provider = Provider()
+    monkeypatch.setattr(charts, "provider_for", lambda _: provider)
+    response = charts.get_charts("youtube", "cold-cache", "day")
+    assert response["degraded"] and provider.calls == 2
+    with get_sessionmaker()() as session:
+        rows = session.query(ChartCache).filter_by(category="cold-cache")
+        assert rows.count() == 1
+        rows.delete()
+        session.commit()

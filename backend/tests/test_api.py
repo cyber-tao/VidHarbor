@@ -42,6 +42,19 @@ class TestReadOnly:
 
 
 class TestTaskValidation:
+    def test_cancel_cannot_turn_into_deletion(self, client, monkeypatch):
+        monkeypatch.setattr(client.app.state.queue, "submit", lambda *a: None)
+        task = client.post("/api/tasks", json={"urls": ["https://example.org/intent"]}).json()["tasks"][0]
+        url = f"/api/tasks/{task['id']}"
+        assert client.delete(url + "?intent=delete").status_code == 409
+        assert client.delete(url).json() == {"canceled": True}
+        assert client.delete(url + "?intent=cancel").status_code == 409
+        assert client.delete(url).status_code == 409
+        page = client.get("/api/tasks?page_size=1").json()
+        assert page["tasks"][0]["id"] == task["id"] and page["total"] >= 1
+        assert page["active_count"] == client.get("/api/stats").json()["active_counts"]["downloads"]
+        assert client.delete(url + "?intent=delete").json() == {"deleted": True}
+
     def test_empty_urls_rejected(self, client):
         assert client.post("/api/tasks", json={"urls": []}).status_code == 400
 
@@ -209,6 +222,29 @@ class TestSchedulesAPI:
             {"platform": "youtube", "category": "custom:music", "period": "month", "limit": 3},
         ],
     }
+
+    def test_schedule_does_not_inherit_history(self, client):
+        from app import scheduler
+        from app.db import get_sessionmaker
+        from app.models import DownloadTask
+
+        payload = dict(self.PAYLOAD, enabled=False)
+        first = client.post("/api/schedules", json=payload).json()["schedule"]["id"]
+        with get_sessionmaker()() as session:
+            task = DownloadTask(schedule_id=first, status="failed", url="example")
+            session.add(task)
+            session.commit()
+        assert scheduler.claim_run(first)
+        try:
+            assert client.delete(f"/api/schedules/{first}").status_code == 409
+        finally:
+            scheduler.release_run(first)
+        assert client.delete(f"/api/schedules/{first}").status_code == 200
+        second = client.post("/api/schedules", json=payload).json()["schedule"]["id"]
+        assert second != first
+        assert client.get(f"/api/tasks?schedule_id={second}").json()["total"] == 0
+        assert client.delete(f"/api/tasks/{task.id}?intent=delete").status_code == 200
+        assert client.delete(f"/api/schedules/{second}").status_code == 200
 
     def test_crud(self, client):
         r = client.post("/api/schedules", json=self.PAYLOAD)
@@ -639,7 +675,7 @@ class TestScheduleConcurrency:
 class TestScheduleDedup:
     """定时任务两轮连跑：上一轮还在队列中的 URL 第二轮跳过，不重复下载。"""
 
-    def test_run_skips_video_stored_under_equivalent_id(self, client, monkeypatch):
+    def test_run_skips_video_stored_under_equivalent_id(self, client, monkeypatch, library_file):
         """榜单给的是不带 p 的链接，库里存的是 yt-dlp 给的 BVxxx_p1：应计为跳过而不是再下一遍。"""
         import json as _json
 
@@ -663,7 +699,7 @@ class TestScheduleDedup:
         monkeypatch.setattr(client.app.state.queue, "submit", lambda *a, **k: None)
         sm = get_sessionmaker()
         with sm() as s:
-            video = Video(platform="bilibili", source_id="BV1EQSCHED01_p1")
+            video = Video(platform="bilibili", source_id="BV1EQSCHED01_p1", video_path=library_file)
             row = Schedule(name="等价 id", mode="daily", selections=_json.dumps(
                 [{"platform": "bilibili", "category": "hot", "period": "", "limit": 5}]))
             s.add_all([video, row])

@@ -6,12 +6,13 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 
 from ..charts import provider_for
 from ..config import PLATFORMS
-from ..db import get_sessionmaker
+from ..db import get_sessionmaker, lifecycle_lock
 from ..downloader.options import DownloadOptions
-from ..models import Schedule
+from ..models import DownloadTask, Schedule
 from ..scheduler import (
     claim_run,
     register,
@@ -113,8 +114,12 @@ def list_schedules(request: Request):
 def create_schedule(req: ScheduleIn, request: Request):
     _validate(req)
     sm = get_sessionmaker()
-    with sm() as session:
-        row = Schedule(enabled=True)
+    with lifecycle_lock, sm() as session:
+        # Older SQLite schemas reuse the largest deleted rowid. Retained download
+        # history must never become part of a newly created schedule.
+        latest = max(session.query(func.max(Schedule.id)).scalar() or 0,
+                     session.query(func.max(DownloadTask.schedule_id)).scalar() or 0)
+        row = Schedule(id=latest + 1, enabled=True)
         _apply(row, req)
         session.add(row)
         session.commit()
@@ -128,7 +133,7 @@ def create_schedule(req: ScheduleIn, request: Request):
 def update_schedule(schedule_id: int, req: ScheduleIn, request: Request):
     _validate(req)
     sm = get_sessionmaker()
-    with sm() as session:
+    with lifecycle_lock, sm() as session:
         row = session.get(Schedule, schedule_id)
         if row is None:
             raise HTTPException(status_code=404, detail="定时任务不存在")
@@ -143,24 +148,29 @@ def update_schedule(schedule_id: int, req: ScheduleIn, request: Request):
 @router.delete("/api/schedules/{schedule_id}")
 def delete_schedule(schedule_id: int, request: Request):
     sm = get_sessionmaker()
-    with sm() as session:
+    with lifecycle_lock, sm() as session:
         row = session.get(Schedule, schedule_id)
         if row is None:
             raise HTTPException(status_code=404, detail="定时任务不存在")
-        session.delete(row)
-        session.commit()
-    scheduler = getattr(request.app.state, "scheduler", None)
-    if scheduler is not None:
-        job = scheduler.get_job(f"schedule-{schedule_id}")
-        if job is not None:
-            job.remove()
+        if not claim_run(schedule_id):
+            raise HTTPException(409, "Schedule is running. Wait for the current run before deleting it.")
+        try:
+            session.delete(row)
+            session.commit()
+            scheduler = getattr(request.app.state, "scheduler", None)
+            if scheduler is not None:
+                job = scheduler.get_job(f"schedule-{schedule_id}")
+                if job is not None:
+                    job.remove()
+        finally:
+            release_run(schedule_id)
     return {"deleted": True}
 
 
 @router.post("/api/schedules/{schedule_id}/toggle")
 def toggle_schedule(schedule_id: int, request: Request):
     sm = get_sessionmaker()
-    with sm() as session:
+    with lifecycle_lock, sm() as session:
         row = session.get(Schedule, schedule_id)
         if row is None:
             raise HTTPException(status_code=404, detail="定时任务不存在")
@@ -178,13 +188,13 @@ async def run_schedule_now(schedule_id: int, request: Request):
     import asyncio
 
     sm = get_sessionmaker()
-    with sm() as session:
+    with lifecycle_lock, sm() as session:
         row = session.get(Schedule, schedule_id)
         if row is None:
             raise HTTPException(status_code=404, detail="定时任务不存在")
         name = row.name
-    if not claim_run(schedule_id):
-        raise HTTPException(status_code=409, detail=f"「{name}」正在运行中，请等本轮结束后再试")
+        if not claim_run(schedule_id):
+            raise HTTPException(status_code=409, detail=f"「{name}」正在运行中，请等本轮结束后再试")
     queue = request.app.state.queue
 
     def _run() -> dict:

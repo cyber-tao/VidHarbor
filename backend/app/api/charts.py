@@ -6,9 +6,11 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException
+from sqlalchemy.dialects.sqlite import insert
 
 from ..charts import provider_for
 from ..charts.base import ChartError
+from ..charts.youtube import within_period
 from ..config import PLATFORM_NAMES, PLATFORMS
 from ..db import get_sessionmaker
 from ..models import ChartCache, iso_utc, utcnow
@@ -41,6 +43,12 @@ def get_charts(platform: str, category: str = "", period: str = "", refresh: boo
         return {"platform": platform, "categories": categories}
     category, period = provider.normalize(category, period)
 
+    def period_note(items):
+        if platform == "youtube" and any(not within_period(i.get("published", ""), i.get("extra", {}), period)
+                                         for i in items):
+            return "部分视频超出所选周期或发布时间未知，定时抓取会跳过这些视频。"
+        return ""
+
     sm = get_sessionmaker()
     with sm() as session:
         cached = (
@@ -55,31 +63,32 @@ def get_charts(platform: str, category: str = "", period: str = "", refresh: boo
             and cached.payload
         )
         if fresh and not refresh:
+            items = json.loads(cached.payload)
+            note = period_note(items)
             return {
                 "platform": platform, "category": category, "period": period,
                 "categories": categories,
                 "fetched_at": iso_utc(cached.fetched_at),
-                "cached": True, "degraded": False, "message": "",
-                "items": json.loads(cached.payload),
+                "cached": True, "degraded": bool(note), "message": note, "items": items,
             }
 
         try:
             items = [i.to_dict() for i in provider.fetch(category, period)]
             payload = json.dumps(items, ensure_ascii=False)
             now = utcnow()
-            if cached is not None:
-                cached.payload = payload
-                cached.fetched_at = now
-            else:
-                session.add(ChartCache(platform=platform, category=category, period=period,
-                                       payload=payload, fetched_at=now))
+            note = period_note(items)
+            session.execute(insert(ChartCache).values(
+                platform=platform, category=category, period=period, payload=payload, fetched_at=now,
+            ).on_conflict_do_update(
+                index_elements=["platform", "category", "period"], set_={"payload": payload, "fetched_at": now},
+            ))
             session.commit()
             log.info("榜单刷新: %s/%s/%s (%d 条)", platform, category, period, len(items))
             return {
                 "platform": platform, "category": category, "period": period,
                 "categories": categories,
                 "fetched_at": iso_utc(now), "cached": False,
-                "degraded": False, "message": "", "items": items,
+                "degraded": bool(note), "message": note, "items": items,
             }
         except ChartError as e:
             log.warning("榜单 %s/%s/%s 获取失败: %s", platform, category, period, e.message)

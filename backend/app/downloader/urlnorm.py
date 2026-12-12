@@ -27,11 +27,6 @@ _SHORT_HOSTS: tuple[tuple[str, str], ...] = (
     ("m.tiktok.com/v/", "tiktok"),
 )
 
-_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
-
 # 某些短链（尤其 vm.tiktok.com）用浏览器 UA 会返回 200 落地页而非 302，
 # 爬虫 UA 才给出纯重定向
 _EXPAND_HEADERS = {"User-Agent": "facebookexternalhit/1.1"}

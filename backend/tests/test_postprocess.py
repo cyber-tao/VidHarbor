@@ -104,7 +104,7 @@ class TestArchivedMetadata:
 class TestIngestRecovery:
     """入库提交失败（并发撞唯一约束）：回收已移动文件，关联抢先入库的条目。"""
 
-    def test_conflict_rolls_back_files_and_links_existing(self, monkeypatch, tmp_path):
+    def test_conflict_rolls_back_files_and_links_existing(self, monkeypatch, tmp_path, library_file):
         from app.config import get_settings
         from app.db import get_sessionmaker
         from app.downloader import postprocess as pp
@@ -120,7 +120,7 @@ class TestIngestRecovery:
             f = out_dir / "final.mp4"
             f.write_bytes(b"x" * 8)
             with sm() as s:
-                s.add(Video(platform="bilibili", source_id="sid-dup"))
+                s.add(Video(platform="bilibili", source_id="sid-dup", video_path=library_file))
                 s.commit()
             return f, "remux"
 
@@ -138,7 +138,7 @@ class TestIngestRecovery:
         # 不留孤儿文件：库目录中的产物已被回收
         assert not (settings.videos_dir / "bilibili" / "UP").exists()
 
-    def test_single_part_p1_id_links_existing_entry(self, monkeypatch, tmp_path):
+    def test_single_part_p1_id_links_existing_entry(self, monkeypatch, tmp_path, library_file):
         """同一单 P 视频先以 BVxxx 入库，再经 ?p=1 链接下载得到 BVxxx_p1：关联已有条目，不重复入库。"""
         from app.config import get_settings
         from app.db import get_sessionmaker
@@ -152,7 +152,7 @@ class TestIngestRecovery:
         monkeypatch.setattr(pp, "ensure_mp4", must_not_postprocess)
         sm = get_sessionmaker()
         with sm() as s:
-            existing = Video(platform="bilibili", source_id="BV1EQUIV0001")
+            existing = Video(platform="bilibili", source_id="BV1EQUIV0001", video_path=library_file)
             s.add(existing)
             s.commit()
             vid = existing.id
@@ -167,3 +167,58 @@ class TestIngestRecovery:
             with sm() as s:
                 s.delete(s.get(Video, vid))
                 s.commit()
+
+
+def test_ingest_reserves_entire_bundle_and_repairs_missing_media(tmp_path, monkeypatch):
+    from app.config import Settings
+    from app.db import get_sessionmaker
+    from app.downloader import postprocess as pp
+    from app.downloader.ytdlp import RawDownload
+    from app.models import DownloadTask, Video
+
+    settings = Settings(library={"root": str(tmp_path), "name_template": "{title}"})
+    monkeypatch.setattr(pp, "ensure_mp4", lambda source, *args, **kw: (source, "remux"))
+    monkeypatch.setattr(pp, "run_ffprobe", lambda _: {})
+    task = DownloadTask(url="example", platform="youtube")
+
+    def run(session, name, value):
+        source = tmp_path / f"{name}-{value}.mp4"
+        source.write_bytes(value.encode())
+        sub = source.with_suffix(".en.srt")
+        sub.write_text(value, encoding="utf8")
+        raw = RawDownload(ok=True, media_path=source, temp_dir=tmp_path, subtitle_files=[sub],
+                          info={"id": name, "title": "Shared", "uploader": "UP", "tags": [name]})
+        return pp.ingest(raw, task, session, settings)[0]
+
+    with get_sessionmaker()() as session:
+        first = run(session, "first", "original")
+        first_path = tmp_path / first.video_path
+        second = run(session, "second", "other")
+        assert first.video_path != second.video_path
+        assert first_path.read_bytes() == b"original"
+        assert (tmp_path / second.video_path).read_bytes() == b"other"
+        first_path.unlink()
+        sid = first.subtitles[0].id
+        repaired = run(session, "first", "recovered")
+        assert repaired.id == first.id
+        assert (tmp_path / repaired.video_path).read_bytes() == b"recovered"
+        assert (repaired.subtitles[0].id, repaired.subtitles[0].content) == (sid, "original")
+        assert repaired.tags[0].name == "first"
+        assert session.query(Video).filter_by(video_path=repaired.video_path).count() == 1
+        session.delete(first)
+        session.delete(second)
+        session.commit()
+
+
+def test_rollback_does_not_own_an_existing_file(tmp_path):
+    import pytest
+    from app.downloader.postprocess import _install_file
+
+    source = tmp_path / "new"
+    target = tmp_path / "existing"
+    source.write_bytes(b"new")
+    target.write_bytes(b"winner")
+    owned = []
+    with pytest.raises(FileExistsError):
+        _install_file(source, target, owned)
+    assert owned == [] and target.read_bytes() == b"winner"

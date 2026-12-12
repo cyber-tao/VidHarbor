@@ -13,10 +13,12 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from .charts import provider_for
-from .config import local_timezone
-from .db import get_sessionmaker
-from .downloader.engine import TaskQueue, dedup_key, detect_platform, task_creation
+from .charts.youtube import within_period
+from .config import get_settings, local_timezone
+from .db import get_sessionmaker, lifecycle_lock
+from .downloader.engine import TaskQueue, dedup_key, detect_platform, task_creation, task_snapshot
 from .downloader.options import source_id_candidates
+from .downloader.postprocess import media_available
 from .events import bus
 from .models import DownloadTask, Schedule, Video, iso_utc, utcnow
 
@@ -106,7 +108,7 @@ def register(scheduler: AsyncIOScheduler, row: Schedule, queue: TaskQueue) -> No
             job.remove()
         return
     scheduler.add_job(
-        run_schedule, trigger=make_trigger(row), args=[row.id, queue],
+        run_schedule, trigger=make_trigger(row), args=[row.id, queue, row.created_at],
         id=job_id, replace_existing=True, max_instances=1, coalesce=True,
         misfire_grace_time=3600,
     )
@@ -148,12 +150,17 @@ def release_run(schedule_id: int) -> None:
         _active_runs.discard(schedule_id)
 
 
-def run_schedule(schedule_id: int, queue: TaskQueue) -> dict:
+def run_schedule(schedule_id: int, queue: TaskQueue, created_at=None) -> dict:
     """APScheduler 触发入口：上一轮（含手动立即运行）尚未结束时跳过本次。"""
     if not claim_run(schedule_id):
         log.warning("定时任务 #%d 上一轮仍在运行，跳过本次触发", schedule_id)
         return {"created": 0, "skipped": 0, "failed": 0, "error": "上一轮仍在运行"}
     try:
+        if created_at is not None:
+            with get_sessionmaker()() as session:
+                row = session.get(Schedule, schedule_id)
+                if row is None or row.created_at != created_at or not row.enabled:
+                    return {"created": 0, "skipped": 0, "failed": 0, "error": "Schedule was removed or disabled."}
         return run_claimed_schedule(schedule_id, queue)
     finally:
         release_run(schedule_id)
@@ -175,9 +182,9 @@ def _enqueue_items(session, row: Schedule, items, limit: int,
             key = dedup_key(platform, url)
             candidates = source_id_candidates(platform, url) or (
                 [str(item.source_id)] if item.source_id else [])
-            in_library = bool(candidates) and session.query(Video.id).filter(
-                Video.platform == platform, Video.source_id.in_(candidates)).first() is not None
-            if key in active or in_library:
+            existing = session.query(Video).filter(
+                Video.platform == platform, Video.source_id.in_(candidates)).first() if candidates else None
+            if key in active or (existing is not None and media_available(get_settings(), existing)):
                 skipped += 1
                 continue
             active.add(key)
@@ -224,6 +231,8 @@ def run_claimed_schedule(schedule_id: int, queue: TaskQueue) -> dict:
                 else:
                     try:
                         items = provider.fetch(category, period)
+                        if platform == "youtube":
+                            items = [item for item in items if within_period(item.published, item.extra, period)]
                     except Exception as e:  # noqa: BLE001
                         error = str(getattr(e, "message", e))[:200]
             if error:
@@ -234,9 +243,21 @@ def run_claimed_schedule(schedule_id: int, queue: TaskQueue) -> dict:
                                       "error": error})
                 continue
             # 抓榜单是网络 I/O，放在建任务锁之外；入队去重在锁内重新判定
-            tasks, skipped = _enqueue_items(session, row, items, limit, opts_json)
-            for task in tasks:
-                queue.submit(task.id, task.platform)
+            try:
+                with lifecycle_lock:
+                    tasks, skipped = _enqueue_items(session, row, items, limit, opts_json)
+                    for task in tasks:
+                        bus.publish("task", task_snapshot(task))
+                        queue.submit(task.id, task.platform)
+                    if tasks:
+                        bus.mark_stats_dirty()
+            except (OSError, ValueError, RuntimeError) as exc:
+                session.rollback()
+                total_failed += 1
+                errors.append(str(exc)[:200])
+                per_selection.append({"platform": platform, "category": category, "period": period,
+                                      "created": 0, "skipped": 0, "error": str(exc)[:200]})
+                continue
             created = len(tasks)
             total_created += created
             total_skipped += skipped
