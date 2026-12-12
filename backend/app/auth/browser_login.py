@@ -82,18 +82,6 @@ def has_profile(settings: Settings, platform: str) -> bool:
     return profile_meta_path(settings, platform).is_file()
 
 
-def profile_info(settings: Settings, platform: str) -> dict[str, Any]:
-    meta_path = profile_meta_path(settings, platform)
-    if not meta_path.is_file():
-        return {"saved": False, "updated_at": ""}
-    try:
-        raw = json.loads(meta_path.read_text(encoding="utf-8"))
-        updated_at = str(raw.get("updated_at") or "")
-    except (OSError, ValueError):
-        updated_at = ""
-    return {"saved": True, "updated_at": updated_at}
-
-
 def _write_profile_meta(settings: Settings, platform: str) -> str:
     pdir = profile_dir(settings, platform)
     pdir.mkdir(parents=True, exist_ok=True)

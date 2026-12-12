@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from app import config
 from app.db import get_sessionmaker
-from app.localization.worker import _artifact_readers, artifact_dir
+from app.localization.worker import _artifact_readers
 from app.models import LocalizationBatch, LocalizationTask, Subtitle, UploadTask, Video
 from app.uploader.base import PreparedMedia, UploadError, UploadResult
 

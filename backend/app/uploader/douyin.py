@@ -5,7 +5,7 @@ import re
 import time
 from typing import Any
 
-from .base import PlatformCapabilities, PlatformUploader, UploadCancelled, UploadContext, UploadError, UploadResult
+from .base import PlatformCapabilities, PlatformUploader, UploadContext, UploadError, UploadResult
 from .browser import BrowserSession, assert_no_auth_or_captcha, capture_step, check_cancel_and_sleep, wait_first_visible
 from .catalogs import get_capabilities
 from .scheduling import set_native_schedule, validate_publication, verify_schedule_receipt
