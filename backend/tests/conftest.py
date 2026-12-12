@@ -7,31 +7,49 @@ data/vidharbor.db 与 library/。这里把 config.PROJECT_ROOT 与用户主目�
 """
 from __future__ import annotations
 
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import pytest
 
 
+def pytest_configure(config):
+    # Some tests import API modules during collection, before any fixture runs.
+    patch = pytest.MonkeyPatch()
+    tmp = TemporaryDirectory(prefix="vidharbor-test-")
+    config.add_cleanup(tmp.cleanup)
+    config.add_cleanup(patch.undo)
+    for key in list(os.environ):
+        if key.upper().startswith("VIDHARBOR_"):
+            patch.delenv(key)
+    root = Path(tmp.name).resolve()
+    patch.setattr(Path, "home", classmethod(lambda cls: root / "home"))
+    from app import config as settings
+
+    patch.setattr(settings, "PROJECT_ROOT", root)
+    settings.invalidate_settings_cache()
+    from app.downloader import engine
+
+    patch.setattr(engine, "evil0ctal_health", lambda _: False)
+
+
 @pytest.fixture(autouse=True, scope="session")
-def _isolated_project_root(tmp_path_factory):
+def _isolated_project_root():
     from app import config, db
 
-    saved = (config.PROJECT_ROOT, db._engine, db.SessionLocal, config.Path.home)
-    # ~/.vidharbor/config.toml 是文档支持的可选配置位置，必须一并隔离
-    fake_home = tmp_path_factory.mktemp("vidharbor-home")
-    config.Path.home = classmethod(lambda cls: fake_home)
-
-    root = tmp_path_factory.mktemp("vidharbor-root")
-    (root / "data").mkdir()
-    config.PROJECT_ROOT = root
-    config.invalidate_settings_cache()
-    # 引擎可能已在收集阶段按真实路径创建：必须丢弃后重建，并预先建表，
-    # 让直接操作数据库的测试不依赖某个 TestClient 先跑过 lifespan
-    db._engine = None
-    db.SessionLocal = None
+    root = config.PROJECT_ROOT
+    settings = config.get_settings()
+    for path in (settings.db_path, settings.library_root, settings.tmp_dir, settings.cookies_dir,
+                 settings.browser_profiles_dir, settings.uploads_dir):
+        assert path.resolve().is_relative_to(root), f"Unexpected test path: {path}"
     db.init_db()
 
     yield root
 
-    config.PROJECT_ROOT, db._engine, db.SessionLocal, config.Path.home = saved
+    if db._engine is not None:
+        db._engine.dispose()
+    db._engine = db.SessionLocal = None
     config.invalidate_settings_cache()
     config._resolve_db_filename.cache_clear()
 
