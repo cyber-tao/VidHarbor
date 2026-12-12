@@ -253,6 +253,20 @@ def media_available(settings: Settings, video: Video) -> bool:
     return size > 0
 
 
+def files_referenced_elsewhere(session, relative: set[str], video_id: int | None) -> bool:
+    """Even a missing file's name belongs to its database record until released."""
+    from sqlalchemy import or_
+
+    if not relative:
+        return False
+    others = session.query(Video.id).filter(Video.id != video_id)
+    subtitles = session.query(Subtitle.id).filter(Subtitle.video_id != video_id)
+    return (
+        others.filter(or_(Video.video_path.in_(relative), Video.thumbnail_path.in_(relative))).first() is not None
+        or subtitles.filter(Subtitle.file_path.in_(relative)).first() is not None
+    )
+
+
 def _install_file(source: Path, target: Path, owned: list[Path]) -> None:
     # Staging and the library normally share a filesystem. Both paths below
     # create exclusively, so failed imports can only roll back their own files.
@@ -328,14 +342,19 @@ def _commit_media(raw, task, session, settings, platform, source_id, final, acti
     suffixes = [".mp4", *(f".{lang}{'.auto' if auto else ''}.srt" for lang, auto in subtitles)]
     if ext and existing is None:
         suffixes.append(ext)
-    target = target_dir / f"{filename}.mp4"
-    n = 2
-    while any(target.with_name(target.stem + suffix).exists() for suffix in suffixes):
-        target = target_dir / f"{filename} ({n}).mp4"
-        n += 1
-
     def rel(p: Path) -> str:
         return p.resolve().relative_to(settings.library_root.resolve()).as_posix()
+
+    target = target_dir / f"{filename}.mp4"
+    n = 2
+    while True:
+        bundle = [target.with_name(target.stem + suffix) for suffix in suffixes]
+        if not any(p.exists() or p.is_symlink() for p in bundle) and not files_referenced_elsewhere(
+            session, {rel(p) for p in bundle}, existing.id if existing else None
+        ):
+            break
+        target = target_dir / f"{filename} ({n}).mp4"
+        n += 1
 
     # 文件先移入库目录、事务后提交：提交失败必须回收已移动文件，
     # 否则留下无 DB 记录的孤儿文件（如并发下载撞 uq_video_platform_source）

@@ -29,6 +29,10 @@ def test_backup_migrates_wal_only_at_startup(tmp_path, monkeypatch):
         writer.commit()
         db._prepare_database(data)
         assert config._load_overrides()["download"]["max_height"] == 720
+        target.unlink()
+        with pytest.raises(RuntimeError, match="Migrated"):
+            db._prepare_database(data)
+        assert not target.exists()
 
 
 def test_failed_database_publication_never_leaves_an_empty_db(tmp_path, monkeypatch):

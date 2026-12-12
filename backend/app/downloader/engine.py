@@ -74,7 +74,8 @@ def task_snapshot(t: DownloadTask) -> dict:
         "stage": t.stage, "progress": round(t.progress or 0, 4), "speed": t.speed,
         "eta": t.eta, "engine": t.engine, "error": t.error, "video_id": t.video_id,
         "options": opts, "schedule_id": t.schedule_id,
-        "created_at": iso_utc(t.created_at), "updated_at": iso_utc(t.updated_at),
+        "created_at": iso_utc(t.created_at, timespec="microseconds"),
+        "updated_at": iso_utc(t.updated_at, timespec="microseconds"),
     }
 
 
@@ -342,14 +343,22 @@ class TaskQueue:
             bus.publish("task", task_snapshot(task))
 
             video, created = ingest(raw, task, session, settings, eff=eff, cancel=cancel)
-            task.status = "completed"
-            task.stage = "done"
-            task.progress = 1.0
-            task.video_id = video.id
-            if not created:
-                task.error = "已在库中，已关联现有条目"
-            session.commit()
-            bus.publish("task", task_snapshot(task))
+            with lifecycle_lock:
+                # The media can be deleted between ingest and task publication.
+                # SQLite may already have reused that video ID for a new row.
+                current = session.query(Video.id).filter_by(
+                    id=video.id, platform=video.platform, source_id=video.source_id, created_at=video.created_at,
+                ).first()
+                if current is None:
+                    raise RuntimeError("Imported media was removed before the download could be linked.")
+                task.status = "completed"
+                task.stage = "done"
+                task.progress = 1.0
+                task.video_id = video.id
+                if not created:
+                    task.error = "已在库中，已关联现有条目"
+                session.commit()
+                bus.publish("task", task_snapshot(task))
             log.info("任务 #%d 完成: %s", task_id, video.title[:60])
         except DownloadCancelled:
             if self._stopped.is_set():

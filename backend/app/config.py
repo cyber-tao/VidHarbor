@@ -310,7 +310,7 @@ def _load_overrides() -> dict:
     """直连 SQLite 读取 Web 设置页保存的覆盖值（表可能尚未创建，异常时忽略）。"""
     data = PROJECT_ROOT / "data"
     db = data / DB_FILENAME
-    if not db.exists():
+    if not db.exists() and not (data / f"{LEGACY_DB_FILENAME}.migrated").exists():
         db = data / LEGACY_DB_FILENAME
     if not db.exists():
         return {}

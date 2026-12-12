@@ -22,6 +22,9 @@ lifecycle_lock = RLock()
 def _prepare_database(data_dir: Path) -> None:
     """Take a consistent SQLite snapshot, including committed WAL transactions."""
     source, target = data_dir / LEGACY_DB_FILENAME, data_dir / DB_FILENAME
+    migrated = data_dir / f"{LEGACY_DB_FILENAME}.migrated"
+    if migrated.exists() and not target.exists():
+        raise RuntimeError("Migrated vidharbor.db is missing. Restore the current backup before startup.")
     for path in (source, target):
         if not path.exists() and any(Path(f"{path}{s}").exists() for s in ("-wal", "-journal")):
             raise RuntimeError(f"Orphaned SQLite journal for {path.name}. Check the database before startup.")
@@ -48,6 +51,7 @@ def _prepare_database(data_dir: Path) -> None:
                 raise RuntimeError("Legacy database copy failed its integrity check.")
         # Publish only a complete file and never replace a concurrent initializer's copy.
         target.hardlink_to(snapshot)
+        migrated.touch()
 
 
 def get_engine() -> Engine:

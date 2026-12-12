@@ -13,7 +13,7 @@ from ..downloader.engine import dedup_key, detect_platform, task_creation, task_
 from ..downloader.options import DownloadOptions
 from ..downloader.urlnorm import normalize_inputs
 from ..events import bus
-from ..models import DownloadTask
+from ..models import DownloadTask, iso_utc
 
 log = logging.getLogger("vidharbor.api.tasks")
 router = APIRouter()
@@ -90,13 +90,19 @@ def list_tasks(limit: int = 200, schedule_id: int = 0, page: int = 1, page_size:
 
 
 @router.delete("/api/tasks/{task_id}")
-def cancel_task(task_id: int, request: Request, intent: Literal["cancel", "delete"] = "cancel"):
+def cancel_task(
+    task_id: int, request: Request, intent: Literal["cancel", "delete"] = "cancel",
+    expected_created_at: str | None = None,
+):
     queue = request.app.state.queue
     sm = get_sessionmaker()
     with lifecycle_lock, sm() as session:
         t = session.get(DownloadTask, task_id)
         if t is None:
             raise HTTPException(status_code=404, detail="任务不存在")
+        created_at = iso_utc(t.created_at, timespec="microseconds")
+        if expected_created_at is not None and expected_created_at != created_at:
+            raise HTTPException(409, "The selected task has changed. Refresh the list.")
         if t.status in ("pending", "running"):
             if intent != "cancel":
                 raise HTTPException(409, "Cancel the active download before deleting it.")
@@ -111,7 +117,7 @@ def cancel_task(task_id: int, request: Request, intent: Literal["cancel", "delet
             raise HTTPException(409, "Download has ended. Refresh before deleting the record.")
         session.delete(t)
         session.commit()
-        bus.publish("task", {"id": task_id, "deleted": True})
+        bus.publish("task", {"id": task_id, "deleted": True, "created_at": created_at})
         bus.mark_stats_dirty()
         return {"deleted": True}
 

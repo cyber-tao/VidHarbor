@@ -123,6 +123,30 @@ class TestAlreadyInLibrary:
 
 
 class TestDownloadOutcome:
+    def test_reused_video_id_cannot_link_to_a_different_import(self, run_task, monkeypatch):
+        from app.db import get_sessionmaker
+        from app.downloader import engine, postprocess
+        from app.models import Video
+
+        def replaced(raw, task, session, *args, **kwargs):
+            video = Video(platform="youtube", source_id="old-import")
+            session.add(video)
+            session.commit()
+            with get_sessionmaker()() as other:
+                other.delete(other.get(Video, video.id))
+                other.commit()
+                other.add(Video(id=video.id, platform="tiktok", source_id="different-import"))
+                other.commit()
+            return video, True
+
+        monkeypatch.setattr(postprocess, "ingest", replaced)
+        monkeypatch.setattr(engine, "ytdlp_download", lambda *a, **kw: _downloaded("old-import"))
+        task = run_task("https://example.org/race", "youtube")
+        assert task.status == "failed" and task.video_id is None
+        with get_sessionmaker()() as session:
+            session.query(Video).filter_by(source_id="different-import").delete()
+            session.commit()
+
     def test_success_ingests_and_cleans_temp(self, run_task, fake_ingest, monkeypatch):
         from app.downloader import engine
 

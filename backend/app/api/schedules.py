@@ -187,18 +187,24 @@ async def run_schedule_now(schedule_id: int, request: Request):
     """立即运行一次（后台线程执行，立即返回）；本轮或定时触发的一轮尚未结束时返回 409。"""
     import asyncio
 
-    sm = get_sessionmaker()
-    with lifecycle_lock, sm() as session:
-        row = session.get(Schedule, schedule_id)
-        if row is None:
-            raise HTTPException(status_code=404, detail="定时任务不存在")
-        name = row.name
-        if not claim_run(schedule_id):
-            raise HTTPException(status_code=409, detail=f"「{name}」正在运行中，请等本轮结束后再试")
+    def _lookup():
+        with lifecycle_lock, get_sessionmaker()() as session:
+            row = session.get(Schedule, schedule_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="定时任务不存在")
+            return row.name, row.created_at
+
+    name, created_at = await asyncio.to_thread(_lookup)
+    if not claim_run(schedule_id):
+        raise HTTPException(status_code=409, detail=f"「{name}」正在运行中，请等本轮结束后再试")
     queue = request.app.state.queue
 
     def _run() -> dict:
         try:
+            with get_sessionmaker()() as session:
+                row = session.get(Schedule, schedule_id)
+                if row is None or row.created_at != created_at:
+                    return {"error": "Schedule has changed."}
             return run_claimed_schedule(schedule_id, queue)
         finally:
             release_run(schedule_id)

@@ -193,11 +193,12 @@ def test_ingest_reserves_entire_bundle_and_repairs_missing_media(tmp_path, monke
     with get_sessionmaker()() as session:
         first = run(session, "first", "original")
         first_path = tmp_path / first.video_path
+        assert first_path.read_bytes() == b"original"
+        first_path.unlink()
         second = run(session, "second", "other")
         assert first.video_path != second.video_path
-        assert first_path.read_bytes() == b"original"
+        assert not first_path.exists()
         assert (tmp_path / second.video_path).read_bytes() == b"other"
-        first_path.unlink()
         sid = first.subtitles[0].id
         repaired = run(session, "first", "recovered")
         assert repaired.id == first.id
