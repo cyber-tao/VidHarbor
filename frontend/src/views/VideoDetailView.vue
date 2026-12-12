@@ -12,6 +12,9 @@ const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 const video = ref(null)
+const loadError = ref('')
+const cleanupError = ref('')
+const localizationError = ref('')
 const subContent = ref(null)
 const subTitle = ref('')
 const deleting = ref(false)
@@ -30,6 +33,7 @@ async function load() {
   const version = ++loadVersion
   const id = route.params.id
   video.value = null
+  loadError.value = cleanupError.value = localizationError.value = ''
   localizations.value = []
   removedTaskIds.clear()
   activeVersion.value = ''
@@ -43,7 +47,7 @@ async function load() {
     await nextTick()
     applySubtitles()
   } catch (e) {
-    if (version === loadVersion) message.error(e.message)
+    if (version === loadVersion) loadError.value = e.status === 404 ? t('common.removed') : e.message
   }
 }
 onMounted(() => {
@@ -86,12 +90,13 @@ async function refreshLocalizations() {
   try {
     const data = await api.localizations(id)
     if (version !== loadVersion) return
+    localizationError.value = ''
     const currentIds = new Set(data.tasks.map(task => task.id))
     for (const task of existing) {
       if (!currentIds.has(task.id)) removeTask(task)
     }
     for (const task of data.tasks) mergeTask(task)
-  } catch { /* Retry in the SSE reconnect or polling path. */ }
+  } catch (e) { if (version === loadVersion) localizationError.value = e.message }
 }
 watch(() => events.latestLocalization, task => { if (task) mergeTask(task) })
 watch(() => events.connected, connected => { if (connected) refreshLocalizations() })
@@ -224,9 +229,10 @@ async function copyPath() {
     ta.value = text
     document.body.appendChild(ta)
     ta.select()
-    document.execCommand('copy')
+    const copied = document.execCommand('copy')
     ta.remove()
-    message.success(t('videoDetail.pathCopied'))
+    if (copied) message.success(t('videoDetail.pathCopied'))
+    else message.error(t('settings.copyFailed'))
   }
 }
 
@@ -249,12 +255,24 @@ async function viewSubtitle(s) {
 
 async function onDelete() {
   if (!window.confirm(t('videoDetail.confirmDelete', { title: video.value.title.slice(0, 40) }))) return
+  const target = video.value
   deleting.value = true
   try {
-    await api.deleteVideo(video.value.id)
+    videoEl.value?.pause()
+    videoEl.value?.removeAttribute('src')
+    videoEl.value?.load()
+    const result = await api.deleteVideo(target)
+    if (video.value !== target) return
+    if (result.files_failed) {
+      if (videoEl.value) videoEl.value.src = playerSrc.value
+      cleanupError.value = t('common.filesFailed', { n: result.files_failed })
+      return
+    }
     message.success(t('videoDetail.deletedMsg'))
     router.push('/library')
   } catch (e) {
+    if (video.value !== target) return
+    if (videoEl.value) videoEl.value.src = playerSrc.value
     message.error(e.message)
   } finally {
     deleting.value = false
@@ -282,9 +300,16 @@ const codecLabel = computed(() => {
       <PlatformTag v-if="video" :platform="video.platform" />
     </div>
 
-    <div v-if="!video" class="py-24 text-center text-sm text-zinc-600">{{ t('videoDetail.loading') }}</div>
+    <div v-if="loadError" role="alert" class="space-x-3 text-sm text-red-400">
+      {{ loadError }} <button class="underline" @click="load">{{ t('common.retry') }}</button>
+      <router-link class="text-indigo-400" to="/library">{{ t('library.title') }}</router-link>
+    </div>
+    <div v-else-if="!video" class="py-24 text-center text-sm text-zinc-600">{{ t('videoDetail.loading') }}</div>
 
     <template v-else>
+      <p v-if="cleanupError" role="alert" class="text-sm text-amber-300">
+        {{ cleanupError }} <button class="underline" :disabled="deleting" @click="onDelete">{{ t('common.retry') }}</button>
+      </p>
       <!-- Player -->
       <div class="overflow-hidden rounded-xl border border-zinc-800 bg-black">
         <video v-if="video.file_exists" ref="videoEl" controls :src="playerSrc"
@@ -297,6 +322,7 @@ const codecLabel = computed(() => {
         </video>
         <div v-else class="flex aspect-video items-center justify-center text-sm text-red-400">
           {{ t('videoDetail.fileMissing') }}
+          <button class="ml-2 underline" @click="load">{{ t('common.retry') }}</button>
         </div>
       </div>
 
@@ -354,7 +380,10 @@ const codecLabel = computed(() => {
                 </router-link>
               </div>
             </div>
-            <p v-if="!groupedBatches.length" class="text-xs text-zinc-400">
+            <p v-if="localizationError" role="alert" class="text-xs text-amber-300">
+              {{ localizationError }} <button class="underline" @click="refreshLocalizations">{{ t('common.retry') }}</button>
+            </p>
+            <p v-else-if="!groupedBatches.length" class="text-xs text-zinc-400">
               {{ t('localization.summaryCard.noBatches') }}
             </p>
             <div v-else class="space-y-2">

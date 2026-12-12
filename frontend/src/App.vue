@@ -10,6 +10,7 @@ import LogDrawer from './components/LogDrawer.vue'
 const events = useEvents()
 const route = useRoute()
 
+let refreshTimer
 onMounted(async () => {
   try {
     const s = await api.sessionStatus()
@@ -19,9 +20,14 @@ onMounted(async () => {
     }
   } catch { /* 状态接口不可用时照常连接，SSE 自带重连 */ }
   events.connect()
-  events.loadTasks()
-  events.loadLocalizations()
-  events.loadUploads()
+  events.refreshStats()
+  refreshTimer = window.setInterval(() => {
+    if (access.denied || document.hidden) return
+    if (!events.connected) {
+      events.refreshStats()
+      events.refreshQueue('tasks')
+    }
+  }, 4000)
 })
 
 const tokenInput = ref('')
@@ -82,6 +88,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   clearTimeout(hoverTimer)
+  clearInterval(refreshTimer)
+  events.disconnect()
   document.removeEventListener('keydown', onKeydown)
   document.removeEventListener('pointerdown', onDocClick)
 })
@@ -106,9 +114,9 @@ const nav = computed(() => [
     class="h-full"
   >
     <NMessageProvider placement="top-right">
-      <div class="flex h-full min-h-0" :class="{ 'compact-video-layout': route.name === 'video' || route.path.startsWith('/localizations') || route.path.startsWith('/uploads') }">
+      <div class="compact-layout flex h-full min-h-0">
         <!-- Sidebar -->
-        <aside class="fixed inset-y-0 left-0 z-30 flex w-52 flex-col border-r border-zinc-800 bg-zinc-900/80 backdrop-blur">
+        <aside class="fixed inset-y-0 left-0 z-30 flex w-52 flex-col overflow-y-auto border-r border-zinc-800 bg-zinc-900/80 backdrop-blur">
           <div class="shell-brand flex items-center gap-2.5 px-5 py-5">
             <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-fuchsia-500 text-lg text-white shadow-lg shadow-indigo-500/20">⚓</div>
             <div class="shell-brand-label">
@@ -119,7 +127,7 @@ const nav = computed(() => [
 
           <nav class="mt-2 flex-1 space-y-1 px-3">
             <router-link v-for="item in nav" :key="item.path" :to="item.path"
-              class="shell-nav-link group flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors"
+              :title="item.label" class="shell-nav-link group flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors"
               :class="(item.path === '/' ? route.path === '/' : route.path.startsWith(item.path))
                 ? 'bg-indigo-500/15 text-indigo-300 font-medium'
                 : 'text-zinc-400 hover:bg-zinc-800/70 hover:text-zinc-200'">
@@ -171,7 +179,7 @@ const nav = computed(() => [
                 <div
                   v-show="langOpen"
                   data-testid="lang-menu"
-                  class="absolute bottom-full left-0 z-50 mb-1.5 min-w-[128px] rounded-xl border border-zinc-700 bg-zinc-900 p-1.5 shadow-xl"
+                  class="absolute bottom-full left-0 z-50 max-sm:fixed max-sm:bottom-36 max-sm:left-1 mb-1.5 min-w-[128px] rounded-xl border border-zinc-700 bg-zinc-900 p-1.5 shadow-xl"
                 >
                   <button
                     type="button"
@@ -254,14 +262,14 @@ const nav = computed(() => [
         </aside>
 
         <!-- Main Content Area -->
-        <main class="ml-52 flex min-h-0 flex-1 flex-col pb-9">
+        <main class="ml-52 flex min-h-0 min-w-0 flex-1 flex-col pb-9">
           <router-view v-slot="{ Component }">
             <component :is="Component" class="flex-1 overflow-y-auto" />
           </router-view>
         </main>
       </div>
 
-      <LogDrawer :class="route.name === 'video' || route.path.startsWith('/localizations') || route.path.startsWith('/uploads') ? 'max-sm:!left-14' : ''" />
+      <LogDrawer class="max-sm:!left-14" />
 
       <!-- Access Token Modal -->
       <div v-if="access.denied" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-6">
@@ -285,45 +293,45 @@ const nav = computed(() => [
 
 <style scoped>
 @media (width < 40rem) {
-  .compact-video-layout > aside {
+  .compact-layout > aside {
     @apply w-14;
   }
 
-  .compact-video-layout > main {
+  .compact-layout > main {
     @apply ml-14 min-w-0;
   }
 
-  .compact-video-layout .shell-brand {
+  .compact-layout .shell-brand {
     @apply justify-center px-1;
   }
 
-  .compact-video-layout .shell-brand-label,
-  .compact-video-layout .shell-nav-label,
-  .compact-video-layout .shell-status {
+  .compact-layout .shell-brand-label,
+  .compact-layout .shell-nav-label,
+  .compact-layout .shell-status {
     @apply sr-only;
   }
 
-  .compact-video-layout nav {
+  .compact-layout nav {
     @apply px-1;
   }
 
-  .compact-video-layout .shell-nav-link {
+  .compact-layout .shell-nav-link {
     @apply relative min-h-11 justify-center px-1;
   }
 
-  .compact-video-layout .shell-nav-count {
+  .compact-layout .shell-nav-count {
     @apply absolute right-0 top-0 m-0;
   }
 
-  .compact-video-layout .shell-controls {
+  .compact-layout .shell-controls {
     @apply px-1;
   }
 
-  .compact-video-layout .shell-controls > div {
+  .compact-layout .shell-controls > div {
     @apply flex-col gap-2;
   }
 
-  .compact-video-layout .shell-controls > div > span[aria-hidden] {
+  .compact-layout .shell-controls > div > span[aria-hidden] {
     @apply hidden;
   }
 }

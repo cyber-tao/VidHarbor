@@ -1,13 +1,11 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { useMessage } from 'naive-ui'
 import { useRouter } from 'vue-router'
 import { api } from '../api.js'
 import { PLATFORM_OPTIONS as PLATFORM_TABS, fmtCount, fmtDuration } from '../format.js'
 import { t, tBadgeLabel, tCategory, tPeriod, tPublished } from '../i18n.js'
 import DownloadOptionsDialog from '../components/DownloadOptionsDialog.vue'
 
-const message = useMessage()
 const router = useRouter()
 
 const platform = ref('bilibili')
@@ -19,22 +17,32 @@ const selected = ref({})   // url -> item
 const customText = ref('')
 const showOptions = ref(false)
 
+let sequence = 0
+const loadError = ref('')
+let requested
 async function load(p, cat, per = '', refresh = false) {
+  const seq = ++sequence
+  requested = [p, cat, per, refresh]
+  loadError.value = ''
+  data.value = null
+  selected.value = {}
+  showOptions.value = false
   loading.value = true
   try {
-    data.value = await api.getCharts(p, cat, per, refresh)
+    const next = await api.getCharts(p, cat, per, refresh)
+    if (seq !== sequence) return
+    data.value = next
     category.value = data.value.category
     period.value = data.value.period
-    selected.value = {}
   } catch (e) {
-    message.error(e.message)
+    if (seq === sequence) loadError.value = e.message
   } finally {
-    loading.value = false
+    if (seq === sequence) loading.value = false
   }
 }
 
 onMounted(() => load(platform.value, ''))
-watch(platform, (p) => load(p, ''))
+watch(platform, p => { category.value = period.value = ''; load(p, '') }, { flush: 'sync' })
 
 function pickCategory(cat) { load(platform.value, cat.id) }
 function pickPeriod(p) { load(platform.value, category.value, p.id) }
@@ -97,7 +105,7 @@ function onCardClick(item) {
     load(platform.value, `custom:${item.title}`)
     return
   }
-  window.open(item.url, '_blank')
+  window.open(item.url, '_blank', 'noopener')
 }
 
 function backToHot() {
@@ -106,17 +114,17 @@ function backToHot() {
 </script>
 
 <template>
-  <div class="mx-auto max-w-6xl space-y-4 p-6">
+  <div class="mx-auto w-full min-w-0 max-w-6xl space-y-4 p-3 sm:p-6">
     <div class="flex flex-wrap items-center gap-3">
       <h1 class="text-xl font-semibold">{{ t('charts.title') }}</h1>
-      <div class="flex gap-1 rounded-lg border border-zinc-800 bg-zinc-900/70 p-1">
+      <div class="flex flex-wrap gap-1 rounded-lg border border-zinc-800 bg-zinc-900/70 p-1">
         <button v-for="p in PLATFORM_TABS" :key="p.id" @click="platform = p.id"
           class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
           :class="platform === p.id ? 'bg-indigo-500 text-white' : 'text-zinc-400 hover:text-zinc-200'">
           {{ p.label }}
         </button>
       </div>
-      <div class="ml-auto flex items-center gap-2">
+      <div class="ml-auto flex flex-wrap items-center gap-2">
         <button @click="load(platform, category, period, true)" :disabled="loading"
           class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-500 disabled:opacity-40">
           {{ loading ? t('charts.refreshing') : t('charts.refresh') }}
@@ -186,7 +194,10 @@ function backToHot() {
     </div>
 
     <!-- Grid -->
-    <div v-if="loading && !items.length" class="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-4">
+    <div v-if="loadError" role="alert" class="text-sm text-red-400">
+      {{ loadError }} <button class="underline" @click="load(...requested)">{{ t('common.retry') }}</button>
+    </div>
+    <div v-else-if="loading && !items.length" class="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-4">
       <div v-for="i in 8" :key="i" class="h-48 animate-pulse rounded-xl border border-zinc-800 bg-zinc-900/60"></div>
     </div>
     <div v-else-if="!items.length" class="flex flex-col items-center gap-2 py-20 text-zinc-600">
@@ -195,13 +206,12 @@ function backToHot() {
     </div>
     <div v-else class="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-4">
       <div v-for="item in items" :key="item.source_id + item.url"
-        class="group cursor-pointer overflow-hidden rounded-xl border transition-all"
+        class="group relative overflow-hidden rounded-xl border transition-all"
         :class="selected[item.url]
           ? 'border-indigo-500 bg-indigo-500/10 shadow-md shadow-indigo-500/10'
-          : 'border-zinc-800 bg-zinc-900/60 hover:border-zinc-600'"
-        @click="onCardClick(item)">
+          : 'border-zinc-800 bg-zinc-900/60 hover:border-zinc-600'">
         <div class="vh-media-frame relative aspect-video bg-zinc-800">
-          <img v-if="item.cover" :src="item.cover" referrerpolicy="no-referrer" loading="lazy"
+          <img v-if="item.cover" alt="" :src="item.cover" referrerpolicy="no-referrer" loading="lazy"
             class="h-full w-full object-cover"
             @error="$event.target.style.display = 'none'" />
           <span v-if="item.extra?.rank" class="vh-media-badge absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[11px] font-bold"
@@ -210,10 +220,11 @@ function backToHot() {
           </span>
           <!-- Top-right checkbox -->
           <button v-if="item.downloadable" type="button"
-            class="absolute right-1.5 top-1.5 z-10 flex h-5 w-5 items-center justify-center rounded-md border transition-colors"
+            class="absolute right-1.5 top-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-md border transition-colors"
             :class="selected[item.url]
               ? 'border-indigo-400 bg-indigo-500 text-white'
               : 'border-white/60 bg-black/50 text-transparent hover:border-white hover:bg-black/70'"
+            :aria-pressed="!!selected[item.url]" :aria-label="`${t('charts.selectVideo')} ${item.title}`"
             :title="selected[item.url] ? t('charts.unselectVideo') : t('charts.selectVideo')"
             @click.stop="toggle(item.url)">
             <svg class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5"
@@ -236,7 +247,8 @@ function backToHot() {
           </span>
         </div>
         <div class="space-y-1 p-2.5">
-          <div class="line-clamp-2 text-xs font-medium leading-4 text-zinc-200">{{ item.title }}</div>
+          <button type="button" class="line-clamp-2 text-left text-xs font-medium leading-4 text-zinc-200 after:absolute after:inset-0"
+            @click="onCardClick(item)">{{ item.title }}</button>
           <div class="flex items-center justify-between gap-2 text-[11px] text-zinc-500">
             <span class="truncate">
               {{ item.author || (item.extra?.video_count ? t('charts.videoCount', { n: item.extra.video_count }) : '') }}

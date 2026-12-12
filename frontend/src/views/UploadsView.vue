@@ -1,7 +1,10 @@
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useMessage } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
+import QueueStatus from '../components/QueueStatus.vue'
+import { useQueueSelection } from '../useQueueSelection.js'
+import { localDateTime, scheduledTime, timeZone } from '../forms.js'
 import { api } from '../api.js'
 import { fmtDateTime, fmtSize, fmtTime, languageLabel, platformLabel } from '../format.js'
 import { isZh, t } from '../i18n.js'
@@ -17,73 +20,41 @@ const events = useEvents()
 const statusFilter = ref('all')
 const platformFilter = ref('all')
 const searchQuery = ref('')
-const loading = ref(false)
 const createOpen = ref(false)
 const createVideoId = ref(null)
 const createLocId = ref(null)
 
-const selectedTaskId = ref(null)
 const actionBusy = ref(false)
 const platformsMeta = ref([])
 const editingMeta = ref(false)
 const editForm = reactive({
+  expected_updated_at: '',
+  expected_execution_id: '',
   title: '',
   category_id: '',
   category_name: '',
   tagsText: '',
   description: '',
   visibility: 'private',
+  scheduled_at: '',
   subtitle_mode: 'native',
 })
 const lightboxImg = ref(null)
-let pollTimer = null
-
+const drafts = new Map()
 onMounted(async () => {
-  loading.value = true
   try {
-    await Promise.all([
-      events.loadUploads({ page_size: 100 }),
-      api.uploadPlatforms().then((r) => { platformsMeta.value = r.platforms || [] }).catch(() => {}),
-    ])
-  } finally {
-    loading.value = false
-  }
-  syncFromRoute()
-  pollTimer = window.setInterval(() => {
-    if (!events.connected) events.loadUploads({ page_size: 100 })
-  }, 4000)
+    const res = await api.uploadPlatforms()
+    platformsMeta.value = res.platforms
+  } catch (e) { message.error(e.message) }
 })
 
-onUnmounted(() => {
-  window.clearInterval(pollTimer)
-})
-
-function syncFromRoute() {
-  if (route.params.taskId) {
-    selectedTaskId.value = Number(route.params.taskId)
-  } else if (!selectedTaskId.value && filteredUploads.value.length) {
-    selectTask(filteredUploads.value[0], { updateUrl: false })
-  }
-  if (route.query.video) {
-    createVideoId.value = Number(route.query.video)
-    createLocId.value = route.query.localization ? Number(route.query.localization) : null
-    createOpen.value = true
-  }
-}
-
-watch(() => route.params.taskId, (tid) => {
-  if (tid && Number(tid) !== selectedTaskId.value) {
-    selectedTaskId.value = Number(tid)
-  }
-})
-
-watch(() => route.query.video, (vid) => {
+watch(() => [route.query.video, route.query.localization], ([vid]) => {
   if (vid) {
     createVideoId.value = Number(vid)
     createLocId.value = route.query.localization ? Number(route.query.localization) : null
     createOpen.value = true
   }
-})
+}, { immediate: true })
 
 const allUploads = computed(() => events.uploadList)
 
@@ -101,26 +72,22 @@ const filteredUploads = computed(() => {
   })
 })
 
-watch(filteredUploads, (list) => {
-  if (!list.length) return
-  if (!selectedTaskId.value || !allUploads.value.some(u => u.id === selectedTaskId.value)) {
-    selectTask(list[0], { updateUrl: false })
-  }
+const {
+  selected: selectedTask, selectedId: selectedTaskId, select: selectTask, loading: detailLoading,
+  detailError, loadSelected, listEl, detailEl, showDetail, backToList,
+} = useQueueSelection('uploads', filteredUploads)
+
+watch(selectedTaskId, (next, prev) => {
+  if (editingMeta.value && prev) drafts.set(prev, { ...editForm })
+  editingMeta.value = drafts.has(next)
+  if (editingMeta.value) Object.assign(editForm, drafts.get(next))
 })
-
-const selectedTask = computed(() =>
-  allUploads.value.find(u => u.id === selectedTaskId.value) || null,
-)
-
-watch(selectedTask, () => {
+watch(() => editForm.visibility, vis => {
+  if (vis !== 'scheduled') editForm.scheduled_at = ''
+})
+function discardMeta() {
+  drafts.delete(selectedTaskId.value)
   editingMeta.value = false
-})
-
-function selectTask(task, { updateUrl = true } = {}) {
-  selectedTaskId.value = task.id
-  if (updateUrl && Number(route.params.taskId) !== task.id) {
-    router.replace({ name: 'upload-detail', params: { taskId: task.id } })
-  }
 }
 
 function isTaskActive(u) {
@@ -128,6 +95,7 @@ function isTaskActive(u) {
 }
 
 function statusBadgeClass(status) {
+  if (status === 'review') return 'bg-amber-500/15 text-amber-300'
   if (status === 'completed') return 'bg-emerald-500/15 text-emerald-300'
   if (status === 'failed') return 'bg-red-500/15 text-red-300'
   if (status === 'canceled') return 'bg-zinc-700/60 text-zinc-400'
@@ -137,12 +105,15 @@ function statusBadgeClass(status) {
 function stepCardClass(state) {
   if (state === 'completed') return 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
   if (state === 'running') return 'border-indigo-500/60 bg-indigo-500/15 text-indigo-300'
+  if (state === 'deferred' || state === 'uncertain') return 'border-amber-500/40 bg-amber-500/10 text-amber-300'
   if (state === 'failed') return 'border-red-500/50 bg-red-500/10 text-red-300'
   if (state === 'canceled') return 'border-zinc-700 bg-zinc-900 text-zinc-500'
   return 'border-zinc-800 bg-zinc-950/60 text-zinc-500'
 }
 
 function stepState(task, stage) {
+  if (stage === 'upload_subtitle' && task.subtitle_status === 'pending') return 'running'
+  if (stage === 'upload_subtitle' && ['deferred', 'uncertain', 'failed'].includes(task.subtitle_status)) return task.subtitle_status
   const step = task?.steps?.[stage]
   if (step?.status) return step.status
   if (task?.failed_stage === stage) return 'failed'
@@ -178,45 +149,55 @@ function openCreateDialog() {
 function closeCreateDialog() {
   createOpen.value = false
   if (route.query.video || route.query.localization) {
-    router.replace({ name: selectedTaskId.value ? 'upload-detail' : 'uploads', params: selectedTaskId.value ? { taskId: selectedTaskId.value } : {} })
+    const query = { ...route.query }
+    delete query.video
+    delete query.localization
+    router.replace({ path: route.path, query })
   }
 }
 
 function onCreated(res) {
-  closeCreateDialog()
+  createOpen.value = false
   const list = res?.uploads || (res?.upload ? [res.upload] : [])
-  for (const u of list) {
-    events.uploads[u.id] = u
-  }
+  events.mergeRows('uploads', list)
   if (list.length) {
     selectTask(list[0])
     message.success(t('uploads.dialog.createdMsg', { n: list.length }))
   }
 }
 
+function handleActionError(e) {
+  if (e.status === 409) {
+    loadSelected()
+    events.refreshQueue('uploads')
+    message.warning(t('uploads.conflict'))
+  }
+  message.error(e.message)
+}
+
 async function cancelTask(task) {
   actionBusy.value = true
   try {
-    await api.deleteUpload(task.id)
+    await api.cancelUpload(task)
     message.info(t('uploads.dialog.canceledMsg'))
   } catch (e) {
-    message.error(e.message)
+    handleActionError(e)
   } finally {
     actionBusy.value = false
   }
 }
 
 async function deleteTask(task) {
+  if (!window.confirm(t('uploads.confirmDelete', { id: task.id, title: task.metadata?.title || task.video?.title }))) return
   actionBusy.value = true
   try {
-    await api.deleteUpload(task.id)
-    events.removeLocalUpload(task.id)
-    if (selectedTaskId.value === task.id) {
-      selectedTaskId.value = filteredUploads.value[0]?.id ?? null
-    }
+    await api.deleteUpload(task)
+    events.removeLocalUpload(task)
+    drafts.delete(task.id)
+    if (Number(route.params.taskId) === task.id) backToList()
     message.success(t('uploads.dialog.deletedMsg'))
   } catch (e) {
-    message.error(e.message)
+    handleActionError(e)
   } finally {
     actionBusy.value = false
   }
@@ -225,11 +206,32 @@ async function deleteTask(task) {
 async function retryTask(task, regen = false) {
   actionBusy.value = true
   try {
-    const res = await api.retryUpload(task.id, { regenerate_metadata: regen })
-    if (res?.upload) events.uploads[res.upload.id] = res.upload
+    const { readiness } = await api.uploadPlatforms()
+    const account = readiness[task.platform]
+    if (!account?.ready) {
+      message.warning(account?.issues?.join(' · ') || t('uploads.dialog.notReadyBadge'))
+      return
+    }
+    const changed = !task.account_revision || task.account_revision !== account.account_revision
+    if (changed || ['public', 'scheduled'].includes(task.visibility)) {
+      const details = t('uploads.confirmRetry', {
+        id: task.id, platform: platformLabel(task.platform), title: task.metadata?.title || task.video?.title,
+        visibility: t('uploads.visibilities.' + task.visibility),
+        when: task.scheduled_at ? fmtDateTime(task.scheduled_at) + ' (' + timeZone + ')' : '',
+      })
+      const identity = account.nickname || t('uploads.dialog.accountUnknown')
+      const source = t('uploads.account.' + (account.account_source || 'none'))
+      const warning = changed ? t('uploads.accountChanged') + '\n' : ''
+      if (!window.confirm(warning + identity + ' · ' + source + '\n' + details)) return
+    }
+    const res = await api.retryUpload(task.id, {
+      regenerate_metadata: regen, account_revision: account.account_revision,
+      expected_execution_id: task.execution_id, expected_updated_at: task.updated_at,
+    })
+    if (res?.upload) events.mergeRows('uploads', [res.upload])
     message.success(t('uploads.dialog.retriedMsg'))
   } catch (e) {
-    message.error(e.message)
+    handleActionError(e)
   } finally {
     actionBusy.value = false
   }
@@ -238,11 +240,11 @@ async function retryTask(task, regen = false) {
 async function retrySubtitle(task) {
   actionBusy.value = true
   try {
-    const res = await api.retryUploadSubtitle(task.id)
-    if (res?.upload) events.uploads[res.upload.id] = res.upload
+    const res = await api.retryUploadSubtitle(task)
+    if (res?.upload) events.mergeRows('uploads', [res.upload])
     message.success(t('uploads.dialog.subtitleRetriedMsg'))
   } catch (e) {
-    message.error(e.message)
+    handleActionError(e)
   } finally {
     actionBusy.value = false
   }
@@ -251,24 +253,35 @@ async function retrySubtitle(task) {
 function startEditMeta() {
   const u = selectedTask.value
   if (!u) return
+  editForm.expected_updated_at = u.updated_at
+  editForm.expected_execution_id = u.execution_id
   editForm.title = u.metadata?.title || ''
   editForm.category_id = u.metadata?.category_id || ''
   editForm.category_name = u.metadata?.category_name || ''
   editForm.tagsText = (u.metadata?.tags || []).join(', ')
   editForm.description = u.metadata?.description || ''
   editForm.visibility = u.visibility || 'private'
+  editForm.scheduled_at = localDateTime(u.scheduled_at)
   editForm.subtitle_mode = u.subtitle_mode || 'none'
   editingMeta.value = true
 }
 
 async function saveEditMeta() {
   const u = selectedTask.value
-  if (!u) return
+  if (!u?.can_edit || !activePlatformCap.value?.visibilities.includes(editForm.visibility)) return
+  const when = scheduledTime(editForm.visibility, editForm.scheduled_at)
+  if (editForm.visibility === 'scheduled' && (!when || Date.parse(when) <= Date.now())) {
+    message.error(t('uploads.dialog.futureTime'))
+    return
+  }
   actionBusy.value = true
   try {
     const tags = editForm.tagsText.split(/[,，]/).map(s => s.trim()).filter(Boolean)
     const res = await api.updateUpload(u.id, {
+      expected_updated_at: editForm.expected_updated_at,
+      expected_execution_id: editForm.expected_execution_id,
       visibility: editForm.visibility,
+      scheduled_at: when,
       subtitle_mode: editForm.subtitle_mode,
       metadata: {
         title: editForm.title.trim(),
@@ -278,11 +291,12 @@ async function saveEditMeta() {
         description: editForm.description.trim(),
       },
     })
-    if (res?.upload) events.uploads[res.upload.id] = res.upload
-    editingMeta.value = false
+    if (res?.upload) events.mergeRows('uploads', [res.upload])
+    drafts.delete(u.id)
+    if (selectedTaskId.value === u.id) editingMeta.value = false
     message.success(t('uploads.dialog.savedMsg'))
   } catch (e) {
-    message.error(e.message)
+    handleActionError(e)
   } finally {
     actionBusy.value = false
   }
@@ -290,7 +304,7 @@ async function saveEditMeta() {
 </script>
 
 <template>
-  <div class="mx-auto flex w-full max-w-[1440px] flex-col gap-5 p-6">
+  <div class="mx-auto flex w-full min-w-0 max-w-[1440px] flex-col gap-5 p-3 sm:p-6">
     <!-- Top Header -->
     <header class="flex flex-wrap items-center justify-between gap-4">
       <div>
@@ -307,7 +321,7 @@ async function saveEditMeta() {
     <!-- Master-Detail Split -->
     <div class="flex min-h-0 flex-1 flex-col gap-5 lg:flex-row">
       <!-- Left Queue -->
-      <aside class="flex w-full shrink-0 flex-col gap-3 lg:w-80 xl:w-96">
+      <aside :class="{ 'max-lg:hidden': showDetail }" class="flex min-h-0 w-full shrink-0 flex-col gap-3 max-lg:flex-1 lg:w-80 xl:w-96">
         <div class="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
           <input v-model="searchQuery" type="search" :placeholder="t('uploads.searchPlaceholder')"
             class="min-h-8 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-xs text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none" />
@@ -329,15 +343,13 @@ async function saveEditMeta() {
           </div>
         </div>
 
-        <div v-if="loading && !allUploads.length" class="rounded-xl border border-zinc-800 bg-zinc-900/40 p-6 text-center text-xs text-zinc-500">
-          {{ t('videoDetail.loading') }}
-        </div>
-        <div v-else-if="!filteredUploads.length" class="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/40 p-6 text-center">
-          <div class="text-xs font-medium text-zinc-300">{{ t('uploads.queueEmpty') }}</div>
-          <p class="text-[11px] leading-relaxed text-zinc-500">{{ t('uploads.queueEmptyHint') }}</p>
+        <QueueStatus kind="uploads" />
+        <div v-if="!filteredUploads.length && !events.queues.uploads.loading && !events.queues.uploads.error" class="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/40 p-6 text-center">
+          <div class="text-xs font-medium text-zinc-300">{{ allUploads.length ? t('common.noMatches') : t('uploads.queueEmpty') }}</div>
+          <p v-if="!allUploads.length" class="text-[11px] leading-relaxed text-zinc-500">{{ t('uploads.queueEmptyHint') }}</p>
         </div>
 
-        <div v-else class="space-y-2 overflow-y-auto pr-1 lg:max-h-[calc(100vh-15rem)]">
+        <div v-else ref="listEl" class="space-y-2 overflow-y-auto pr-1 lg:max-h-[calc(100vh-15rem)]">
           <button v-for="u in filteredUploads" :key="u.id" type="button" @click="selectTask(u)"
             class="w-full rounded-xl border p-3 text-left transition-colors"
             :class="selectedTask?.id === u.id ? 'border-indigo-500 bg-indigo-500/10' : 'border-zinc-800 bg-zinc-900/60 hover:border-zinc-700'">
@@ -351,8 +363,8 @@ async function saveEditMeta() {
                   <div class="truncate text-xs font-medium text-zinc-100">
                     {{ u.metadata?.title || u.video?.title || `#${u.video_id}` }}
                   </div>
-                  <span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium" :class="statusBadgeClass(u.status)">
-                    {{ t(`uploads.status.${u.status}`) }}
+                  <span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium" :class="statusBadgeClass(u.needs_review ? 'review' : u.status)">
+                    {{ u.needs_review ? t('uploads.review') : t(`uploads.status.${u.status}`) }}
                   </span>
                 </div>
                 <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
@@ -374,8 +386,13 @@ async function saveEditMeta() {
       </aside>
 
       <!-- Right Real-time Monitor -->
-      <main class="min-w-0 flex-1 space-y-4">
-        <div v-if="!selectedTask" class="flex min-h-64 items-center justify-center rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 p-8 text-xs text-zinc-500">
+      <main ref="detailEl" tabindex="-1" :class="{ 'max-lg:hidden': !showDetail }" class="min-w-0 flex-1 space-y-4 outline-none">
+        <button v-if="showDetail" type="button" class="text-xs text-indigo-400" @click="backToList">← {{ t('common.backToList') }}</button>
+        <div v-if="detailError" role="alert" class="text-sm text-red-400">{{ detailError }}
+          <button class="underline" @click="loadSelected">{{ t('common.retry') }}</button>
+        </div>
+        <div v-else-if="detailLoading">{{ t('common.loading') }}</div>
+        <div v-else-if="!selectedTask" class="flex min-h-64 items-center justify-center rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 p-8 text-xs text-zinc-500">
           {{ t('uploads.selectPrompt') }}
         </div>
 
@@ -389,8 +406,8 @@ async function saveEditMeta() {
                   <h2 class="truncate text-base font-semibold text-zinc-100">
                     {{ selectedTask.metadata?.title || selectedTask.video?.title || `Video #${selectedTask.video_id}` }}
                   </h2>
-                  <span class="rounded-full px-2.5 py-0.5 text-[11px] font-medium" :class="statusBadgeClass(selectedTask.status)">
-                    {{ t(`uploads.status.${selectedTask.status}`) }}
+                  <span class="rounded-full px-2.5 py-0.5 text-[11px] font-medium" :class="statusBadgeClass(selectedTask.needs_review ? 'review' : selectedTask.status)">
+                    {{ selectedTask.needs_review ? t('uploads.review') : t(`uploads.status.${selectedTask.status}`) }}
                   </span>
                 </div>
                 <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
@@ -407,7 +424,7 @@ async function saveEditMeta() {
                   class="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25">
                   {{ t('uploads.actions.openRemote') }} ↗
                 </a>
-                <button v-if="isTaskActive(selectedTask)" type="button" :disabled="actionBusy" @click="cancelTask(selectedTask)"
+                <button v-if="isTaskActive(selectedTask)" type="button" :disabled="actionBusy || !selectedTask.can_cancel" @click="cancelTask(selectedTask)"
                   class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-300 hover:bg-amber-500/20 disabled:opacity-40">
                   {{ t('uploads.actions.cancel') }}
                 </button>
@@ -416,20 +433,36 @@ async function saveEditMeta() {
                     class="rounded-lg border border-fuchsia-500/40 bg-fuchsia-500/15 px-3 py-1.5 text-xs text-fuchsia-300 hover:bg-fuchsia-500/25 disabled:opacity-40">
                     {{ t('uploads.actions.retrySubtitle') }}
                   </button>
-                  <button v-if="selectedTask.can_retry" type="button" :disabled="actionBusy" @click="retryTask(selectedTask, false)"
+                  <button v-if="selectedTask.can_retry && !editingMeta" type="button" :disabled="actionBusy" @click="retryTask(selectedTask, false)"
                     class="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs text-indigo-300 hover:bg-indigo-500/25 disabled:opacity-40">
                     {{ t('uploads.actions.retry') }}
                   </button>
-                  <button v-if="selectedTask.can_retry" type="button" :disabled="actionBusy" @click="retryTask(selectedTask, true)"
+                  <button v-if="selectedTask.can_retry && !editingMeta" type="button" :disabled="actionBusy" @click="retryTask(selectedTask, true)"
                     class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:border-indigo-500/60 hover:text-indigo-300 disabled:opacity-40">
                     {{ t('uploads.actions.regenRetry') }}
                   </button>
-                  <button type="button" :disabled="actionBusy" @click="deleteTask(selectedTask)"
+                  <button type="button" :disabled="actionBusy || selectedTask.subtitle_status === 'pending'" @click="deleteTask(selectedTask)"
                     class="rounded-lg border border-red-500/40 px-3 py-1.5 text-xs text-red-300 hover:bg-red-500/15 disabled:opacity-40">
                     {{ t('uploads.actions.delete') }}
                   </button>
                 </template>
               </div>
+            </div>
+
+            <div class="space-y-1 break-words border-t border-zinc-800 pt-3 text-xs text-zinc-300">
+              <div>#{{ selectedTask.id }} · {{ t('uploads.dialog.videoLabel') }} #{{ selectedTask.video_id }}
+                <span v-if="selectedTask.localization_task_id"> · {{ t('localization.workbenchTitle') }} #{{ selectedTask.localization_task_id }}</span>
+              </div>
+              <div v-if="selectedTask.submission_state">
+                {{ t('uploads.receipt.' + selectedTask.submission_state) }}
+                <span v-if="selectedTask.remote_id"> · {{ selectedTask.remote_id }}</span>
+                <span v-if="selectedTask.subtitle_status && selectedTask.subtitle_status !== 'none'"> · {{ t('uploads.subtitleStatus.' + selectedTask.subtitle_status) }}</span>
+              </div>
+              <div v-if="selectedTask.visibility === 'scheduled'">
+                {{ t('uploads.requestedTime') }} {{ fmtDateTime(selectedTask.scheduled_at) }} ({{ timeZone }}) ·
+                {{ t(selectedTask.schedule_verified ? 'uploads.scheduleVerified' : 'uploads.schedulePending') }}
+              </div>
+              <p v-if="selectedTask.needs_review" class="text-amber-300">{{ t('uploads.reviewHint') }}</p>
             </div>
 
             <!-- Errors & Actionable Recovery -->
@@ -493,13 +526,13 @@ async function saveEditMeta() {
                   {{ t('uploads.monitor.llmGeneratedBy') }} · {{ selectedTask.metadata.llm_provider }} / {{ selectedTask.metadata.llm_model }}
                 </span>
               </div>
-              <button v-if="selectedTask.can_edit && !editingMeta" type="button" @click="startEditMeta"
+              <button v-if="selectedTask.can_edit && activePlatformCap && !editingMeta" type="button" @click="startEditMeta"
                 class="rounded-lg border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-indigo-500/60 hover:text-indigo-300">
                 {{ t('uploads.actions.editToggle') }}
               </button>
             </div>
 
-            <div v-if="editingMeta" class="space-y-3">
+            <div v-if="editingMeta && selectedTask.can_edit" class="space-y-3">
               <label class="block space-y-1">
                 <span class="text-zinc-400">{{ t('uploads.monitor.titleLabel') }}</span>
                 <input v-model="editForm.title"
@@ -520,6 +553,7 @@ async function saveEditMeta() {
                   <span class="text-zinc-400">{{ t('uploads.monitor.visibilityLabel') }}</span>
                   <select v-model="editForm.visibility"
                     class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200">
+                    <option v-if="!activePlatformCap?.visibilities.includes(editForm.visibility)" :value="editForm.visibility" disabled>{{ t('uploads.unavailableVisibility') }}</option>
                     <option v-for="vis in (activePlatformCap?.visibilities || ['private'])" :key="vis" :value="vis">
                       {{ t(`uploads.visibilities.${vis}`) }}
                     </option>
@@ -535,6 +569,11 @@ async function saveEditMeta() {
                   </select>
                 </label>
               </div>
+              <label v-if="editForm.visibility === 'scheduled'" class="block space-y-1">
+                <span class="text-zinc-400">{{ t('uploads.dialog.futurePublic') }} ({{ timeZone }})</span>
+                <input v-model="editForm.scheduled_at" type="datetime-local"
+                  class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200" />
+              </label>
               <label class="block space-y-1">
                 <span class="text-zinc-400">{{ t('uploads.monitor.tagsLabel') }}</span>
                 <input v-model="editForm.tagsText"
@@ -546,11 +585,11 @@ async function saveEditMeta() {
                   class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200"></textarea>
               </label>
               <div class="flex justify-end gap-2">
-                <button type="button" @click="editingMeta = false"
+                <button type="button" @click="discardMeta"
                   class="rounded-lg border border-zinc-700 px-3 py-1 text-zinc-300">
                   {{ t('optionsDialog.cancel') }}
                 </button>
-                <button type="button" :disabled="actionBusy" @click="saveEditMeta"
+                <button type="button" :disabled="actionBusy || !activePlatformCap?.visibilities.includes(editForm.visibility)" @click="saveEditMeta"
                   class="rounded-lg bg-indigo-500 px-3 py-1 font-medium text-white hover:bg-indigo-400 disabled:opacity-40">
                   {{ t('uploads.actions.saveChanges') }}
                 </button>

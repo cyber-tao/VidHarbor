@@ -6,6 +6,7 @@ import { useEvents } from '../stores.js'
 import { extractUrls } from '../urls.js'
 import { t } from '../i18n.js'
 import PlatformTag from '../components/PlatformTag.vue'
+import QueueStatus from '../components/QueueStatus.vue'
 import DownloadOptionsDialog from '../components/DownloadOptionsDialog.vue'
 
 const message = useMessage()
@@ -14,7 +15,7 @@ const urlsText = ref('')
 const pendingUrls = ref([])
 const showOptions = ref(false)
 
-onMounted(() => events.loadTasks())
+onMounted(() => events.refreshQueue('tasks'))
 
 function addTasks() {
   const urls = extractUrls(urlsText.value)
@@ -25,21 +26,30 @@ function addTasks() {
   pendingUrls.value = urls
   showOptions.value = true
 }
-function onAddDone() {
+function onAddDone(res) {
+  events.mergeRows('tasks', res.tasks)
+  events.scheduleStats()
   urlsText.value = ''
 }
 
-async function cancelTask(tItem) {
+async function cancelTask(tItem, remove = false) {
+  if (remove && !window.confirm(t('common.deleteRecord', { id: tItem.id }))) return
   try {
-    const res = await api.cancelTask(tItem.id)
+    const res = await (remove ? api.deleteTask(tItem) : api.cancelTask(tItem))
     if (res.canceled) message.info(t('tasks.cancelingMsg'))
-    else events.removeLocalTask(tItem.id)
-  } catch (e) { message.error(e.message) }
+    else if (res.deleted) events.removeLocalTask(tItem)
+    events.scheduleStats()
+  } catch (e) {
+    if (e.status === 409) events.refreshQueue('tasks')
+    message.error(e.message)
+  }
 }
 
 async function retryTask(tItem) {
   try {
-    await api.retryTask(tItem.id)
+    const res = await api.retryTask(tItem.id)
+    events.mergeRows('tasks', [res.task])
+    events.scheduleStats()
     message.success(t('tasks.requeuedMsg'))
   } catch (e) { message.error(e.message) }
 }
@@ -74,15 +84,15 @@ function optionBadge(tItem) {
 </script>
 
 <template>
-  <div class="mx-auto max-w-5xl space-y-4 p-6">
+  <div class="mx-auto w-full min-w-0 max-w-5xl space-y-4 p-3 sm:p-6">
     <h1 class="text-xl font-semibold">{{ t('tasks.title') }}</h1>
 
     <!-- Batch Add -->
     <div class="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
       <div class="mb-2 text-sm font-medium text-zinc-300">{{ t('tasks.batchAdd') }}</div>
-      <div class="flex gap-3">
+      <div class="flex flex-col gap-3 sm:flex-row">
         <textarea v-model="urlsText" rows="3" :placeholder="t('tasks.placeholder')"
-          class="flex-1 resize-none rounded-lg border border-zinc-700 bg-zinc-950 p-3 font-mono text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-indigo-500" />
+          :aria-label="t('tasks.batchAdd')" class="min-w-0 resize-none sm:flex-1 rounded-lg border border-zinc-700 bg-zinc-950 p-3 font-mono text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-indigo-500" />
         <button :disabled="!urlsText.trim()" @click="addTasks"
           class="self-end rounded-lg bg-indigo-500 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-40">
           {{ t('tasks.addBtn') }}
@@ -91,7 +101,8 @@ function optionBadge(tItem) {
     </div>
 
     <!-- Task List -->
-    <div v-if="!events.taskList.length" class="flex flex-col items-center gap-2 py-16 text-zinc-600">
+    <QueueStatus kind="tasks" />
+    <div v-if="!events.taskList.length && !events.queues.tasks.loading && !events.queues.tasks.error" class="flex flex-col items-center gap-2 py-16 text-zinc-600">
       <span class="text-3xl">🛰️</span>
       <span class="text-sm">{{ t('tasks.emptyText') }}</span>
       <router-link to="/charts" class="mt-1 text-xs text-indigo-400 hover:text-indigo-300">{{ t('tasks.browseCharts') }}</router-link>
@@ -119,7 +130,7 @@ function optionBadge(tItem) {
           <button v-if="tItem.status === 'completed' && tItem.video_id"
             @click="$router.push(`/video/${tItem.video_id}`)"
             class="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 hover:border-emerald-500/60 hover:text-emerald-300">{{ t('tasks.viewBtn') }}</button>
-          <button v-if="['completed','failed','canceled'].includes(tItem.status)" @click="cancelTask(tItem)"
+          <button v-if="['completed','failed','canceled'].includes(tItem.status)" @click="cancelTask(tItem, true)"
             class="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-400 hover:border-red-500/60 hover:text-red-300">{{ t('tasks.deleteBtn') }}</button>
         </div>
       </div>
@@ -131,7 +142,7 @@ function optionBadge(tItem) {
             :style="{ width: `${Math.round((tItem.progress || 0) * 100)}%`, background: progressColor(tItem) }"></div>
         </div>
         <span class="w-10 shrink-0 text-right font-mono text-[11px] text-zinc-400">{{ Math.round((tItem.progress || 0) * 100) }}%</span>
-        <span v-if="tItem.status === 'running'" class="w-36 shrink-0 text-right font-mono text-[11px] text-zinc-500">
+        <span v-if="tItem.status === 'running'" class="max-w-32 truncate text-right font-mono text-[11px] text-zinc-500">
           {{ tItem.speed }} {{ tItem.eta ? '· ' + tItem.eta : '' }}
         </span>
       </div>

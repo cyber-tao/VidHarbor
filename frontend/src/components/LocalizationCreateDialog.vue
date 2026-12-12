@@ -1,5 +1,8 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
+import VideoPages from './VideoPages.vue'
+import { useVideoPicker } from '../useVideoPicker.js'
+import { resolvedProviders } from '../forms.js'
 import { api } from '../api.js'
 import { fmtDuration, languageLabel, platformLabel } from '../format.js'
 import { isZh as zh, t } from '../i18n.js'
@@ -15,10 +18,8 @@ const dialogEl = ref(null)
 const titleId = 'vh-create-loc-title'
 let pointerDownOutside = false
 
-const videos = ref([])
-const loadingVideos = ref(false)
-const videoQuery = ref('')
-const selectedVideoId = ref(null)
+const { videos, videoQuery, selectedVideoId, selectedVideo, page, hasMore, loadingVideos, videoError, search } =
+  useVideoPicker(props, loadSource, isVideoBusy)
 
 const source = ref(null)
 const loadingSource = ref(false)
@@ -34,9 +35,12 @@ const visualSpeakerAnalysis = ref(true)
 const audio = ref('')
 const subtitle = ref('')
 const originalLanguage = ref('auto')
-const llm = ref('auto')
-const asr = ref('auto')
-const tts = ref('auto')
+const llm = ref('')
+const asr = ref('')
+const tts = ref('')
+const providers = computed(() => resolvedProviders(source.value?.defaults || {}, {
+  llm: llm.value, asr: asr.value, tts: tts.value,
+}))
 const authorized = ref(false)
 const submitting = ref(false)
 const submitError = ref('')
@@ -61,57 +65,23 @@ watch(() => props.open, async (isOpen) => {
   if (isOpen) {
     submitError.value = ''
     if (!el.open) el.showModal()
-    await loadVideos()
-    if (props.initialVideoId) {
-      selectedVideoId.value = Number(props.initialVideoId)
-    } else if (!selectedVideoId.value && videos.value.length) {
-      const ready = videos.value.find(v => v.file_exists !== false && !isVideoBusy(v.id)) || videos.value[0]
-      selectedVideoId.value = ready.id
-    }
   } else if (el.open) {
+    source.value = null
+    authorized.value = false
     el.close()
   }
 }, { immediate: true })
 
-watch(() => props.initialVideoId, (vid) => {
-  if (props.open && vid) selectedVideoId.value = Number(vid)
-})
-
-watch(selectedVideoId, async (vid) => {
-  if (!vid || !props.open) return
-  await loadSource(vid)
-})
-
-async function loadVideos() {
-  loadingVideos.value = true
-  try {
-    const res = await api.videos({ page: 1, page_size: 120 })
-    const items = res.items || []
-    if (props.initialVideoId && !items.some(v => v.id === Number(props.initialVideoId))) {
-      try {
-        const extra = await api.video(props.initialVideoId)
-        if (extra) items.unshift(extra)
-      } catch { /* ignore */ }
-    }
-    videos.value = items
-  } catch (e) {
-    submitError.value = e.message
-  } finally {
-    loadingVideos.value = false
-  }
-}
-
-async function loadSource(videoId) {
+async function loadSource(videoId, current) {
   loadingSource.value = true
   sourceError.value = ''
   source.value = null
   try {
     const data = await api.localizationSource(videoId)
+    if (!current()) return
     source.value = data
     const defaults = data.defaults || {}
-    llm.value = defaults.llm_provider || 'openai'
-    asr.value = defaults.asr_provider || 'openai'
-    tts.value = defaults.tts_provider || 'openai'
+    llm.value = asr.value = tts.value = ''
     visualSpeakerAnalysis.value = data.visual_speaker_analysis ?? true
 
     // Smart default mode: prefer Volcengine multimodal dubbing when Volcengine is configured
@@ -137,9 +107,9 @@ async function loadSource(videoId) {
       if (allowed.has('ja')) targets.value.push('ja')
     }
   } catch (e) {
-    sourceError.value = e.message
+    if (current()) sourceError.value = e.message
   } finally {
-    loadingSource.value = false
+    if (current()) loadingSource.value = false
   }
 }
 
@@ -149,17 +119,6 @@ function isVideoBusy(videoId) {
   )
 }
 
-const filteredVideos = computed(() => {
-  const q = videoQuery.value.trim().toLowerCase()
-  if (!q) return videos.value
-  return videos.value.filter(v =>
-    (v.title || '').toLowerCase().includes(q)
-    || (v.uploader || '').toLowerCase().includes(q)
-    || String(v.id) === q,
-  )
-})
-
-const selectedVideo = computed(() => videos.value.find(v => v.id === selectedVideoId.value) || null)
 const selectedVideoBusy = computed(() => selectedVideo.value ? isVideoBusy(selectedVideo.value.id) : false)
 
 const resolvedMode = computed(() => {
@@ -182,7 +141,7 @@ const languageOptions = computed(() => {
       : capabilities.openai_interpret
     return (supported || []).filter(lang => lang.split('-')[0] !== input)
   }
-  if (resolvedMode.value === 'dub' && tts.value === 'volc') return capabilities.volc_tts || []
+  if (resolvedMode.value === 'dub' && providers.value.tts === 'volc') return capabilities.volc_tts || []
   return languages || []
 })
 
@@ -208,7 +167,7 @@ const filteredTargetOptions = computed(() => {
 
 const subtitleSources = computed(() => {
   if (!selectedVideo.value && !source.value) return []
-  const files = (selectedVideo.value?.subtitles || []).map(sub => ({
+  const files = (source.value?.subtitles || []).map(sub => ({
     key: `sub:${sub.id}`,
     label: `${languageLabel(sub.lang)}${sub.auto_generated ? t('videoDetail.autoTag') : ''}`,
   }))
@@ -223,11 +182,11 @@ const needsProviderConfig = computed(() => {
   if (!source.value) return false
   if (modeChoice.value === 'volc_interpret') return !source.value.configured?.volc
   if (modeChoice.value === 'openai_interpret') return !source.value.configured?.openai
-  return false
+  return resolvedMode.value === 'dub' && !source.value.configured?.[providers.value.tts]
 })
 
 const needsCloneAuth = computed(() =>
-  resolvedMode.value === 'dub' && tts.value === 'openai' && source.value?.configured?.openai_custom_voice,
+  resolvedMode.value === 'dub' && providers.value.tts === 'openai' && source.value?.configured?.openai_custom_voice,
 )
 
 const modeCards = computed(() => [
@@ -256,6 +215,10 @@ const modeCards = computed(() => [
     desc: t('localization.createDialog.modeCards.openai_interpret.desc'),
   },
 ])
+
+function providersForLabel(provider) {
+  return provider === 'volc' ? t('localization.providers.volc') : 'OpenAI'
+}
 
 function toggleTarget(code) {
   removedTargets.value = []
@@ -296,7 +259,7 @@ function handleDialogClose() {
 }
 
 async function submit() {
-  if (!selectedVideoId.value || !targets.value.length || submitting.value || selectedVideoBusy.value || needsProviderConfig.value) return
+  if (!source.value || loadingSource.value || !selectedVideoId.value || !targets.value.length || submitting.value || selectedVideoBusy.value || needsProviderConfig.value) return
   if (needsCloneAuth.value && !authorized.value) return
   if (complianceInvalid.value) return
   submitting.value = true
@@ -318,10 +281,10 @@ async function submit() {
         payload.visual_speaker_analysis = visualSpeakerAnalysis.value
       }
     } else {
-      payload.llm_provider = llm.value
-      payload.asr_provider = asr.value
+      if (llm.value) payload.llm_provider = llm.value
+      if (asr.value) payload.asr_provider = asr.value
       if (resolvedMode.value === 'dub') {
-        payload.tts_provider = tts.value
+        if (tts.value) payload.tts_provider = tts.value
         if (needsCloneAuth.value) payload.clone_authorized = authorized.value
       }
     }
@@ -393,7 +356,7 @@ async function submit() {
               1. {{ t('localization.createDialog.videoLabel') }}
             </label>
             <input
-              v-model="videoQuery"
+              v-model="videoQuery" :aria-label="t('localization.createDialog.videoLabel')"
               type="search"
               :placeholder="t('localization.createDialog.videoSearch')"
               class="min-h-8 w-56 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-xs text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
@@ -402,12 +365,12 @@ async function submit() {
           <div v-if="loadingVideos" class="py-4 text-center text-xs text-zinc-500">
             {{ t('common.loading') }}
           </div>
-          <div v-else-if="!filteredVideos.length" class="rounded-xl border border-zinc-800 bg-zinc-950/40 py-4 text-center text-xs text-zinc-500">
+          <div v-else-if="!videos.length" class="rounded-xl border border-zinc-800 bg-zinc-950/40 py-4 text-center text-xs text-zinc-500">
             {{ t('localization.createDialog.noVideos') }}
           </div>
           <div v-else class="grid max-h-48 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
             <button
-              v-for="v in filteredVideos"
+              v-for="v in videos"
               :key="v.id"
               type="button"
               :disabled="v.file_exists === false"
@@ -441,6 +404,9 @@ async function submit() {
               </div>
             </button>
           </div>
+          <VideoPages :page="page" :loading="loadingVideos" :has-more="hasMore" :error="videoError"
+            @page="p => search(p, !selectedVideoId && !!initialVideoId)" />
+          <p v-if="selectedVideo" class="break-words text-xs text-zinc-300">{{ t('common.selected') }} #{{ selectedVideo.id }} · {{ selectedVideo.title }}</p>
           <p v-if="selectedVideoBusy" class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
             {{ t('localization.createDialog.videoBusy') }}
           </p>
@@ -470,7 +436,7 @@ async function submit() {
                   ? 'border-indigo-500 bg-indigo-500/10'
                   : 'border-zinc-800 bg-zinc-950/40 hover:border-zinc-700'"
               >
-                <div class="flex items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
                   <span class="text-xs font-medium text-zinc-100">{{ card.name }}</span>
                   <span class="shrink-0 rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] text-indigo-300">
                     {{ card.badge }}
@@ -497,7 +463,7 @@ async function submit() {
             </label>
 
             <p v-if="needsProviderConfig" class="text-xs text-amber-300">
-              {{ modeChoice === 'volc_interpret' ? t('localization.volcRequired') : t('localization.openaiRequired') }}
+              {{ (resolvedInterpretProvider || providers.tts) === 'volc' ? t('localization.volcRequired') : t('localization.openaiRequired') }}
               <router-link to="/settings" @click="requestClose" class="ml-1 underline hover:text-indigo-300">
                 {{ t('localization.providerSettings') }} →
               </router-link>
@@ -641,6 +607,7 @@ async function submit() {
               <label class="space-y-1 text-xs">
                 <span class="text-zinc-400">{{ t('localization.llm') }}</span>
                 <select v-model="llm" class="min-h-8 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 text-xs text-zinc-200">
+                  <option value="">{{ t('common.inherit') }} · {{ providersForLabel(source.defaults.llm) }}</option>
                   <option value="openai">OpenAI</option>
                   <option value="volc">{{ t('localization.providers.volc') }}</option>
                 </select>
@@ -648,6 +615,7 @@ async function submit() {
               <label class="space-y-1 text-xs">
                 <span class="text-zinc-400">{{ t('localization.asr') }}</span>
                 <select v-model="asr" class="min-h-8 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 text-xs text-zinc-200">
+                  <option value="">{{ t('common.inherit') }} · {{ providersForLabel(source.defaults.asr) }}</option>
                   <option value="openai">OpenAI</option>
                   <option value="volc">{{ t('localization.providers.volc') }}</option>
                 </select>
@@ -655,6 +623,7 @@ async function submit() {
               <label v-if="resolvedMode === 'dub'" class="space-y-1 text-xs">
                 <span class="text-zinc-400">{{ t('localization.tts') }}</span>
                 <select v-model="tts" class="min-h-8 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 text-xs text-zinc-200">
+                  <option value="">{{ t('common.inherit') }} · {{ providersForLabel(source.defaults.tts) }}</option>
                   <option value="openai">OpenAI</option>
                   <option value="volc">{{ t('localization.providers.volc') }}</option>
                 </select>
@@ -683,7 +652,7 @@ async function submit() {
           </button>
           <button
             type="submit"
-            :disabled="submitting || loadingSource || !selectedVideoId || !targets.length || selectedVideoBusy || needsProviderConfig || (needsCloneAuth && !authorized) || complianceInvalid"
+            :disabled="submitting || loadingSource || !source || !selectedVideoId || !targets.length || selectedVideoBusy || needsProviderConfig || (needsCloneAuth && !authorized) || complianceInvalid"
             class="min-h-9 rounded-lg bg-indigo-500 px-4 text-xs font-medium text-white hover:bg-indigo-400 disabled:opacity-40"
           >
             {{ submitting ? t('localization.stages.running') : t('localization.start') }}

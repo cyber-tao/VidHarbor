@@ -1,4 +1,3 @@
-import { computed } from 'vue'
 import { isZh, t } from './i18n.js'
 
 export function fmtCount(n) {
@@ -60,11 +59,11 @@ export function fmtDateTime(iso) {
 }
 
 export const PLATFORMS = {
-  youtube: { label: 'YouTube', color: '#f87171' },
-  bilibili: { label: '哔哩哔哩', color: '#60a5fa' },
-  tiktok: { label: 'TikTok', color: '#f0abfc' },
-  douyin: { label: '抖音', color: '#a3e635' },
-  other: { label: '其他', color: '#a1a1aa' },
+  youtube: { color: '#f87171' },
+  bilibili: { color: '#60a5fa' },
+  tiktok: { color: '#f0abfc' },
+  douyin: { color: '#a3e635' },
+  other: { color: '#a1a1aa' },
 }
 
 export const PLATFORM_IDS = ['bilibili', 'youtube', 'tiktok', 'douyin']

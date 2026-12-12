@@ -17,9 +17,20 @@ async function req(path, options = {}) {
       const body = await res.json()
       if (body.detail) detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail)
     } catch { /* ignore */ }
-    throw new Error(detail)
+    throw Object.assign(new Error(detail), { status: res.status })
   }
   return res.json()
+}
+
+function query(fields) {
+  return new URLSearchParams(Object.entries(fields).filter(([, value]) => value != null)).toString()
+}
+
+function uploadGuard(task, cancel = false) {
+  return {
+    expected_updated_at: cancel ? undefined : task.updated_at,
+    expected_execution_id: task.execution_id,
+  }
 }
 
 export const api = {
@@ -34,8 +45,9 @@ export const api = {
 
   // tasks
   createTasks: (urls, options = null) => api.post('/api/tasks', { urls, options }),
-  listTasks: (scheduleId = 0) => api.get(`/api/tasks${scheduleId ? `?schedule_id=${scheduleId}` : ''}`),
-  cancelTask: (id) => api.del(`/api/tasks/${id}`),
+  listTasks: (params = {}) => api.get(`/api/tasks?${new URLSearchParams(params)}`),
+  cancelTask: (task) => api.del(`/api/tasks/${task.id}?${query({ intent: 'cancel', expected_created_at: task.created_at })}`),
+  deleteTask: (task) => api.del(`/api/tasks/${task.id}?${query({ intent: 'delete', expected_created_at: task.created_at })}`),
   retryTask: (id) => api.post(`/api/tasks/${id}/retry`),
 
   // charts（category + period 时间段）
@@ -47,7 +59,7 @@ export const api = {
   stats: () => api.get('/api/stats'),
   videos: (params) => api.get('/api/videos?' + new URLSearchParams(params).toString()),
   video: (id) => api.get(`/api/videos/${id}`),
-  deleteVideo: (id) => api.del(`/api/videos/${id}?delete_files=true`),
+  deleteVideo: (video) => api.del(`/api/videos/${video.id}?${query({ delete_files: true, expected_created_at: video.created_at })}`),
   tags: (params = {}) => api.get('/api/tags?' + new URLSearchParams(params).toString()),
 
   // settings
@@ -59,10 +71,6 @@ export const api = {
 
   localizations: (videoId) => api.get(`/api/videos/${videoId}/localizations`),
   localizationSource: (videoId) => api.get(`/api/videos/${videoId}/localizations/source`),
-  createLocalization: (videoId, data) => api.post(`/api/videos/${videoId}/localizations`, data),
-  cancelLocalization: (videoId, id) => api.del(`/api/videos/${videoId}/localizations/${id}`),
-  deleteLocalizationResult: (videoId, id) => api.del(`/api/videos/${videoId}/localizations/${id}/result`),
-  retryLocalization: (videoId, id) => api.post(`/api/videos/${videoId}/localizations/${id}/retry`),
   redubLocalization: (videoId, id, body = undefined) => api.post(`/api/videos/${videoId}/localizations/${id}/redub`, body),
 
   reviseLocalization: (videoId, id, body) => api.post(`/api/videos/${videoId}/localizations/${id}/revise`, body),
@@ -74,7 +82,8 @@ export const api = {
   },
   createGlobalLocalization: (data) => api.post('/api/localizations', data),
   getLocalizationBatch: (batchId) => api.get(`/api/localizations/${batchId}`),
-  deleteLocalizationBatch: (batchId) => api.del(`/api/localizations/${batchId}`),
+  cancelLocalizationBatch: (batchId) => api.del(`/api/localizations/${batchId}?intent=cancel`),
+  deleteLocalizationBatch: (batchId) => api.del(`/api/localizations/${batchId}?intent=delete`),
   retryLocalizationBatch: (batchId, body = undefined) => api.post(`/api/localizations/${batchId}/retry`, body),
   getSharedStageDetail: (batchId, stage) => api.get(`/api/localizations/${batchId}/stages/${stage}`),
   getLanguageStageDetail: (batchId, taskId, stage) => api.get(`/api/localizations/${batchId}/languages/${taskId}/stages/${stage}`),
@@ -123,6 +132,7 @@ export const api = {
   getUpload: (id) => api.get(`/api/uploads/${id}`),
   updateUpload: (id, data) => api.put(`/api/uploads/${id}`, data),
   retryUpload: (id, body = undefined) => api.post(`/api/uploads/${id}/retry`, body),
-  retryUploadSubtitle: (id) => api.post(`/api/uploads/${id}/upload-subtitle`),
-  deleteUpload: (id) => api.del(`/api/uploads/${id}`),
+  retryUploadSubtitle: (task) => api.post(`/api/uploads/${task.id}/upload-subtitle?${query(uploadGuard(task))}`),
+  cancelUpload: (task) => api.del(`/api/uploads/${task.id}?${query({ intent: 'cancel', ...uploadGuard(task, true) })}`),
+  deleteUpload: (task) => api.del(`/api/uploads/${task.id}?${query({ intent: 'delete', ...uploadGuard(task) })}`),
 }

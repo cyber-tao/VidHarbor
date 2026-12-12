@@ -25,7 +25,7 @@ async function scrollToBottom() {
 }
 
 watch(
-  () => events.logs.length,
+  () => events.lastLog,
   () => {
     if (events.logExpanded && !events.logPaused) scrollToBottom()
   },
@@ -35,7 +35,7 @@ watch(
 <template>
   <div class="fixed bottom-0 left-52 right-0 z-40 border-t border-zinc-800 bg-zinc-950/95 backdrop-blur">
     <!-- Collapsed Bar -->
-    <div class="flex h-9 items-center gap-2 px-4 text-xs">
+    <div class="flex min-h-9 flex-wrap items-center gap-2 px-2 text-xs sm:px-4">
       <button class="flex items-center gap-1.5 rounded px-1.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
         @click="onToggle">
         <svg class="h-3.5 w-3.5 transition-transform" :class="events.logExpanded ? 'rotate-180' : ''"

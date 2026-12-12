@@ -33,6 +33,10 @@ const localizationDefaults = {
 }
 const localizationSecrets = ['openai_api_key', 'volc_plan_api_key']
 let saved = null
+const loading = ref(true)
+const loadError = ref('')
+const cookieError = ref('')
+let disposed = false
 
 const form = reactive({
   max_height: 1080, sub_langs: 'zh.*, en.*', audio_langs: '',
@@ -45,6 +49,8 @@ const form = reactive({
   upload_concurrency: 1,
   upload_per_platform: 1,
   upload_default_visibility: 'private',
+  enable_youtube_scheduling: false,
+  enable_douyin_scheduling: false,
   upload_browser_headless: true,
   upload_browser_channel: 'auto',
   upload_burn_in_font_size: 22,
@@ -103,6 +109,8 @@ function toPayload() {
       concurrency: Number(form.upload_concurrency),
       per_platform_concurrency: Number(form.upload_per_platform),
       default_visibility: form.upload_default_visibility,
+      enable_youtube_scheduling: form.enable_youtube_scheduling,
+      enable_douyin_scheduling: form.enable_douyin_scheduling,
       browser_headless: form.upload_browser_headless,
       browser_channel: form.upload_browser_channel,
       burn_in_font_size: Number(form.upload_burn_in_font_size),
@@ -176,9 +184,11 @@ function toggleLocalizationKey(key) {
   dirty.value = true
 }
 
-async function load() {
+async function load(res = null) {
+  loading.value = true
+  loadError.value = ''
   try {
-    const res = await api.getSettings()
+    res ??= await api.getSettings()
     meta.value = res.meta
     const d = res.settings
     form.max_height = d.download.max_height
@@ -203,6 +213,8 @@ async function load() {
     form.upload_concurrency = u.concurrency ?? 1
     form.upload_per_platform = u.per_platform_concurrency ?? 1
     form.upload_default_visibility = u.default_visibility ?? 'private'
+    form.enable_youtube_scheduling = u.enable_youtube_scheduling ?? false
+    form.enable_douyin_scheduling = u.enable_douyin_scheduling ?? false
     form.upload_browser_headless = u.browser_headless ?? true
     form.upload_browser_channel = u.browser_channel ?? 'auto'
     form.upload_burn_in_font_size = u.burn_in_font_size ?? 22
@@ -215,7 +227,9 @@ async function load() {
     saved = toPayload()
     dirty.value = false
   } catch (e) {
-    message.error(e.message)
+    loadError.value = e.message
+  } finally {
+    loading.value = false
   }
 }
 onMounted(() => { load(); loadCookies() })
@@ -249,10 +263,9 @@ async function save() {
   }
   saving.value = true
   try {
-    await api.putSettings(patch)
+    const res = await api.putSettings(patch)
+    await load({ settings: res.settings, meta: meta.value })
     message.success(t('settings.savedMsg'))
-    dirty.value = false
-    await load()
   } catch (e) {
     message.error(e.message)
   } finally {
@@ -286,12 +299,13 @@ const loginUrls = {
 async function loadCookies() {
   try {
     const res = await api.cookiesStatus()
+    cookieError.value = ''
     cookies.value = res.platforms
     browsers.value = res.browsers
     for (const pid of Object.keys(res.platforms)) {
       if (!browserSel[pid]) browserSel[pid] = 'chrome'
     }
-  } catch { /* silent */ }
+  } catch (e) { cookieError.value = e.message }
 }
 
 function onUpload(platform, ev) {
@@ -366,6 +380,7 @@ async function startQR() {
 }
 
 function poll() {
+  if (disposed || !qr.show) return
   clearTimeout(pollTimer)
   pollTimer = setTimeout(async () => {
     if (!qr.show || !qr.key) return
@@ -454,6 +469,7 @@ async function startBrowserLogin(platform) {
 }
 
 function scheduleBrowserLoginPoll(platform, delayMs = 1000) {
+  if (disposed) return
   clearBrowserLoginTimer(platform)
   const timer = setTimeout(async () => {
     if (browserLoginState[platform] !== 'running') return
@@ -613,6 +629,7 @@ async function closeBrowserModal() {
 }
 
 onBeforeUnmount(() => {
+  disposed = true
   clearTimeout(pollTimer)
   clearTimeout(clickDotTimer)
   for (const timer of browserLoginTimers.values()) {
@@ -623,15 +640,20 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-4xl space-y-5 p-6">
+  <div class="mx-auto w-full min-w-0 max-w-4xl space-y-5 p-3 sm:p-6">
     <div class="flex items-center gap-3">
       <h1 class="text-xl font-semibold">{{ t('settings.title') }}</h1>
-      <button :disabled="saving || !dirty" @click="save"
+      <button :disabled="loading || !!loadError || saving || !dirty" @click="save"
         class="ml-auto rounded-lg bg-indigo-500 px-4 py-1.5 text-xs font-medium text-white hover:bg-indigo-400 disabled:opacity-40">
         {{ saving ? t('settings.saving') : t('settings.saveBtn') }}
       </button>
     </div>
 
+    <p v-if="loading" role="status">{{ t('common.loading') }}</p>
+    <p v-else-if="loadError" role="alert" class="text-sm text-red-400">
+      {{ loadError }} <button class="underline" @click="load()">{{ t('common.retry') }}</button>
+    </p>
+    <fieldset v-else :disabled="saving" class="min-w-0 space-y-5 border-0 p-0">
     <!-- Appearance & Language -->
     <div class="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
       <div class="mb-3 text-sm font-medium text-zinc-200">{{ t('settings.appearanceTitle') }}</div>
@@ -772,6 +794,9 @@ onBeforeUnmount(() => {
       <div class="mb-3 text-[11px] text-zinc-500">
         {{ t('settings.cookiesNote') }}
       </div>
+      <p v-if="cookieError" role="alert" class="text-sm text-red-400">
+        {{ cookieError }} <button class="underline" @click="loadCookies">{{ t('common.retry') }}</button>
+      </p>
       <div class="grid gap-3 sm:grid-cols-2">
         <div v-for="(p, pid) in cookies" :key="pid"
           class="rounded-lg border border-zinc-800 bg-zinc-950/40 p-3">
@@ -806,15 +831,16 @@ onBeforeUnmount(() => {
             </template>
             <a :href="loginUrls[pid]" target="_blank"
               class="rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-500">{{ t('settings.openLoginPage') }}</a>
-            <label class="cursor-pointer rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-500">
+            <span v-if="p.browser_profile" class="text-[11px] text-zinc-400">{{ t('common.profileHint') }}</span>
+            <label v-else class="cursor-pointer rounded border border-zinc-700 has-[:focus-visible]:ring-2 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-500">
               {{ t('settings.uploadCookies') }}
-              <input type="file" accept=".txt" class="hidden" @change="onUpload(pid, $event)" />
+              <input type="file" accept=".txt" class="sr-only" @change="onUpload(pid, $event)" />
             </label>
-            <select v-model="browserSel[pid]"
+            <select v-if="!p.browser_profile" v-model="browserSel[pid]" :aria-label="t('settings.importFromBrowser')"
               class="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-300 outline-none focus:border-indigo-500">
               <option v-for="b in browsers" :key="b" :value="b">{{ b }}</option>
             </select>
-            <button @click="importBrowser(pid, browserSel[pid] || 'chrome')"
+            <button v-if="!p.browser_profile" @click="importBrowser(pid, browserSel[pid] || 'chrome')"
               :disabled="!!importBusy"
               class="rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-emerald-500/60 hover:text-emerald-300 disabled:opacity-40">
               {{ importBusy === pid + (browserSel[pid] || 'chrome') ? t('settings.importingBtn') : t('settings.importFromBrowser') }}
@@ -917,6 +943,15 @@ onBeforeUnmount(() => {
             class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-indigo-500" />
         </label>
       </div>
+      <div class="mt-3 space-y-2 text-xs text-zinc-400">
+        <p>{{ t('uploads.enableScheduling') }}</p>
+        <div class="flex flex-wrap gap-4">
+          <label v-for="platform in ['youtube', 'douyin']" :key="platform" class="flex items-center gap-2">
+            <input type="checkbox" v-model="form['enable_' + platform + '_scheduling']" @change="dirty = true" class="accent-indigo-500" />
+            {{ platformLabel(platform) }} · {{ t('uploads.visibilities.scheduled') }}
+          </label>
+        </div>
+      </div>
     </div>
 
     <!-- Evil0ctal Fallback & YouTube API & System -->
@@ -1008,11 +1043,13 @@ onBeforeUnmount(() => {
     <!-- Bottom Save -->
     <div class="flex items-center justify-end gap-3">
       <span v-if="dirty" class="text-[11px] text-zinc-500">{{ t('settings.unsavedChanges') }}</span>
-      <button :disabled="saving || !dirty" @click="save"
+      <button :disabled="loading || !!loadError || saving || !dirty" @click="save"
         class="rounded-lg bg-indigo-500 px-4 py-1.5 text-xs font-medium text-white hover:bg-indigo-400 disabled:opacity-40">
         {{ saving ? t('settings.saving') : t('settings.saveBtn') }}
       </button>
     </div>
+
+    </fieldset>
 
     <!-- Bilibili QR Modal -->
     <div v-if="qr.show" class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6" @click.self="closeQR">

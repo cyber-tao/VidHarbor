@@ -1,7 +1,9 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useMessage } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
+import QueueStatus from '../components/QueueStatus.vue'
+import { useQueueSelection } from '../useQueueSelection.js'
 import { api } from '../api.js'
 import { fmtDateTime, fmtDuration, languageLabel, platformLabel } from '../format.js'
 import { t } from '../i18n.js'
@@ -17,11 +19,9 @@ const events = useEvents()
 
 const statusFilter = ref('all')
 const searchQuery = ref('')
-const loading = ref(false)
 const createOpen = ref(false)
 const createVideoId = ref(null)
 
-const selectedBatchId = ref(null)
 const selectedTaskId = ref(null)
 const inspectorScope = ref('shared') // 'shared' | 'language'
 const inspectorStage = ref('identify_speakers')
@@ -36,51 +36,14 @@ const actionBusy = ref(false)
 const deleteDialog = ref(null)
 const deleteConfirmTitleId = 'vh-delete-batch-title'
 let deletePointerOutside = false
-let pollTimer = null
-
-onMounted(async () => {
-  loading.value = true
-  try {
-    await events.loadLocalizations({ page_size: 100 })
-  } finally {
-    loading.value = false
-  }
-  syncFromRoute()
-  pollTimer = window.setInterval(() => {
-    if (!events.connected) events.loadLocalizations({ page_size: 100 })
-  }, 4000)
-})
-
-onUnmounted(() => {
-  window.clearInterval(pollTimer)
-})
-
-function syncFromRoute() {
-  if (route.params.batchId) {
-    selectedBatchId.value = String(route.params.batchId)
-  } else if (!selectedBatchId.value && filteredBatches.value.length) {
-    selectBatch(filteredBatches.value[0], { updateUrl: false })
-  }
-  if (route.query.video) {
-    createVideoId.value = Number(route.query.video)
-    createOpen.value = true
-  }
-}
-
-watch(() => route.params.batchId, (bid) => {
-  if (bid && bid !== selectedBatchId.value) {
-    const match = allBatches.value.find(b => b.id === String(bid))
-    if (match) selectBatch(match, { updateUrl: false })
-    else selectedBatchId.value = String(bid)
-  }
-})
+const deleteTarget = ref(null)
 
 watch(() => route.query.video, (vid) => {
   if (vid) {
     createVideoId.value = Number(vid)
     createOpen.value = true
   }
-})
+}, { immediate: true })
 
 const allBatches = computed(() => events.localizationBatchList)
 
@@ -97,16 +60,10 @@ const filteredBatches = computed(() => {
   })
 })
 
-watch(filteredBatches, (list) => {
-  if (!list.length) return
-  if (!selectedBatchId.value || !allBatches.value.some(b => b.id === selectedBatchId.value)) {
-    selectBatch(list[0], { updateUrl: false })
-  }
-})
-
-const selectedBatch = computed(() =>
-  allBatches.value.find(b => b.id === selectedBatchId.value) || null,
-)
+const {
+  selected: selectedBatch, select: selectBatch, loading: detailLoading, detailError, loadSelected,
+  listEl, detailEl, showDetail, backToList,
+} = useQueueSelection('localizationBatches', filteredBatches, initBatch)
 
 watch(selectedBatch, (batch) => {
   if (!batch) return
@@ -154,8 +111,8 @@ function pickDefaultStage(batch, preferredTask) {
   return { scope: 'shared', stage: sharedPlan[sharedPlan.length - 1] || 'source' }
 }
 
-function selectBatch(batch, { updateUrl = true } = {}) {
-  selectedBatchId.value = batch.id
+function initBatch(batch) {
+  pendingSeek = null
   const firstDub = (batch.tasks || []).find(task => task.mp4_url)
   activeDubId.value = firstDub ? String(firstDub.id) : ''
   const preferredTask = firstDub || batch.tasks?.[0] || null
@@ -163,9 +120,6 @@ function selectBatch(batch, { updateUrl = true } = {}) {
   const def = pickDefaultStage(batch, preferredTask)
   inspectorScope.value = def.scope
   inspectorStage.value = def.stage
-  if (updateUrl && route.params.batchId !== batch.id) {
-    router.replace({ name: 'localization-detail', params: { batchId: batch.id } })
-  }
 }
 
 function selectSharedStage(stage) {
@@ -194,9 +148,10 @@ function onLangTabKeydown(e, index) {
   else if (e.key === 'End') nextIdx = tasks.length - 1
   else return
   e.preventDefault()
+  const tabList = e.currentTarget.parentElement
   selectLanguageTab(tasks[nextIdx])
   nextTick(() => {
-    const tabBtn = e.currentTarget?.parentElement?.querySelectorAll('[role="tab"]')?.[nextIdx]
+    const tabBtn = tabList?.querySelectorAll('[role="tab"]')?.[nextIdx]
     tabBtn?.focus()
   })
 }
@@ -246,9 +201,9 @@ function onCanPlay() {
     el.playbackRate = rate
     if (playing) el.play().catch(() => {})
   }
-  const tracks = Array.from(el.textTracks)
-  for (const track of tracks) {
-    track.mode = activeSubtitleVtt.value ? 'showing' : 'disabled'
+  const external = el.querySelector('track')?.track
+  for (const track of Array.from(el.textTracks)) {
+    track.mode = track === external && activeSubtitleVtt.value ? 'showing' : 'disabled'
   }
 }
 
@@ -269,7 +224,7 @@ function sharedNodeState(batch, stage) {
   if (batch.shared_failed_stage === stage) return 'failed'
   if (batch.shared_stage === 'completed') {
     if (step.reused) return 'reused'
-    return step.finished_at || step.started_at ? 'done' : 'done'
+    return 'done'
   }
   const curIdx = plan.indexOf(batch.shared_stage)
   if (curIdx >= 0) {
@@ -339,24 +294,29 @@ function closeCreateDialog() {
   }
 }
 async function onBatchCreated(batch) {
-  events.localizationBatches[batch.id] = batch
+  createOpen.value = false
+  events.mergeRows('localizationBatches', [batch])
   selectBatch(batch)
   message.success(t('localization.stages.pending'))
 }
 
 // Cancel / Retry / Delete batch
-async function cancelOrDeleteBatch(batch) {
+async function cancelOrDeleteBatch(batch, remove = false) {
   if (actionBusy.value) return
   actionBusy.value = true
   try {
-    const res = await api.deleteLocalizationBatch(batch.id)
+    const res = await (remove ? api.deleteLocalizationBatch(batch.id) : api.cancelLocalizationBatch(batch.id))
     if (res?.deleted) {
       events.removeLocalBatch(batch.id)
-      selectedBatchId.value = null
-      router.replace({ name: 'localizations' })
+      if (res.cleanup_pending) message.warning(t('common.cleanupPending'))
+      if (route.params.batchId === batch.id) backToList()
     }
-    await events.loadLocalizations({ page_size: 100 })
+    await events.refreshQueue('localizationBatches')
   } catch (e) {
+    if (e.status === 409) {
+      loadSelected()
+      events.refreshQueue('localizationBatches')
+    }
     message.error(e.message)
   } finally {
     actionBusy.value = false
@@ -368,7 +328,7 @@ async function retryBatch(batch) {
   actionBusy.value = true
   try {
     const res = await api.retryLocalizationBatch(batch.id)
-    if (res?.batch) events.localizationBatches[res.batch.id] = res.batch
+    if (res?.batch) events.mergeRows('localizationBatches', [res.batch])
   } catch (e) {
     message.error(e.message)
   } finally {
@@ -377,13 +337,14 @@ async function retryBatch(batch) {
 }
 
 function openDeleteConfirm() {
+  deleteTarget.value = selectedBatch.value
   deleteDialog.value?.showModal()
 }
 function closeDeleteConfirm() {
   deleteDialog.value?.close()
 }
 function onDeleteClose() {
-  if (deleteDialog.value) deleteDialog.value.returnValue = ''
+  deleteTarget.value = null
 }
 function onDeletePointerDown(e) {
   if (e.target !== deleteDialog.value) { deletePointerOutside = false; return }
@@ -400,9 +361,9 @@ function onDeletePointerUp(e) {
   deletePointerOutside = false
 }
 async function confirmDeleteBatch() {
-  const batch = selectedBatch.value
+  const batch = deleteTarget.value
   closeDeleteConfirm()
-  if (batch) await cancelOrDeleteBatch(batch)
+  if (batch) await cancelOrDeleteBatch(batch, true)
 }
 
 const isBatchActive = (b) => b && ['pending', 'running'].includes(b.status)
@@ -420,8 +381,10 @@ let redubPointerOutside = false
 const canRedub = (task) => !!task && task.status === 'completed' && task.mode === 'interpret'
   && task.interpret_provider === 'volc' && task.providers?.asr === 'volc'
 const redubTask = computed(() => (canRedub(selectedTask.value) ? selectedTask.value : null))
+const redubTarget = ref(null)
 
 function openRedubDialog() {
+  redubTarget.value = redubTask.value
   redubError.value = ''
   redubLimitMode.value = 'auto'
   redubMaxSpeakers.value = ''
@@ -441,7 +404,7 @@ function onRedubPointerUp(e) {
   redubPointerOutside = false
 }
 async function submitRedub() {
-  const task = redubTask.value
+  const task = redubTarget.value
   if (!task || redubBusy.value) return
   let body
   if (redubLimitMode.value === 'limit') {
@@ -454,7 +417,7 @@ async function submitRedub() {
   try {
     const res = await api.redubLocalization(task.video_id, task.id, body)
     if (res?.batch) {
-      events.localizationBatches[res.batch.id] = res.batch
+      events.mergeRows('localizationBatches', [res.batch])
       redubBusy.value = false
       redubDialog.value?.close()
       selectBatch(res.batch)
@@ -539,7 +502,7 @@ async function submitRevise() {
     const res = await api.reviseLocalization(task.video_id, task.id, body)
     if (res?.batch) {
       const batch = res.batch.tasks || !res.tasks ? res.batch : { ...res.batch, tasks: res.tasks }
-      events.localizationBatches[batch.id] = batch
+      events.mergeRows('localizationBatches', [batch])
       delete drafts[task.id]
       selectBatch(batch)
       message.success(t('localization.revise.started'))
@@ -553,7 +516,7 @@ async function submitRevise() {
 </script>
 
 <template>
-  <div class="mx-auto flex w-full max-w-[1440px] flex-col gap-5 p-6">
+  <div class="mx-auto flex w-full min-w-0 max-w-[1440px] flex-col gap-5 p-3 sm:p-6">
     <!-- Top Header -->
     <header class="flex flex-wrap items-center justify-between gap-4">
       <div>
@@ -573,7 +536,7 @@ async function submitRevise() {
     <!-- Main Master-Detail Split -->
     <div class="flex min-h-0 flex-1 flex-col gap-5 lg:flex-row">
       <!-- Left Queue -->
-      <aside class="flex w-full shrink-0 flex-col gap-3 lg:w-80 xl:w-96">
+      <aside :class="{ 'max-lg:hidden': showDetail }" class="flex min-h-0 w-full shrink-0 flex-col gap-3 max-lg:flex-1 lg:w-80 xl:w-96">
         <div class="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
           <input
             v-model="searchQuery"
@@ -597,15 +560,13 @@ async function submitRevise() {
           </div>
         </div>
 
-        <div v-if="loading && !allBatches.length" class="rounded-xl border border-zinc-800 bg-zinc-900/40 p-6 text-center text-xs text-zinc-500">
-          {{ t('common.loading') }}
-        </div>
-        <div v-else-if="!filteredBatches.length" class="rounded-xl border border-zinc-800 bg-zinc-900/40 p-6 text-center space-y-2">
-          <div class="text-xs font-medium text-zinc-300">{{ t('localization.queueEmpty') }}</div>
-          <p class="text-[11px] leading-relaxed text-zinc-500">{{ t('localization.queueEmptyHint') }}</p>
+        <QueueStatus kind="localizationBatches" />
+        <div v-if="!filteredBatches.length && !events.queues.localizationBatches.loading && !events.queues.localizationBatches.error" class="rounded-xl border border-zinc-800 bg-zinc-900/40 p-6 text-center space-y-2">
+          <div class="text-xs font-medium text-zinc-300">{{ allBatches.length ? t('common.noMatches') : t('localization.queueEmpty') }}</div>
+          <p v-if="!allBatches.length" class="text-[11px] leading-relaxed text-zinc-500">{{ t('localization.queueEmptyHint') }}</p>
         </div>
 
-        <div v-else class="space-y-2 overflow-y-auto pr-1 lg:max-h-[calc(100vh-14rem)]">
+        <div v-else ref="listEl" class="space-y-2 overflow-y-auto pr-1 lg:max-h-[calc(100vh-14rem)]">
           <button
             v-for="batch in filteredBatches"
             :key="batch.id"
@@ -658,8 +619,13 @@ async function submitRevise() {
       </aside>
 
       <!-- Right Detail Workbench -->
-      <main class="min-w-0 flex-1 space-y-4">
-        <div v-if="!selectedBatch" class="flex min-h-64 items-center justify-center rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 p-8 text-xs text-zinc-500">
+      <main ref="detailEl" tabindex="-1" :class="{ 'max-lg:hidden': !showDetail }" class="min-w-0 flex-1 space-y-4 outline-none">
+        <button v-if="showDetail" type="button" class="text-xs text-indigo-400" @click="backToList">← {{ t('common.backToList') }}</button>
+        <div v-if="detailError" role="alert" class="text-sm text-red-400">{{ detailError }}
+          <button class="underline" @click="loadSelected">{{ t('common.retry') }}</button>
+        </div>
+        <div v-else-if="detailLoading">{{ t('common.loading') }}</div>
+        <div v-else-if="!selectedBatch" class="flex min-h-64 items-center justify-center rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 p-8 text-xs text-zinc-500">
           {{ t('localization.selectPrompt') }}
         </div>
 
@@ -930,7 +896,8 @@ async function submitRevise() {
           {{ t('localization.deleteBatchTitle') }}
         </h3>
         <p class="text-xs leading-relaxed text-zinc-400">
-          {{ t('localization.deleteBatchDesc', { count: selectedBatch?.tasks?.length || 0 }) }}
+          {{ deleteTarget?.video?.title }} · #{{ deleteTarget?.id }}<br />
+          {{ t('localization.deleteBatchDesc', { count: deleteTarget?.tasks?.length || 0 }) }}
         </p>
         <div class="flex justify-end gap-2">
           <button type="button" @click="closeDeleteConfirm"
@@ -961,7 +928,7 @@ async function submitRevise() {
       >
         <h3 :id="redubTitleId" class="text-sm font-semibold">{{ t('localization.redub.title') }}</h3>
         <p class="text-xs leading-relaxed text-zinc-400">
-          {{ t('localization.redub.intro', { language: redubTask ? languageLabel(redubTask.language) : '' }) }}
+          {{ t('localization.redub.intro', { language: redubTarget ? languageLabel(redubTarget.language) : '' }) }}
         </p>
         <p class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-200">
           {{ t('localization.redub.costNote') }}

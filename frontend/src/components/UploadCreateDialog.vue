@@ -1,6 +1,9 @@
 <script setup>
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { api } from '../api.js'
+import { localDateTime, scheduledTime, timeZone, visibilityFor } from '../forms.js'
+import { useVideoPicker } from '../useVideoPicker.js'
+import VideoPages from './VideoPages.vue'
 import { fmtDuration, languageLabel, platformLabel } from '../format.js'
 import { isZh, t } from '../i18n.js'
 import PlatformTag from './PlatformTag.vue'
@@ -18,9 +21,10 @@ let pointerDownOutside = false
 
 const platformsMeta = ref([])
 const readinessMap = ref({})
-const videos = ref([])
-const videoQuery = ref('')
-const selectedVideoId = ref(null)
+const { videos, videoQuery, selectedVideoId, selectedVideo, page, hasMore, loadingVideos, videoError, search } =
+  useVideoPicker(props, loadSources)
+const checking = ref('')
+let openSequence = 0
 
 const sources = ref(null)
 const loadingSources = ref(false)
@@ -38,8 +42,8 @@ const selectedPlatforms = ref(['bilibili'])
 const perPlatformConfig = reactive({})
 
 // Single-platform options & editable metadata
-const singleSubtitleMode = ref('native')
-const singleVisibility = ref('draft')
+const singleSubtitleMode = ref('')
+const singleVisibility = ref('')
 const singleScheduledAt = ref('')
 const llmProvider = ref('')
 const customPrompt = ref('')
@@ -63,39 +67,35 @@ const submitError = ref('')
 
 const COMMON_LANGUAGES = ['zh', 'zh-hant', 'en', 'ja', 'ko', 'es', 'fr', 'de', 'pt', 'ru']
 
-watch(() => props.open, async (isOpen) => {
+watch(() => props.open, async isOpen => {
+  const seq = ++openSequence
   await nextTick()
   const el = dialogEl.value
-  if (!el) return
-  if (isOpen) {
-    submitError.value = ''
-    generateError.value = ''
-    if (!el.open) el.showModal()
-    await Promise.all([loadPlatforms(), loadVideos()])
-    if (props.initialVideoId) {
-      selectedVideoId.value = Number(props.initialVideoId)
-    } else if (!selectedVideoId.value && videos.value.length) {
-      const ready = videos.value.find(v => v.file_exists !== false) || videos.value[0]
-      selectedVideoId.value = ready?.id ?? null
-    }
-  } else if (el.open) {
-    el.close()
+  if (!el || seq !== openSequence) return
+  if (!isOpen) {
+    if (el.open) el.close()
+    sources.value = null
+    return
   }
+  submitError.value = generateError.value = checking.value = ''
+  singleScheduledAt.value = singleVisibility.value = singleSubtitleMode.value = ''
+  selectedPlatforms.value = ['bilibili']
+  selectedPlatform.value = 'bilibili'
+  workflowMode.value = 'preview'
+  llmProvider.value = customPrompt.value = ''
+  for (const key of Object.keys(perPlatformConfig)) delete perPlatformConfig[key]
+  platformsMeta.value = []
+  readinessMap.value = {}
+  if (!el.open) el.showModal()
+  await loadPlatforms(seq)
 }, { immediate: true })
 
-watch(() => props.initialVideoId, (vid) => {
-  if (props.open && vid) selectedVideoId.value = Number(vid)
-})
-
-watch(selectedVideoId, async (vid) => {
-  if (!vid || !props.open) return
-  await loadSources(vid)
-})
-
-async function loadPlatforms() {
+async function loadPlatforms(seq) {
   try {
     const res = await api.uploadPlatforms()
+    if (seq !== openSequence) return
     platformsMeta.value = res.platforms || []
+    metaForm.copyright = platformsMeta.value.find(p => p.supports_copyright)?.default_copyright ?? 2
     readinessMap.value = res.readiness || {}
     for (const cap of platformsMeta.value) {
       if (!perPlatformConfig[cap.platform]) {
@@ -108,45 +108,44 @@ async function loadPlatforms() {
     }
     syncSinglePlatformDefaults()
   } catch (e) {
-    submitError.value = e.message
+    if (seq === openSequence) submitError.value = e.message
   }
 }
 
-async function loadVideos() {
+async function checkAccount(pid) {
+  const seq = openSequence
+  checking.value = pid
   try {
-    const res = await api.videos({ page: 1, page_size: 120 })
-    const items = res.items || []
-    if (props.initialVideoId && !items.some(v => v.id === Number(props.initialVideoId))) {
-      try {
-        const extra = await api.video(props.initialVideoId)
-        if (extra) items.unshift(extra)
-      } catch { /* ignore */ }
-    }
-    videos.value = items
+    const res = await api.checkUploadPlatform(pid)
+    if (seq === openSequence) readinessMap.value[pid] = res.readiness
   } catch (e) {
-    submitError.value = e.message
+    if (seq === openSequence) readinessMap.value[pid] = { ...readinessMap.value[pid], ready: false, live_message: e.message }
+  } finally {
+    if (seq === openSequence) checking.value = ''
   }
 }
 
-async function loadSources(videoId) {
+async function loadSources(videoId, current) {
   loadingSources.value = true
   sourceError.value = ''
   sources.value = null
   try {
     const data = await api.uploadSources(videoId)
+    if (!current()) return
+    if (data.video?.id !== videoId || data.video.created_at !== selectedVideo.value?.created_at) {
+      throw new Error(t('uploads.dialog.videoChanged'))
+    }
+    const requested = Number(props.initialVideoId) === videoId && props.initialLocalizationId != null
+    const picked = requested ? data.localizations.find(l => l.id === Number(props.initialLocalizationId)) : null
+    if (requested && (!picked || (picked.mode !== 'subtitle' && !picked.has_dub)
+      || (picked.mode === 'subtitle' && !picked.has_subtitle))) {
+      throw new Error(t('uploads.dialog.unavailableSource'))
+    }
     sources.value = data
-    const locs = data.localizations || []
-    let picked = null
-    if (props.initialLocalizationId) {
-      picked = locs.find(l => l.id === Number(props.initialLocalizationId)) || null
-    }
-    if (!picked) {
-      picked = locs.find(l => l.has_dub) || locs[0] || null
-    }
     if (picked) {
       selectedLocId.value = String(picked.id)
       language.value = picked.language || 'zh'
-      selectedSubKey.value = picked.has_subtitle ? 'auto' : (data.subtitles?.length ? `sub:${data.subtitles[0].id}` : 'none')
+      selectedSubKey.value = picked.has_subtitle ? 'auto' : 'none'
     } else {
       selectedLocId.value = ''
       const firstSub = data.subtitles?.[0]
@@ -159,21 +158,15 @@ async function loadSources(videoId) {
     metaForm.tagsText = (data.video?.tags || []).slice(0, activeCap.value?.max_tags || 10).join(', ')
     metaForm.source_url = data.video?.url || ''
     metaForm.summary_notes = ''
+    metaForm.llm_model = metaForm.llm_provider = ''
+    metaForm.copyright = platformsMeta.value.find(p => p.supports_copyright)?.default_copyright ?? 2
     syncSinglePlatformDefaults()
   } catch (e) {
-    sourceError.value = e.message
+    if (current()) sourceError.value = e.message
   } finally {
-    loadingSources.value = false
+    if (current()) loadingSources.value = false
   }
 }
-
-const filteredVideos = computed(() => {
-  const q = videoQuery.value.trim().toLowerCase()
-  if (!q) return videos.value
-  return videos.value.filter(v =>
-    (v.title || '').toLowerCase().includes(q) || String(v.id) === q,
-  )
-})
 
 const selectedLoc = computed(() =>
   (sources.value?.localizations || []).find(l => String(l.id) === selectedLocId.value) || null,
@@ -207,6 +200,7 @@ watch(selectedLocId, () => {
     language.value = selectedLoc.value.language || 'zh'
     if (selectedLoc.value.has_subtitle) selectedSubKey.value = 'auto'
   }
+  if (!selectedLoc.value?.has_subtitle && selectedSubKey.value === 'auto') selectedSubKey.value = 'none'
   syncSinglePlatformDefaults()
 })
 
@@ -217,15 +211,8 @@ const activeCap = computed(() =>
 function syncSinglePlatformDefaults() {
   const cap = activeCap.value
   if (!cap) return
-  if (!cap.subtitle_modes.includes(singleSubtitleMode.value)) {
-    singleSubtitleMode.value = cap.default_subtitle_mode
-  } else {
-    singleSubtitleMode.value = cap.default_subtitle_mode
-  }
-  if (!hasAvailableSubtitle.value) {
-    singleSubtitleMode.value = 'none'
-  }
-  singleVisibility.value = cap.default_visibility
+  if (!cap.subtitle_modes.includes(singleSubtitleMode.value)) singleSubtitleMode.value = cap.default_subtitle_mode
+  singleVisibility.value = visibilityFor(cap, singleVisibility.value)
   if (cap.categories?.length && !cap.categories.some(c => c.id === metaForm.category_id)) {
     metaForm.category_id = cap.categories[0].id
     metaForm.category_name = cap.categories[0].name
@@ -235,10 +222,12 @@ function syncSinglePlatformDefaults() {
   }
 }
 
-watch(selectedPlatform, syncSinglePlatformDefaults)
-watch(hasAvailableSubtitle, (has) => {
-  if (!has) singleSubtitleMode.value = 'none'
-  else if (activeCap.value) singleSubtitleMode.value = activeCap.value.default_subtitle_mode
+watch(selectedPlatform, () => {
+  singleScheduledAt.value = ''
+  syncSinglePlatformDefaults()
+})
+watch(singleVisibility, vis => {
+  if (vis !== 'scheduled') singleScheduledAt.value = ''
 })
 
 function catLabel(cat) {
@@ -248,12 +237,20 @@ function catLabel(cat) {
 
 function toggleBatchPlatform(pid) {
   const idx = selectedPlatforms.value.indexOf(pid)
-  if (idx >= 0) selectedPlatforms.value.splice(idx, 1)
+  if (idx >= 0) {
+    selectedPlatforms.value.splice(idx, 1)
+    perPlatformConfig[pid].scheduled_at = ''
+  }
   else selectedPlatforms.value.push(pid)
 }
 
+function generationInput() {
+  return JSON.stringify([openSequence, selectedVideoId.value, selectedPlatform.value, selectedLocId.value,
+    selectedSubKey.value, language.value, metaForm, llmProvider.value, customPrompt.value, workflowMode.value])
+}
 async function generateWithLlm() {
   if (!selectedVideoId.value || generating.value) return
+  const input = generationInput()
   generating.value = true
   generateError.value = ''
   try {
@@ -268,6 +265,7 @@ async function generateWithLlm() {
       custom_prompt: customPrompt.value.trim(),
       copyright: activeCap.value?.supports_copyright ? Number(metaForm.copyright) : null,
     })
+    if (input !== generationInput()) return
     const m = res.metadata || {}
     metaForm.title = m.title || ''
     metaForm.description = m.description || ''
@@ -280,34 +278,53 @@ async function generateWithLlm() {
     if (m.copyright) metaForm.copyright = m.copyright
     if (m.source_url !== undefined) metaForm.source_url = m.source_url
   } catch (e) {
-    generateError.value = e.message
+    if (input === generationInput()) generateError.value = e.message
   } finally {
     generating.value = false
   }
 }
 
-const canSubmit = computed(() => {
-  if (!selectedVideoId.value || submitting.value || !sources.value?.video?.file_exists) return false
-  if (workflowMode.value === 'preview') {
-    if (!metaForm.title.trim()) return false
-    if (singleVisibility.value === 'scheduled' && !singleScheduledAt.value) return false
-    return true
-  }
-  if (!selectedPlatforms.value.length || !sources.value?.llm?.configured) return false
-  return !selectedPlatforms.value.some((pid) => {
-    const cfg = perPlatformConfig[pid]
-    return cfg?.visibility === 'scheduled' && !cfg?.scheduled_at
+const targets = computed(() => {
+  const single = workflowMode.value === 'preview'
+  return (single ? [selectedPlatform.value] : selectedPlatforms.value).map(pid => {
+    const config = single
+      ? { visibility: singleVisibility.value, scheduled_at: singleScheduledAt.value, subtitle_mode: singleSubtitleMode.value }
+      : perPlatformConfig[pid] || {}
+    return {
+      pid, visibility: config.visibility,
+      when: scheduledTime(config.visibility, config.scheduled_at),
+      subtitle: hasAvailableSubtitle.value ? config.subtitle_mode : 'none',
+      account: readinessMap.value[pid],
+      cap: platformsMeta.value.find(p => p.platform === pid),
+    }
   })
 })
 
-function toIsoOrNull(localDt) {
-  if (!localDt) return null
-  const d = new Date(localDt)
-  return Number.isNaN(d.getTime()) ? null : d.toISOString()
-}
+const canSubmit = computed(() => {
+  if (loadingSources.value || generating.value || submitting.value || checking.value || !selectedVideoId.value
+    || sources.value?.video?.id !== selectedVideoId.value || !sources.value?.video?.file_exists) return false
+  if (workflowMode.value === 'preview' ? !metaForm.title.trim() : !sources.value?.llm?.configured) return false
+  return targets.value.length > 0 && targets.value.every(row => row.account?.ready
+    && row.cap?.visibilities.includes(row.visibility) && row.cap.subtitle_modes.includes(row.subtitle)
+    && (row.visibility !== 'scheduled' || row.when))
+})
 
 async function submit() {
   if (!canSubmit.value) return
+  if (targets.value.some(item => item.when && Date.parse(item.when) <= Date.now())) {
+    submitError.value = t('uploads.dialog.futureTime')
+    return
+  }
+  const publicTargets = targets.value.filter(item => ['scheduled', 'public'].includes(item.visibility))
+  if (publicTargets.length) {
+    const lines = publicTargets.map(({ pid, visibility, account, when }) => [
+      platformLabel(pid), account.nickname || t('uploads.dialog.accountUnknown'), t('uploads.account.' + (account.account_source || 'none')),
+      t('uploads.visibilities.' + visibility), when && localDateTime(when).replace('T', ' ') + ' (' + timeZone + ')',
+    ].filter(Boolean).join(' · '))
+    if (!window.confirm(t('uploads.dialog.confirmPublic', {
+      title: '#' + selectedVideoId.value + ' · ' + selectedVideo.value.title, platforms: lines.join('\n'),
+    }))) return
+  }
   submitting.value = true
   submitError.value = ''
   try {
@@ -317,6 +334,7 @@ async function submit() {
       payload = {
         video_id: selectedVideoId.value,
         platform: selectedPlatform.value,
+        account_revision: targets.value[0].account.account_revision,
         localization_task_id: selectedLoc.value?.id ?? null,
         subtitle_id: resolvedSubtitleId.value,
         language: language.value || 'zh',
@@ -324,7 +342,7 @@ async function submit() {
         subtitle_mode: hasAvailableSubtitle.value ? singleSubtitleMode.value : 'none',
         subtitle_source: resolvedSubtitleSource.value,
         visibility: singleVisibility.value,
-        scheduled_at: singleVisibility.value === 'scheduled' ? toIsoOrNull(singleScheduledAt.value) : null,
+        scheduled_at: targets.value[0].when,
         auto_generate_metadata: false,
         llm_provider: llmProvider.value || null,
         custom_prompt: customPrompt.value.trim(),
@@ -345,15 +363,13 @@ async function submit() {
       }
     } else {
       const overrides = {}
-      for (const pid of selectedPlatforms.value) {
-        const cfg = perPlatformConfig[pid] || {}
-        const cap = platformsMeta.value.find(p => p.platform === pid)
-        const smode = hasAvailableSubtitle.value ? (cfg.subtitle_mode || cap?.default_subtitle_mode || 'none') : 'none'
+      for (const { pid, subtitle, visibility, when, account } of targets.value) {
         overrides[pid] = {
-          subtitle_mode: smode,
-          subtitle_source: smode === 'none' ? 'none' : resolvedSubtitleSource.value,
-          visibility: cfg.visibility || cap?.default_visibility || 'private',
-          scheduled_at: cfg.visibility === 'scheduled' ? toIsoOrNull(cfg.scheduled_at) : null,
+          account_revision: account.account_revision,
+          subtitle_mode: subtitle,
+          subtitle_source: subtitle === 'none' ? 'none' : resolvedSubtitleSource.value,
+          visibility,
+          scheduled_at: when,
         }
       }
       payload = {
@@ -370,9 +386,15 @@ async function submit() {
         platform_overrides: overrides,
       }
     }
+    payload.expected_video_created_at = selectedVideo.value.created_at
     const res = await api.createUpload(payload)
     emit('created', res)
   } catch (e) {
+    if (e.status === 409) {
+      for (const row of targets.value) {
+        readinessMap.value[row.pid] = { ready: false, live_message: t('uploads.dialog.checkAgain') }
+      }
+    }
     submitError.value = e.message
   } finally {
     submitting.value = false
@@ -380,7 +402,7 @@ async function submit() {
 }
 
 function close() {
-  emit('close')
+  if (!submitting.value && props.open) emit('close')
 }
 function onPointerDown(e) {
   pointerDownOutside = e.target === dialogEl.value
@@ -395,7 +417,7 @@ function onPointerUp(e) {
   <dialog
     ref="dialogEl"
     class="vh-dialog vh-dialog-lg"
-    closedby="any"
+    closedby="closerequest"
     :aria-labelledby="titleId"
     @close="close"
     @cancel.prevent="close"
@@ -406,7 +428,7 @@ function onPointerUp(e) {
       <!-- Header -->
       <div class="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
         <h2 :id="titleId" class="text-sm font-semibold">{{ t('uploads.dialog.title') }}</h2>
-        <button type="button" @click="close"
+        <button type="button" :aria-label="t('localization.closeForm')" :disabled="submitting" @click="close"
           class="min-h-8 rounded-lg px-2 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200">
           ✕
         </button>
@@ -419,17 +441,23 @@ function onPointerUp(e) {
           <div class="font-medium text-zinc-200">{{ t('uploads.dialog.stepSource') }}</div>
           <div class="grid gap-3 sm:grid-cols-2">
             <div class="space-y-1.5 sm:col-span-2">
-              <div class="flex items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
                 <span class="text-zinc-400">{{ t('uploads.dialog.videoLabel') }}</span>
                 <input v-model="videoQuery" type="search" :placeholder="t('uploads.dialog.searchVideo')"
                   class="w-48 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none" />
               </div>
-              <select v-model="selectedVideoId"
+              <select v-model="selectedVideoId" :aria-label="t('uploads.dialog.videoLabel')"
                 class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none">
-                <option v-for="v in filteredVideos" :key="v.id" :value="v.id">
+                <option v-if="selectedVideo && !videos.some(v => v.id === selectedVideo.id)" :value="selectedVideo.id">
+                  #{{ selectedVideo.id }} · {{ selectedVideo.title }}
+                </option>
+                <option v-for="v in videos" :key="v.id" :value="v.id">
                   #{{ v.id }} · {{ v.title }} ({{ fmtDuration(v.duration) }})
                 </option>
               </select>
+              <p v-if="!videos.length && !loadingVideos" class="text-zinc-400">{{ t('localization.createDialog.noVideos') }}</p>
+              <VideoPages :page="page" :loading="loadingVideos" :has-more="hasMore" :error="videoError"
+                @page="p => search(p, !selectedVideoId && !!initialVideoId)" />
             </div>
 
             <div v-if="loadingSources" class="sm:col-span-2 text-zinc-500">{{ t('videoDetail.loading') }}</div>
@@ -439,7 +467,8 @@ function onPointerUp(e) {
                 <span class="text-zinc-400">{{ t('uploads.dialog.audioVideoSource') }}</span>
                 <select v-model="selectedLocId"
                   class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none">
-                  <option v-for="loc in sources.localizations" :key="loc.id" :value="String(loc.id)">
+                  <option v-for="loc in sources.localizations" :key="loc.id" :value="String(loc.id)"
+                    :disabled="loc.mode === 'subtitle' ? !loc.has_subtitle : !loc.has_dub">
                     {{ languageLabel(loc.language) }} · {{ loc.has_dub ? t('uploads.dialog.dubVersion') : t('uploads.dialog.subOnlyVersion') }} (#{{ loc.id }})
                   </option>
                   <option value="">{{ t('uploads.dialog.originalVideo') }}</option>
@@ -516,7 +545,8 @@ function onPointerUp(e) {
             <div class="grid gap-3 pt-1 sm:grid-cols-2">
               <label class="space-y-1">
                 <span class="text-zinc-400">{{ t('uploads.dialog.subtitleModeLabel') }}</span>
-                <select v-model="singleSubtitleMode" :disabled="!hasAvailableSubtitle"
+                <select :value="hasAvailableSubtitle ? singleSubtitleMode : 'none'" @change="singleSubtitleMode = $event.target.value"
+                  :disabled="!hasAvailableSubtitle"
                   class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 disabled:opacity-50">
                   <option v-for="mode in (activeCap?.subtitle_modes || ['none'])" :key="mode" :value="mode">
                     {{ t(`uploads.subtitleModes.${mode}`) }}
@@ -528,6 +558,7 @@ function onPointerUp(e) {
                 <span class="text-zinc-400">{{ t('uploads.dialog.visibilityLabel') }}</span>
                 <select v-model="singleVisibility"
                   class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200">
+                  <option v-if="!singleVisibility" disabled value="">{{ t('uploads.unavailableVisibility') }}</option>
                   <option v-for="vis in (activeCap?.visibilities || ['private'])" :key="vis" :value="vis">
                     {{ t(`uploads.visibilities.${vis}`) }}
                   </option>
@@ -535,7 +566,7 @@ function onPointerUp(e) {
               </label>
 
               <label v-if="singleVisibility === 'scheduled'" class="space-y-1 sm:col-span-2">
-                <span class="text-zinc-400">{{ t('uploads.dialog.scheduledAtLabel') }}</span>
+                <span class="text-zinc-400">{{ t('uploads.dialog.scheduledAtLabel') }} ({{ timeZone }})</span>
                 <input v-model="singleScheduledAt" type="datetime-local"
                   class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200" />
               </label>
@@ -559,13 +590,17 @@ function onPointerUp(e) {
                 </label>
 
                 <div v-if="selectedPlatforms.includes(cap.platform)" class="flex flex-wrap items-center gap-2">
-                  <select v-model="perPlatformConfig[cap.platform].subtitle_mode" :disabled="!hasAvailableSubtitle"
+                  <select :value="hasAvailableSubtitle ? perPlatformConfig[cap.platform].subtitle_mode : 'none'"
+                    @change="perPlatformConfig[cap.platform].subtitle_mode = $event.target.value" :disabled="!hasAvailableSubtitle"
+                    :aria-label="platformLabel(cap.platform) + ' ' + t('uploads.dialog.subtitleModeLabel')"
                     class="rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 disabled:opacity-50">
                     <option v-for="mode in cap.subtitle_modes" :key="mode" :value="mode">
                       {{ t(`uploads.subtitleModes.${mode}`) }}
                     </option>
                   </select>
                   <select v-model="perPlatformConfig[cap.platform].visibility"
+                    :aria-label="platformLabel(cap.platform) + ' ' + t('uploads.dialog.visibilityLabel')"
+                    @change="perPlatformConfig[cap.platform].scheduled_at = ''"
                     class="rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200">
                     <option v-for="vis in cap.visibilities" :key="vis" :value="vis">
                       {{ t(`uploads.visibilities.${vis}`) }}
@@ -573,6 +608,7 @@ function onPointerUp(e) {
                   </select>
                   <input v-if="perPlatformConfig[cap.platform].visibility === 'scheduled'"
                     v-model="perPlatformConfig[cap.platform].scheduled_at" type="datetime-local"
+                    :aria-label="platformLabel(cap.platform) + ' ' + t('uploads.dialog.scheduledAtLabel') + ' ' + timeZone"
                     class="rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200" />
                 </div>
               </div>
@@ -588,7 +624,7 @@ function onPointerUp(e) {
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="font-medium text-zinc-200">{{ t('uploads.dialog.stepMetadata') }}</span>
             <button v-if="workflowMode === 'preview'" type="button"
-              :disabled="!selectedVideoId || generating || !sources?.llm?.configured"
+              :disabled="!selectedVideoId || generating || !sources?.llm?.configured || !readinessMap[selectedPlatform]?.ready"
               @click="generateWithLlm"
               class="inline-flex items-center gap-1.5 rounded-lg bg-fuchsia-500/20 px-3 py-1.5 text-xs font-medium text-fuchsia-300 hover:bg-fuchsia-500/30 disabled:opacity-40">
               <span>✨</span>
@@ -685,6 +721,26 @@ function onPointerUp(e) {
           </div>
         </section>
 
+        <section v-if="sources && platformsMeta.length" class="space-y-2 break-words rounded-xl border border-zinc-700 p-3" aria-live="polite">
+          <h3 class="font-medium">{{ t('uploads.dialog.review') }}</h3>
+          <p>#{{ selectedVideoId }} · {{ selectedVideo?.title }} · {{ selectedLoc?.has_dub ? t('uploads.dialog.dubVersion') + ' #' + selectedLoc.id : t('uploads.dialog.originalVideo') }} · {{ languageLabel(language) }}</p>
+          <p v-if="!sources.video?.file_exists" class="text-red-400">{{ t('videoDetail.fileMissing') }}</p>
+          <div v-for="row in targets" :key="row.pid" class="space-y-1 border-t border-zinc-800 pt-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <b>{{ platformLabel(row.pid) }}</b>
+              <span>{{ row.account?.nickname || t('uploads.dialog.accountUnknown') }} · {{ t('uploads.account.' + (row.account?.account_source || 'none')) }}</span>
+              <button type="button" :disabled="!!checking || submitting" @click="checkAccount(row.pid)" class="text-indigo-400 underline">
+                {{ checking === row.pid ? t('settings.checkingLogin') : t('settings.checkUploadLogin') }}
+              </button>
+            </div>
+            <p v-if="!row.account?.ready" class="text-amber-300">{{ row.account?.live_message || row.account?.issues?.join(' · ') || t('uploads.dialog.notReadyBadge') }}</p>
+            <p v-if="row.visibility" :class="['scheduled','public'].includes(row.visibility) ? 'font-medium text-amber-300' : ''">
+              {{ t('uploads.visibilities.' + row.visibility) }} · {{ t('uploads.subtitleModes.' + row.subtitle) }}
+              <span v-if="row.subtitle !== 'none'">#{{ resolvedSubtitleId || selectedLoc?.id }}</span>
+              <span v-if="row.visibility === 'scheduled'"> · {{ t('uploads.dialog.futurePublic') }} {{ localDateTime(row.when).replace('T', ' ') }} ({{ timeZone }})</span>
+            </p>
+          </div>
+        </section>
         <p v-if="submitError" class="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-red-300">
           {{ submitError }}
         </p>
@@ -692,7 +748,7 @@ function onPointerUp(e) {
 
       <!-- Footer -->
       <div class="flex items-center justify-end gap-2 border-t border-zinc-800 px-5 py-3.5">
-        <button type="button" @click="close"
+        <button type="button" :disabled="submitting" @click="close"
           class="rounded-lg border border-zinc-700 px-3.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-500">
           {{ t('optionsDialog.cancel') }}
         </button>

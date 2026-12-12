@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useMessage } from 'naive-ui'
 import { useRoute } from 'vue-router'
+import { draftOptions, scheduleOptions } from '../forms.js'
 import { api } from '../api.js'
 import { PLATFORM_OPTIONS as PLATFORM_TABS, fmtDateTime, platformLabel } from '../format.js'
 import { isZh, t, tCategory, tPeriod, tTriggerDesc } from '../i18n.js'
@@ -12,17 +13,22 @@ const route = useRoute()
 const events = useEvents()
 const list = ref([])
 const loading = ref(false)
+const loadError = ref('')
+let sequence = 0
 const focusId = ref(0)
 
 async function load() {
+  const seq = ++sequence
   loading.value = true
   try {
     const res = await api.listSchedules()
+    if (seq !== sequence) return
     list.value = res.schedules
+    loadError.value = ''
   } catch (e) {
-    message.error(e.message)
+    if (seq === sequence) loadError.value = e.message
   } finally {
-    loading.value = false
+    if (seq === sequence) loading.value = false
   }
 }
 onMounted(() => {
@@ -42,8 +48,7 @@ const weekdays = computed(() =>
 const editor = reactive({
   show: false, id: 0, name: '', mode: 'daily',
   at_time: '09:00', weekdays: [0], interval_minutes: 120, cron: '0 9 * * *',
-  selections: [], useDefault: true,
-  max_height: 1080, codec: 'h265', sub_langs: '', audio_langs: '',
+  selections: [], ...draftOptions(),
 })
 const metaCache = reactive({})   // platform -> categories
 
@@ -53,7 +58,7 @@ async function ensureMeta(platform) {
     const res = await api.chartsMeta(platform)
     metaCache[platform] = res.categories
   } catch {
-    metaCache[platform] = []
+    message.error(t('common.metaError', { platform: platformLabel(platform) }))
   }
 }
 
@@ -74,14 +79,15 @@ function addSelection() {
 function removeSelection(i) { editor.selections.splice(i, 1) }
 
 async function onSelPlatform(sel) {
-  await ensureMeta(sel.platform)
-  const cats = catsOf(sel.platform)
+  const platform = sel.platform
+  await ensureMeta(platform)
+  if (platform !== sel.platform) return
+  const cats = catsOf(platform)
   sel.category = cats[0]?.id ?? (allowCustom(sel.platform) ? '__custom__' : '')
   sel.period = periodsOf(sel)[0]?.id ?? ''
   sel.custom = ''
 }
 function onSelCategory(sel) {
-  if (sel.category === '__custom__') return
   sel.period = periodsOf(sel)[0]?.id ?? ''
 }
 function selectionPayload(sel) {
@@ -108,27 +114,22 @@ function openCreate() {
   Object.assign(editor, {
     show: true, id: 0, name: '', mode: 'daily',
     at_time: '09:00', weekdays: [0], interval_minutes: 120, cron: '0 9 * * *',
-    selections: [], useDefault: true,
-    max_height: 1080, codec: 'h265', sub_langs: '', audio_langs: '',
+    selections: [], ...draftOptions(),
   })
   addSelection()
 }
 
-async function openEdit(row) {
+function openEdit(row) {
   Object.assign(editor, {
     show: true, id: row.id, name: row.name, mode: row.mode,
     at_time: row.at_time || '09:00',
-    weekdays: Array.isArray(row.weekdays) && row.weekdays.length ? row.weekdays : [0],
+    weekdays: Array.isArray(row.weekdays) && row.weekdays.length ? [...row.weekdays] : [0],
     interval_minutes: row.interval_minutes || 120,
     cron: row.cron || '0 9 * * *',
-    selections: [], useDefault: !row.options || !Object.keys(row.options).length,
-    max_height: row.options?.max_height ?? 1080,
-    codec: row.options?.codec ?? 'h265',
-    sub_langs: (row.options?.sub_langs ?? []).join(', '),
-    audio_langs: (row.options?.audio_langs ?? []).join(', '),
+    selections: [], ...draftOptions(row.options || {}),
   })
   for (const s of row.selections) {
-    await ensureMeta(s.platform)
+    ensureMeta(s.platform)
     const isCustom = String(s.category).startsWith('custom:')
     editor.selections.push({
       platform: s.platform,
@@ -139,14 +140,21 @@ async function openEdit(row) {
   }
 }
 
+const editorDialog = ref(null)
+const saveError = ref('')
 const saving = ref(false)
+watch(() => editor.show, visible => {
+  saveError.value = ''
+  if (visible) editorDialog.value?.showModal()
+  else editorDialog.value?.close()
+}, { flush: 'post' })
 async function save() {
-  if (!editor.name.trim()) { message.error(t('schedules.errNameRequired')); return }
-  if (!editor.selections.length) { message.error(t('schedules.errSelectionRequired')); return }
+  if (!editor.name.trim()) { saveError.value = t('schedules.errNameRequired'); return }
+  if (!editor.selections.length) { saveError.value = t('schedules.errSelectionRequired'); return }
   if (editor.selections.some((s) => s.category === '__custom__' && !s.custom.trim())) {
-    message.error(t('schedules.errCustomRequired')); return
+    saveError.value = t('schedules.errCustomRequired'); return
   }
-  const options = editor.useDefault ? {} : buildOptions()
+  const options = scheduleOptions(editor)
   const payload = {
     name: editor.name.trim(), mode: editor.mode,
     at_time: editor.at_time,
@@ -164,19 +172,10 @@ async function save() {
     editor.show = false
     load()
   } catch (e) {
-    message.error(e.message)
+    saveError.value = e.message
   } finally {
     saving.value = false
   }
-}
-
-function buildOptions() {
-  const opts = { max_height: Number(editor.max_height), codec: editor.codec }
-  const subs = editor.sub_langs.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
-  if (subs.length) opts.sub_langs = subs
-  const auds = editor.audio_langs.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
-  if (auds.length) opts.audio_langs = auds
-  return opts
 }
 
 async function toggle(row) {
@@ -204,18 +203,21 @@ async function remove(row) {
 }
 
 const heights = computed(() => [
+  { v: '', label: t('common.inherit') },
+  { v: 4320, label: '4320p' },
   { v: 0, label: t('optionsDialog.bestUnlimited') },
   { v: 2160, label: '2160p' },
   { v: 1440, label: '1440p' },
   { v: 1080, label: '1080p' },
   { v: 720, label: '720p' },
   { v: 480, label: '480p' },
+  { v: 360, label: '360p' },
 ])
 </script>
 
 <template>
-  <div class="mx-auto max-w-4xl space-y-4 p-6">
-    <div class="flex items-center gap-3">
+  <div class="mx-auto w-full min-w-0 max-w-4xl space-y-4 p-3 sm:p-6">
+    <div class="flex flex-wrap items-center gap-3">
       <h1 class="text-xl font-semibold">{{ t('schedules.title') }}</h1>
       <span class="text-xs text-zinc-500">{{ t('schedules.subtitle') }}</span>
       <button @click="openCreate"
@@ -224,7 +226,10 @@ const heights = computed(() => [
       </button>
     </div>
 
-    <div v-if="loading && !list.length" class="py-16 text-center text-sm text-zinc-600">{{ t('schedules.loading') }}</div>
+    <div v-if="loadError" role="alert" class="text-sm text-red-400">
+      {{ loadError }} <button class="underline" @click="load">{{ t('common.retry') }}</button>
+    </div>
+    <div v-else-if="loading && !list.length" class="py-16 text-center text-sm text-zinc-600">{{ t('schedules.loading') }}</div>
     <div v-else-if="!list.length" class="flex flex-col items-center gap-2 py-16 text-zinc-600">
       <span class="text-3xl">⏱️</span>
       <span class="text-sm">{{ t('schedules.emptyTitle') }}</span>
@@ -241,7 +246,7 @@ const heights = computed(() => [
           row.enabled ? 'bg-emerald-500/15 text-emerald-400' : 'bg-zinc-800 text-zinc-500']">
           {{ row.enabled ? t('schedules.enabled') : t('schedules.disabled') }}
         </span>
-        <div class="ml-auto flex items-center gap-1.5">
+        <div class="ml-auto flex flex-wrap items-center gap-1.5">
           <button @click="runNow(row)" :disabled="running === row.id"
             class="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 hover:border-indigo-500/60 hover:text-indigo-300 disabled:opacity-40">
             {{ running === row.id ? t('schedules.runningBtn') : t('schedules.runNowBtn') }}
@@ -280,8 +285,9 @@ const heights = computed(() => [
     </div>
 
     <!-- Editor Modal -->
-    <div v-if="editor.show" class="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/70 p-6" @click.self="editor.show = false">
-      <div class="w-full max-w-2xl overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900">
+    <dialog ref="editorDialog" class="vh-dialog w-full" :aria-label="editor.id ? t('schedules.editTitle') : t('schedules.newTitle')"
+      @cancel.prevent="!saving && (editor.show = false)" @click.self="!saving && (editor.show = false)">
+      <div class="w-full overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900">
         <div class="border-b border-zinc-800 px-4 py-3 text-sm font-medium">
           {{ editor.id ? t('schedules.editTitle') : t('schedules.newTitle') }}
         </div>
@@ -295,7 +301,7 @@ const heights = computed(() => [
           <!-- Trigger Time -->
           <div>
             <div class="mb-1.5 text-xs text-zinc-400">{{ t('schedules.runTimeLabel') }}</div>
-            <div class="flex gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-1 text-xs">
+            <div class="flex flex-wrap gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-1 text-xs">
               <button v-for="m in [
                 { v: 'daily', label: t('schedules.modeDaily') }, { v: 'weekly', label: t('schedules.modeWeekly') },
                 { v: 'interval', label: t('schedules.modeInterval') }, { v: 'cron', label: t('schedules.modeCron') }]"
@@ -390,20 +396,28 @@ const heights = computed(() => [
                 <span class="text-[11px] text-zinc-500">{{ t('schedules.targetCodec') }}</span>
                 <select v-model="editor.codec"
                   class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200 outline-none focus:border-indigo-500">
+                  <option value="">{{ t('common.inherit') }}</option>
                   <option value="h265">H.265</option>
                   <option value="h264">H.264</option>
                 </select>
               </label>
-              <label class="col-span-2 space-y-1">
-                <span class="text-[11px] text-zinc-500">{{ t('schedules.subLangsHint') }}</span>
-                <input v-model="editor.sub_langs" placeholder="zh.*, en.*"
-                  class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-indigo-500" />
-              </label>
+              <div v-for="kind in ['sub', 'audio']" :key="kind" class="col-span-2 space-y-1">
+                <label class="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+                  {{ t(kind === 'sub' ? 'optionsDialog.subLangs' : 'optionsDialog.audioLangs') }}
+                  <input type="checkbox" v-model="editor[kind + 'Default']" class="accent-indigo-500" />
+                  {{ t('common.inherit') }}
+                </label>
+                <input v-if="!editor[kind + 'Default']" v-model="editor[kind + '_langs']"
+                  :aria-label="t(kind === 'sub' ? 'optionsDialog.subLangs' : 'optionsDialog.audioLangs')"
+                  :placeholder="t(kind === 'sub' ? 'common.noSubtitles' : 'common.noAudioPreference')"
+                  class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-indigo-500" />
+              </div>
             </div>
           </div>
         </div>
+        <p v-if="saveError" role="alert" class="px-4 py-2 text-xs text-red-400">{{ saveError }}</p>
         <div class="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3">
-          <button @click="editor.show = false"
+          <button :disabled="saving" @click="editor.show = false"
             class="rounded-lg border border-zinc-700 px-3.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-500">{{ t('schedules.cancelBtn') }}</button>
           <button :disabled="saving" @click="save"
             class="rounded-lg bg-indigo-500 px-4 py-1.5 text-xs font-medium text-white hover:bg-indigo-400 disabled:opacity-40">
@@ -411,6 +425,6 @@ const heights = computed(() => [
           </button>
         </div>
       </div>
-    </div>
+    </dialog>
   </div>
 </template>

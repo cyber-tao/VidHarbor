@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import { useRouter } from 'vue-router'
 import { api } from '../api.js'
@@ -7,34 +7,26 @@ import { useEvents } from '../stores.js'
 import { extractUrls } from '../urls.js'
 import { fmtCount, fmtSize, platformColor, platformLabel } from '../format.js'
 import { isDark, t } from '../i18n.js'
-import ChartBox from '../components/ChartBox.vue'
 import PlatformTag from '../components/PlatformTag.vue'
 import DownloadOptionsDialog from '../components/DownloadOptionsDialog.vue'
 
+const ChartBox = defineAsyncComponent(() => import('../components/ChartBox.vue'))
 const message = useMessage()
 const router = useRouter()
 const events = useEvents()
-const stats = ref(null)
+const stats = computed(() => events.stats)
 const urlsText = ref('')
 const pendingUrls = ref([])
 const showOptions = ref(false)
 const activeCodec = ref('')
 
-async function load() {
-  try {
-    stats.value = await api.stats()
-  } catch (e) {
-    message.error(t('dashboard.statsError') + e.message)
-  }
-}
 onMounted(async () => {
-  load()
+  events.refreshQueue('tasks')
   try {
     const res = await api.getSettings()
     activeCodec.value = res.settings.library.video_codec === 'h264' ? 'H.264' : 'H.265'
   } catch { /* fallback */ }
 })
-watch(() => events.statsVersion, load)
 
 const codecText = computed(() =>
   activeCodec.value ? `${t('dashboard.unifiedMp4')} (${activeCodec.value}/AAC)` : t('dashboard.unifiedMp4'),
@@ -49,7 +41,9 @@ function quickAdd() {
   pendingUrls.value = urls
   showOptions.value = true
 }
-function onQuickDone() {
+function onQuickDone(res) {
+  events.mergeRows('tasks', res.tasks)
+  events.scheduleStats()
   urlsText.value = ''
   router.push('/tasks')
 }
@@ -116,18 +110,24 @@ const statusColor = {
 </script>
 
 <template>
-  <div class="mx-auto max-w-6xl space-y-5 p-6">
+  <div class="mx-auto w-full min-w-0 max-w-6xl space-y-5 p-3 sm:p-6">
     <h1 class="text-xl font-semibold">{{ t('dashboard.title') }}</h1>
 
+    <p v-if="events.statsError" role="alert" class="text-sm text-red-400">
+      {{ t('dashboard.statsError') }}{{ events.statsError }}
+      <button class="underline" @click="events.refreshStats()">{{ t('common.retry') }}</button>
+    </p>
+    <p v-else-if="!stats" role="status">{{ t('common.loading') }}</p>
+    <template v-if="stats">
     <!-- Stat Cards -->
-    <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+    <div class="grid grid-cols-2 gap-2 sm:gap-4 lg:grid-cols-4">
       <div v-for="c in cards" :key="c.label"
-        class="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+        class="min-w-0 rounded-xl border border-zinc-800 bg-zinc-900/60 p-2 sm:p-4">
         <div class="flex items-center justify-between">
           <span class="text-xs text-zinc-500">{{ c.label }}</span>
           <svg class="h-4 w-4" :class="c.tint" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path :d="c.icon" /></svg>
         </div>
-        <div class="mt-2 text-2xl font-semibold tabular-nums">{{ c.value }}</div>
+        <div class="mt-2 break-words text-lg sm:text-2xl font-semibold tabular-nums">{{ c.value }}</div>
         <div class="mt-1 text-[11px] text-zinc-600">{{ c.sub }}</div>
       </div>
     </div>
@@ -144,11 +144,13 @@ const statusColor = {
       </div>
     </div>
 
+    </template>
+
     <div class="grid gap-4 lg:grid-cols-5">
       <!-- Quick Download -->
       <div class="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 lg:col-span-2">
         <div class="mb-2 text-sm font-medium text-zinc-300">{{ t('dashboard.quickDownload') }}</div>
-        <textarea v-model="urlsText" rows="4" :placeholder="t('dashboard.quickPlaceholder')"
+        <textarea :aria-label="t('dashboard.quickDownload')" v-model="urlsText" rows="4" :placeholder="t('dashboard.quickPlaceholder')"
           class="w-full resize-none rounded-lg border border-zinc-700 bg-zinc-950 p-3 font-mono text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-indigo-500" />
         <button :disabled="!urlsText.trim()" @click="quickAdd"
           class="mt-2 w-full rounded-lg bg-indigo-500 py-2 text-sm font-medium text-white transition-colors hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-40">

@@ -1,16 +1,14 @@
 <script setup>
 import { computed } from 'vue'
-import { useRouter } from 'vue-router'
 import { fmtDuration, fmtSize, platformLabel, platformColor } from '../format.js'
 
 const props = defineProps({ video: { type: Object, required: true } })
-const router = useRouter()
 const thumbUrl = computed(() => `/api/videos/${props.video.id}/thumbnail`)
 </script>
 
 <template>
-  <div class="group cursor-pointer overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/60 transition-all hover:border-zinc-600 hover:shadow-lg hover:shadow-black/20"
-    @click="router.push(`/video/${video.id}`)">
+  <router-link class="group block min-w-0 cursor-pointer overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/60 transition-all hover:border-zinc-600 hover:shadow-lg hover:shadow-black/20"
+    :to="`/video/${video.id}`">
     <div class="vh-media-frame relative aspect-video overflow-hidden bg-zinc-800">
       <img :src="thumbUrl" :alt="video.title" referrerpolicy="no-referrer" loading="lazy"
         class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]" />
@@ -32,5 +30,5 @@ const thumbUrl = computed(() => `/api/videos/${props.video.id}/thumbnail`)
         <span class="shrink-0">{{ fmtSize(video.file_size) }}</span>
       </div>
     </div>
-  </div>
+  </router-link>
 </template>
