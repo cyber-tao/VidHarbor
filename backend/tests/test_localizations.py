@@ -1105,6 +1105,40 @@ def test_translation_batches_keep_cue_order_and_limit_agent_plan_payloads(provid
     assert [cue for batch in batches for cue in batch] == cues
 
 
+def test_early_tts_failure_does_not_submit_the_whole_video(monkeypatch, tmp_path):
+    cues = [dict(id=str(i), start_ms=i * 1000, end_ms=(i + 1) * 1000, text=f"Line {i}") for i in range(120)]
+    pipeline = _timed_pipeline(tmp_path, cues)
+    calls = []
+
+    def generate(text, *args):
+        calls.append(text)
+        if text == "Line 0":
+            raise ValueError("Quota exceeded")
+        return _tone_pcm(400)
+
+    monkeypatch.setattr(media, "voice_style", lambda *_: {})
+    monkeypatch.setattr(volcengine, "volc_tts", generate)
+    with pytest.raises(ValueError, match="Quota exceeded"):
+        pipeline._synthesize(cues, "fr", Event(), lambda *a, **kw: None)
+    assert 1 <= len(calls) <= 6
+
+
+def test_synthesis_reports_actual_tail_fit_duration(monkeypatch, tmp_path):
+    cues = [{"id": "1", "start_ms": 0, "end_ms": 1000, "text": "Target response"}]
+    pipeline = _timed_pipeline(tmp_path, cues)
+    pipeline.duration = 1000
+    monkeypatch.setattr(media, "voice_style", lambda *_: {})
+    monkeypatch.setattr(volcengine, "volc_tts", lambda *_: _tone_pcm(1040))
+    monkeypatch.setattr(media, "adjust_voice_tempo", lambda pcm, factor, cancel: _tone_pcm(round(1040 / factor)))
+    detail = {}
+    clips = pipeline._synthesize(cues, "fr", Event(), lambda *a, **kw: None, stage_detail=detail)
+    row = detail["cues"][0]
+    assert row["end_ms"] == 1000
+    assert row["output_end_ms"] == row["final_spoken_ms"] == cues[0]["end_ms"] < 1000
+    assert len(clips[0][1]) == row["final_spoken_ms"] * media.DUB_RATE * 2 // 1000
+    assert row["tempo"] > 1.01 and detail["tempo_adjusted_count"] == 1
+
+
 def test_two_timed_rewrites_use_the_measured_duration_and_play_the_final_pcm(monkeypatch, tmp_path):
     cues = [{"id": "57", "start_ms": 44_220, "end_ms": 45_380, "text": "The complete target dialogue"}]
     pipeline = _timed_pipeline(tmp_path, cues)
@@ -1519,7 +1553,10 @@ def test_global_localizations_multi_language_batch_stages_and_assets(
     assert client.post(f"/api/localizations/{batch_id}/retry").status_code == 409
     shared_dir = shared_artifact_dir(get_settings(), video_id, batch_id)
     assert shared_dir.is_dir()
-    deleted = client.delete(f"/api/localizations/{batch_id}")
+    assert client.delete(f"/api/localizations/{batch_id}?intent=cancel").status_code == 409
+    assert client.delete(f"/api/localizations/{batch_id}").status_code == 409
+    assert shared_dir.is_dir()
+    deleted = client.delete(f"/api/localizations/{batch_id}?intent=delete")
     assert deleted.status_code == 200 and deleted.json()["deleted"] is True
     assert not shared_dir.exists()
     assert client.get(f"/api/localizations/{batch_id}").status_code == 404

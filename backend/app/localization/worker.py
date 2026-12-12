@@ -13,7 +13,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from ..config import Settings, get_settings
-from ..db import _aggregate_batch_status, get_sessionmaker
+from ..db import _aggregate_batch_status, get_sessionmaker, lifecycle_lock
 from ..downloader.ytdlp import DownloadCancelled
 from ..events import bus
 from ..models import LocalizationBatch, LocalizationTask, Video, iso_utc, utcnow
@@ -27,7 +27,7 @@ _DELETE_FILES = "delete_files"
 SHARED_STAGES = ("source", "separate", "recognize", "identify_speakers")
 _MAX_LANGUAGE_WORKERS = 2
 
-mutation_lock = threading.RLock()
+mutation_lock = lifecycle_lock
 _reader_lock = threading.Lock()
 _artifact_readers: Counter[int] = Counter()
 
@@ -96,14 +96,15 @@ def _purge_result_files(settings: Settings, task: LocalizationTask) -> bool:
     return True
 
 
-def _cleanup_batch_shared_if_empty(settings: Settings, session, video_id: int, batch_id: str) -> None:
+def _cleanup_batch_shared_if_empty(settings: Settings, session, video_id: int, batch_id: str) -> bool:
     remaining = session.scalar(
         select(LocalizationTask.id)
         .where(LocalizationTask.batch_id == batch_id, LocalizationTask.status != "deleted")
         .limit(1)
     )
     if remaining is not None:
-        return
+        LocalizationWorker._sync_batch_status(session, batch_id)
+        return True
     batch = session.get(LocalizationBatch, batch_id)
     if batch is not None:
         batch.status = "deleted"
@@ -111,12 +112,17 @@ def _cleanup_batch_shared_if_empty(settings: Settings, session, video_id: int, b
     if _BATCH_ID.fullmatch(batch_id):
         shared = shared_artifact_dir(settings, video_id, batch_id)
         _remove_tree(shared)
+        if shared.exists():
+            if batch is not None:
+                batch.shared_stage = _DELETE_FILES
+            return False
         bdir = batch_dir(settings, video_id, batch_id)
         for parent in (bdir, bdir.parent):
             try:
                 parent.rmdir()
             except OSError:
                 break
+    return True
 
 
 def remove_result(settings: Settings, session, task: LocalizationTask) -> bool:
@@ -128,7 +134,7 @@ def remove_result(settings: Settings, session, task: LocalizationTask) -> bool:
     session.commit()
     bus.publish("localization", {"id": task.id, "video_id": task.video_id, "deleted": True})
     removed = _purge_result_files(settings, task)
-    _cleanup_batch_shared_if_empty(settings, session, task.video_id, task.batch_id)
+    removed = _cleanup_batch_shared_if_empty(settings, session, task.video_id, task.batch_id) and removed
     session.commit()
     publish_batch(session, task.batch_id)
     if not removed:
@@ -153,7 +159,7 @@ def remove_batch_results(settings: Settings, session, batch: LocalizationBatch) 
         bus.publish("localization", {"id": task.id, "video_id": task.video_id, "deleted": True})
         if not _purge_result_files(settings, task):
             all_removed = False
-    _cleanup_batch_shared_if_empty(settings, session, batch.video_id, batch.id)
+    all_removed = _cleanup_batch_shared_if_empty(settings, session, batch.video_id, batch.id) and all_removed
     session.commit()
     bus.publish("localization_batch", {"id": batch.id, "video_id": batch.video_id, "deleted": True})
     return True, not all_removed
@@ -164,13 +170,17 @@ def _prune_deleted_results(settings: Settings) -> None:
         tasks = session.scalars(select(LocalizationTask).where(
             LocalizationTask.status == "deleted", LocalizationTask.stage == _DELETE_FILES,
         )).all()
-        touched_batches: set[tuple[int, str]] = set()
+        touched_batches = {
+            (b.video_id, b.id) for b in session.scalars(select(LocalizationBatch).where(
+                LocalizationBatch.status == "deleted", LocalizationBatch.shared_stage == _DELETE_FILES,
+            ))
+        }
         for task in tasks:
             if _purge_result_files(settings, task):
                 touched_batches.add((task.video_id, task.batch_id))
         for video_id, bid in touched_batches:
             _cleanup_batch_shared_if_empty(settings, session, video_id, bid)
-        if tasks:
+        if tasks or touched_batches:
             session.commit()
 
 
@@ -255,6 +265,7 @@ def task_snapshot(task: LocalizationTask) -> dict:
     return {
         "id": task.id, "video_id": task.video_id, "batch_id": task.batch_id,
         "mode": mode, "language": task.language,
+        "interpret_protocol": options.get("interpret_protocol"),
         "interpret_provider": (options.get("interpret_provider") or "openai") if mode == "interpret" else None,
         "providers": {key: options.get(f"{key}_provider") for key in ("llm", "asr", "tts")},
         "status": task.status, "stage": task.stage, "progress": task.progress, "error": task.error,
@@ -408,14 +419,6 @@ class LocalizationWorker:
         with mutation_lock:
             if event := self._task_cancels.get(task_id):
                 event.set()
-            bid = self._task_batches.get(task_id)
-            if bid and all(
-                self._task_cancels[tid].is_set()
-                for tid, t_bid in self._task_batches.items()
-                if t_bid == bid and tid in self._task_cancels
-            ):
-                if b_ev := self._batch_cancels.get(bid):
-                    b_ev.set()
 
     def cancel_batch(self, batch_id: str) -> None:
         with mutation_lock:
@@ -459,27 +462,30 @@ class LocalizationWorker:
         settings = get_settings()
         sm = get_sessionmaker()
         work_dir = _work_dir(settings, batch)
-        with sm() as session:
-            ids = list(session.scalars(
-                select(LocalizationTask.id).where(LocalizationTask.batch_id == batch,
-                                                 LocalizationTask.status == "pending")
-                .order_by(LocalizationTask.id)
-            ))
-            if not ids:
+        batch_cancel = threading.Event()
+        with mutation_lock, sm() as session:
+            pending = session.scalars(select(LocalizationTask).where(
+                LocalizationTask.batch_id == batch, LocalizationTask.status == "pending"
+            ).order_by(LocalizationTask.id)).all()
+            if not pending:
                 return
-            first_task = session.get(LocalizationTask, ids[0])
+            first_task = pending[0]
             batch_row = session.get(LocalizationBatch, batch)
-            if first_task is None:
-                return
             video_id = first_task.video_id
             options = json.loads(first_task.options)
-        if not _BATCH_ID.fullmatch(batch) or not _regular_path(work_dir):
-            for task_id in ids:
-                self._fail(task_id, "failed", "The localization work directory is invalid.")
-            return
-
-        batch_cancel = threading.Event()
-        with mutation_lock:
+            # Individual retries may have changed the interpretation protocol.
+            # Dispatch one group at a time, reusing the media checkpoint.
+            protocol = options.get("interpret_protocol", settings.localization.openai_interpret_protocol)
+            ids = [t.id for t in pending if json.loads(t.options).get(
+                "interpret_protocol", settings.localization.openai_interpret_protocol
+            ) == protocol]
+            if not _BATCH_ID.fullmatch(batch) or not _regular_path(work_dir):
+                for task_id in ids:
+                    self._fail(task_id, "failed", "The localization work directory is invalid.")
+                return
+            if batch_row is not None:
+                batch_row.status = "running"
+                session.commit()
             self._batch_cancels[batch] = batch_cancel
             for task_id in ids:
                 self._task_batches[task_id] = batch
@@ -491,10 +497,6 @@ class LocalizationWorker:
                 self._fail_batch_shared(batch, ids, "failed", msg)
                 return
 
-            if not (hasattr(pipeline, "prepare_shared") and hasattr(pipeline, "run_language")):
-                self._run_legacy_sequential(settings, batch, ids, pipeline, work_dir)
-                return
-
             # Phase 1: Shared preprocessing once per batch
             shared_done = (
                 batch_row is not None
@@ -504,6 +506,7 @@ class LocalizationWorker:
             try:
                 if shared_done:
                     with mutation_lock, sm() as session:
+                        check_cancel(batch_cancel)
                         b = session.get(LocalizationBatch, batch)
                         if b is not None:
                             b.status = "running"
@@ -513,6 +516,7 @@ class LocalizationWorker:
                     pipeline.prepare_shared(batch_cancel, lambda *args, **kwargs: None)
                 else:
                     with mutation_lock, sm() as session:
+                        check_cancel(batch_cancel)
                         b = session.get(LocalizationBatch, batch)
                         if b is not None:
                             now = iso_utc(utcnow())
@@ -529,6 +533,7 @@ class LocalizationWorker:
 
                     pipeline.prepare_shared(batch_cancel, shared_report)
                     with mutation_lock, sm() as session:
+                        check_cancel(batch_cancel)
                         b = session.get(LocalizationBatch, batch)
                         if b is not None:
                             _finish_batch_activity(b)
@@ -628,55 +633,8 @@ class LocalizationWorker:
                 for tid in ids:
                     self._task_cancels.pop(tid, None)
                     self._task_batches.pop(tid, None)
+            bus.mark_stats_dirty()
             _prune_work(settings, batch)
-
-    def _run_legacy_sequential(
-        self, settings: Settings, batch: str, ids: list[int], pipeline: object, work_dir: Path,
-    ) -> None:
-        sm = get_sessionmaker()
-        for task_id in ids:
-            if self._stop.is_set():
-                break
-            cancel = threading.Event()
-            with mutation_lock, sm() as session:
-                task = session.get(LocalizationTask, task_id)
-                if task is None or task.status != "pending":
-                    continue
-                self._task_cancels[task_id] = cancel
-                now = iso_utc(utcnow())
-                task.activity = {"started_at": now, "steps": {"source": {"started_at": now}}}
-                task.status, task.stage = "running", "source"
-                session.commit()
-                publish(task)
-                options = json.loads(task.options)
-            output = work_dir / f"output-{task_id}"
-            try:
-                if not _regular_path(output):
-                    raise ValueError("The localization output directory is invalid.")
-                _remove_tree(output)
-                validate_services(options, [task.language], pipeline.config)
-
-                def report(stage, value, **detail):
-                    self._progress(task_id, stage, value, cancel, **detail)
-
-                estimated = pipeline.run(task.language, output, cancel, report)
-                self._finish(settings, task_id, output, pipeline, estimated, cancel)
-            except DownloadCancelled:
-                stopped = self._stop.is_set()
-                self._fail(task_id, "failed" if stopped else "canceled",
-                           "Interrupted by server shutdown. Retry to continue." if stopped else "")
-            except (ValueError, RuntimeError, OSError) as exc:
-                if isinstance(exc, OSError):
-                    self._fail(task_id, "failed", "The localization files could not be read or written.")
-                else:
-                    self._fail(task_id, "failed", str(exc)[:500])
-            except Exception:  # noqa: BLE001
-                log.exception("Unexpected localization error for task %s", task_id)
-                self._fail(task_id, "failed", "Unexpected localization error. See server logs.")
-            finally:
-                _remove_tree(output)
-                with mutation_lock:
-                    self._task_cancels.pop(task_id, None)
 
     @staticmethod
     def _pipeline(settings: Settings, video_id: int, options: dict, work: Path) -> Pipeline:
@@ -763,6 +721,8 @@ class LocalizationWorker:
     def _fail_batch_shared(batch_id: str, task_ids: list[int], status: str, error: str) -> None:
         with mutation_lock, get_sessionmaker()() as session:
             batch = session.get(LocalizationBatch, batch_id)
+            if batch is not None and batch.status == "deleted":
+                return
             failed_stage = batch.shared_stage if batch is not None else "source"
             if batch is not None:
                 _finish_batch_activity(batch, failed=status == "failed")
@@ -771,7 +731,7 @@ class LocalizationWorker:
                 batch.error = error
             for tid in task_ids:
                 task = session.get(LocalizationTask, tid)
-                if task is not None and task.status in ACTIVE:
+                if task is not None and task.batch_id == batch_id and task.status in ACTIVE:
                     task.activity = dict(
                         task.activity or {},
                         finished_at=iso_utc(utcnow()),
@@ -779,6 +739,8 @@ class LocalizationWorker:
                     )
                     task.status = task.stage = status
                     task.error = error
+            session.flush()
+            LocalizationWorker._sync_batch_status(session, batch_id)
             session.commit()
             if error:
                 log.warning("Localization batch %s failed at %s: %s", batch_id, failed_stage, error)
@@ -850,37 +812,13 @@ class LocalizationWorker:
                 task.source_language = pipeline.source_language
                 task.source_subtitle = pipeline.recognized
                 task.estimated_subtitle_timing = result.direct
+                LocalizationWorker._sync_batch_status(session, task.batch_id)
                 session.commit()
             except Exception:
                 shutil.rmtree(destination, ignore_errors=True)
                 raise
             publish(task)
             publish_batch(session, task.batch_id)
-
-    @staticmethod
-    def _finish(
-        settings: Settings, task_id: int, output: Path, pipeline: Pipeline, estimated: bool, cancel: threading.Event,
-    ) -> None:
-        with mutation_lock, get_sessionmaker()() as session:
-            check_cancel(cancel)
-            task = session.get(LocalizationTask, task_id)
-            if task is None or task.status != "running":
-                raise DownloadCancelled()
-            destination = artifact_dir(settings, task)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            output.replace(destination)
-            try:
-                finish_activity(task)
-                task.activity = dict(task.activity, fallback_ranges=pipeline.fallback_ranges)
-                task.status, task.stage, task.progress = "completed", "completed", 1.0
-                task.source_language = pipeline.source_language
-                task.source_subtitle = pipeline.recognized
-                task.estimated_subtitle_timing = estimated
-                session.commit()
-            except Exception:
-                shutil.rmtree(destination, ignore_errors=True)
-                raise
-            publish(task)
 
     @staticmethod
     def _fail(task_id: int, status: str, error: str) -> None:

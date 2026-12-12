@@ -9,9 +9,8 @@ import json
 import logging
 import re
 import shutil
-import time
 import wave
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -2264,12 +2263,24 @@ class Pipeline:
                          current=index, total=total, unit="cues")
         else:
             with ThreadPoolExecutor(max_workers=min(tts_workers, total)) as pool:
-                futures = [pool.submit(synth_one, source) for source in timed_cues]
-                for index, future in enumerate(futures, 1):
-                    check_cancel(cancel)
-                    items.append(future.result())
-                    progress("synthesize", synthesis_start + (0.86 - synthesis_start) * index / total,
-                             current=index, total=total, unit="cues")
+                # Keep a small lookahead in cue order. A failed request must not
+                # leave an entire long video queued for billable synthesis.
+                futures = deque()
+                pending_sources = iter(timed_cues)
+                try:
+                    for index in range(1, total + 1):
+                        check_cancel(cancel)
+                        while len(futures) < tts_workers * 2:
+                            source = next(pending_sources, None)
+                            if source is None:
+                                break
+                            futures.append(pool.submit(synth_one, source))
+                        items.append(futures.popleft().result())
+                        progress("synthesize", synthesis_start + (0.86 - synthesis_start) * index / total,
+                                 current=index, total=total, unit="cues")
+                finally:
+                    for future in futures:
+                        future.cancel()
 
         # Batch-shorten remaining overflowing cues (brief responses were handled locally above).
         rewrite_states: dict[str, dict] = {}
@@ -2370,11 +2381,6 @@ class Pipeline:
             budget = source["available_ms"]
             unadjusted = item["pcm"]
             pcm = _dub_tempo(unadjusted, budget, cancel) if translated_dub else unadjusted
-            unadjusted_ms = _spoken_ms(unadjusted)
-            final_ms = _spoken_ms(pcm)
-            tempo = round(unadjusted_ms / max(1, final_ms), 2) if final_ms < unadjusted_ms else 1.0
-            if tempo > 1.01:
-                tempo_adjusted_count += 1
             if item["shortened"]:
                 shortened_count += 1
             lines.append(_DubLine(source, item["full_text"], item["text"], pcm, unadjusted))
@@ -2389,8 +2395,6 @@ class Pipeline:
                 "end_ms": source["end_ms"],
                 "budget_ms": budget,
                 "initial_spoken_ms": item["initial_ms"],
-                "final_spoken_ms": final_ms,
-                "tempo": tempo,
                 "shortened": item["shortened"],
             })
 
@@ -2401,8 +2405,18 @@ class Pipeline:
             captions, clips = self._finish_lines(lines, cancel, out_fallback_ranges, out_fallback_cues)
         cues[:] = captions
         fallback_ids = {c["id"] for c in out_fallback_cues}
-        for row in cue_rows:
+        # Tail fitting can change audio after initial synthesis. Keep source
+        # coordinates for revisions and record actual output timing separately.
+        for row, line, caption in zip(cue_rows, lines, captions, strict=True):
             row["fallback"] = row["id"] in fallback_ids
+            row["output_start_ms"] = caption["start_ms"]
+            row["output_end_ms"] = caption["end_ms"]
+            final_ms = caption["end_ms"] - caption["start_ms"]
+            row["final_spoken_ms"] = final_ms
+            tempo = 1.0 if row["fallback"] else max(1.0, round(_spoken_ms(line.unadjusted_pcm) / max(1, final_ms), 2))
+            row["tempo"] = tempo
+            if tempo > 1.01:
+                tempo_adjusted_count += 1
         if stage_detail is not None:
             stage_detail.update({
                 "language": target,
@@ -2464,6 +2478,8 @@ class Pipeline:
             progress("interpret", 0.40 + 0.52 * index / len(groups),
                      current=index, total=len(groups), unit="segments")
         captions, clips = self._schedule_translation(lines, cancel, estimated=True)
+        for detail, (start, pcm) in zip(segments_detail, clips, strict=True):
+            detail.update(output_start_ms=start, output_end_ms=start + _spoken_ms(pcm), spoken_ms=_spoken_ms(pcm))
         if stage_detail is not None:
             stage_detail.update({
                 "language": target,

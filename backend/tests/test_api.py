@@ -46,8 +46,9 @@ class TestTaskValidation:
         monkeypatch.setattr(client.app.state.queue, "submit", lambda *a: None)
         task = client.post("/api/tasks", json={"urls": ["https://example.org/intent"]}).json()["tasks"][0]
         url = f"/api/tasks/{task['id']}"
+        assert client.delete(url, params={"expected_created_at": "old"}).status_code == 409
         assert client.delete(url + "?intent=delete").status_code == 409
-        assert client.delete(url).json() == {"canceled": True}
+        assert client.delete(url, params={"expected_created_at": task["created_at"]}).json() == {"canceled": True}
         assert client.delete(url + "?intent=cancel").status_code == 409
         assert client.delete(url).status_code == 409
         page = client.get("/api/tasks?page_size=1").json()
@@ -420,6 +421,33 @@ class TestVideoDelete:
             s.commit()
             vid = v.id
         return vid, p
+
+    def test_delete_conflicts_and_file_failure_preserve_video(self, client, monkeypatch):
+        from app.api import videos
+        from app.db import get_sessionmaker
+        from app.models import UploadTask
+
+        vid, p = self._make_dummy()
+        url = f"/api/videos/{vid}"
+        assert client.delete(url, params={"expected_created_at": "different"}).status_code == 409
+        with get_sessionmaker()() as session:
+            upload = UploadTask(video_id=vid, platform="bilibili", status="running")
+            session.add(upload)
+            session.commit()
+            assert client.delete(url).status_code == 409
+            upload.status = "completed"
+            upload.activity = {"subtitle_status": "pending"}
+            session.commit()
+            assert client.delete(url).status_code == 409
+            upload.activity = {"subtitle_status": "confirmed"}
+            session.commit()
+        with monkeypatch.context() as patch:
+            patch.setattr(videos, "_unlink_retry", lambda _: False)
+            assert client.delete(url).json() == {"deleted": False, "files_failed": 1, "files_removed": 0}
+        assert p.exists()
+        current = client.get(url).json()
+        assert client.delete(url, params={"expected_created_at": current["created_at"]}).json()["deleted"]
+        assert not p.exists()
 
     def test_delete_removes_file(self, client):
         vid, p = self._make_dummy()

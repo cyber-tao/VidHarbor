@@ -13,7 +13,7 @@ from app.config import Settings
 from app.db import get_sessionmaker
 from app.downloader.ytdlp import DownloadCancelled
 from app.localization import worker
-from app.models import LocalizationTask, Video
+from app.models import LocalizationBatch, LocalizationTask, Video
 
 
 def test_activity_column_migration_preserves_existing_tasks():
@@ -82,33 +82,42 @@ def test_failed_language_retry_reuses_shared_work_and_removes_stale_attempt(sett
     localization = worker.LocalizationWorker()
     prepared = []
     generated = []
+    with get_sessionmaker()() as session:
+        session.add(LocalizationBatch(id=batch, video_id=failed.video_id, options=failed.options))
+        session.commit()
 
     class Pipeline:
         config = {}
         recognized = True
         source_language = "en"
-        fallback_ranges = []
+        speaker_profiles = []
 
         def __init__(self, folder):
             assert folder == work
             self.folder = folder
 
-        def run(self, language, output, cancel, progress):
-            marker = self.folder / "checkpoint.json"
-            if not marker.exists():
+        def has_valid_checkpoint(self):
+            return (self.folder / "checkpoint.json").exists()
+
+        def prepare_shared(self, cancel, progress):
+            if not self.has_valid_checkpoint():
                 _save_marker(self.folder)
-                prepared.append(language)
+                prepared.append("shared")
+                progress("source", 0.06)
+                progress("recognize", 0.36)
+
+        def run_language(self, language, output, cancel, progress):
             assert not output.exists()
             output.mkdir()
             (output / "subtitles.srt").write_text(language, encoding="utf-8")
             generated.append(language)
             progress("translate", 0.4, current=0, total=3, unit="cues")
             progress("translate", 0.4, current=2, total=3, unit="cues")
-            if generated == ["fr"]:
+            if language == "fr" and generated.count("fr") == 1:
                 raise ValueError("Synthetic TTS fit failure")
             progress("translate", 0.55, current=3, total=3, unit="cues")
             progress("export", 0.98)
-            return False
+            return worker.LanguageRunResult(False, [], [], [], None)
 
     monkeypatch.setattr(localization, "_pipeline", lambda _, video, options, directory: Pipeline(directory))
     localization._run_batch(batch)
@@ -116,10 +125,11 @@ def test_failed_language_retry_reuses_shared_work_and_removes_stale_attempt(sett
     assert _status(finished) == "completed"
     with get_sessionmaker()() as session:
         snapshot = worker.task_snapshot(session.get(LocalizationTask, failed.id))
+        shared_steps = session.get(LocalizationBatch, batch).shared_activity["steps"]
     assert snapshot["failed_stage"] == "translate"
     assert snapshot["progress_detail"]["current"] == 2
     assert snapshot["progress_detail"]["total"] == 3
-    assert snapshot["steps"]["source"]["finished_at"] <= snapshot["steps"]["translate"]["started_at"]
+    assert shared_steps["source"]["finished_at"] <= snapshot["steps"]["translate"]["started_at"]
     assert snapshot["started_at"] <= snapshot["finished_at"]
     assert (work / "checkpoint.json").is_file()
     assert not (work / f"output-{failed.id}").exists()
@@ -139,8 +149,8 @@ def test_failed_language_retry_reuses_shared_work_and_removes_stale_attempt(sett
     assert snapshot["failed_stage"] is None
     assert snapshot["steps"]["translate"]["current"] == 3
     assert snapshot["steps"]["export"]["finished_at"] == snapshot["finished_at"]
-    assert generated == ["fr", "es", "fr"]
-    assert prepared == ["fr"]
+    assert sorted(generated[:2]) == ["es", "fr"] and generated[2:] == ["fr"]
+    assert prepared == ["shared"]
     assert not work.exists()
     assert old_result.read_text(encoding="utf-8") == "es"
     assert (worker.artifact_dir(settings, failed) / "subtitles.srt").read_text(encoding="utf-8") == "fr"
@@ -159,7 +169,9 @@ def test_original_dialogue_ranges_are_published_with_completed_result(settings, 
         session.commit()
     output = tmp_path / "dub-output"
     output.mkdir()
-    worker.LocalizationWorker._finish(settings, task.id, output, pipeline, False, Event())
+    worker.LocalizationWorker._finish_language(
+        settings, task.id, output, pipeline, worker.LanguageRunResult(False, ranges, [], [], None), Event(),
+    )
     with get_sessionmaker()() as session:
         row = session.get(LocalizationTask, task.id)
         assert row.activity["fallback_ranges"] == ranges
@@ -204,7 +216,10 @@ def test_cancellation_and_deleted_video_release_their_checkpoints(settings, monk
     class CanceledPipeline:
         config = {}
 
-        def run(self, language, output, cancel, progress):
+        def prepare_shared(self, cancel, progress):
+            pass
+
+        def run_language(self, language, output, cancel, progress):
             raise DownloadCancelled()
 
     localization = worker.LocalizationWorker()
@@ -306,4 +321,93 @@ def test_worker_runs_shared_preprocessing_once_for_multiple_languages(settings, 
     with get_sessionmaker()() as session:
         b = session.get(LocalizationBatch, batch_id)
         assert b.status == "completed" and b.shared_stage == "completed"
+    assert all(_status(t) == "completed" for t in tasks)
+
+
+def test_individual_cancellation_does_not_cancel_waiting_language(settings):
+    batch, tasks = _make_batch("en", "fr", "de")
+    runner = worker.LocalizationWorker()
+    runner._batch_cancels[batch] = Event()
+    runner._task_batches = {t.id: batch for t in tasks}
+    runner._task_cancels = {t.id: Event() for t in tasks[:2]}
+    for task in tasks[:2]:
+        runner.cancel(task.id)
+        assert runner._task_cancels[task.id].is_set()
+    assert not runner._batch_cancels[batch].is_set()
+    runner.cancel_batch(batch)
+    assert runner._batch_cancels[batch].is_set()
+
+
+def test_shared_artifact_lock_is_retried_even_after_language_cleanup(settings, monkeypatch):
+    batch_id, (task,) = _make_batch("en", status="completed")
+    shared = worker.shared_artifact_dir(settings, task.video_id, batch_id)
+    marker = _save_marker(shared)
+    with get_sessionmaker()() as session:
+        batch = LocalizationBatch(id=batch_id, video_id=task.video_id, options=task.options,
+                                  status="completed", shared_stage="completed")
+        session.add(batch)
+        session.commit()
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_remove_tree", lambda path: None)
+            assert worker.remove_batch_results(settings, session, batch) == (True, True)
+            assert marker.exists()
+    worker._prune_deleted_results(settings)
+    assert not marker.exists()
+    with get_sessionmaker()() as session:
+        assert session.get(LocalizationBatch, batch_id).shared_stage == "deleted"
+
+
+def test_pending_revisions_protect_source_and_deletion_recomputes_status(settings):
+    from fastapi import HTTPException
+    from app.api.localizations import _check_retry_source, _ensure_results_unused
+
+    batch, (source, failed) = _make_batch("en", "fr", status="completed")
+    with get_sessionmaker()() as session:
+        session.add(LocalizationBatch(id=batch, video_id=source.video_id, options=source.options,
+                                      status="partial_failed", shared_stage="completed"))
+        session.get(LocalizationTask, failed.id).status = "failed"
+        session.commit()
+        for opts in ({"revision": {"source_task_id": source.id}}, {"redub_source_task_id": source.id}):
+            child = LocalizationTask(video_id=source.video_id, batch_id=uuid4().hex, language="en",
+                                     options=json.dumps(opts), status="pending")
+            session.add(child)
+            session.commit()
+            with pytest.raises(HTTPException) as busy:
+                _ensure_results_unused(session, source.video_id, [source.id])
+            assert busy.value.status_code == 409
+            child.status = "failed"
+            session.commit()
+        _ensure_results_unused(session, source.video_id, [source.id])
+        worker.remove_result(settings, session, session.get(LocalizationTask, source.id))
+        assert session.get(LocalizationBatch, batch).status == "failed"
+        with pytest.raises(HTTPException) as missing:
+            _check_retry_source(session, source.video_id, opts)
+        assert missing.value.status_code == 409
+
+
+def test_batch_retry_keeps_each_languages_interpretation_protocol(settings, monkeypatch):
+    batch, tasks = _make_batch("en", "fr")
+    protocols = {"en": "chat_audio", "fr": "realtime_translate"}
+    with get_sessionmaker()() as session:
+        for task in tasks:
+            session.get(LocalizationTask, task.id).options = json.dumps({
+                "mode": "interpret", "interpret_provider": "openai", "interpret_protocol": protocols[task.language],
+            })
+        session.commit()
+    runner = worker.LocalizationWorker()
+    calls = {}
+
+    def build(settings, video_id, options, directory):
+        def run(language, output, cancel, progress):
+            calls[language] = options["interpret_protocol"]
+            output.mkdir(parents=True)
+            return worker.LanguageRunResult(True, [], [], [], None)
+        return SimpleNamespace(config={}, source_language="zh", recognized=True,
+                               prepare_shared=lambda *_: None, run_language=run)
+
+    monkeypatch.setattr(runner, "_pipeline", build)
+    runner._run_batch(batch)
+    assert _status(tasks[1]) == "pending"
+    runner._run_batch(batch)
+    assert calls == protocols
     assert all(_status(t) == "completed" for t in tasks)

@@ -15,6 +15,8 @@ from starlette.types import Receive, Scope, Send
 
 from ..config import get_settings
 from ..db import _aggregate_batch_status, get_sessionmaker
+from ..events import bus
+from ..uploader.worker import subtitle_busy
 from ..localization import media, providers, redub, revision, volcengine
 from ..localization.compliance import LanguageCompliance
 from ..localization.pipeline import embedded_subtitles, safe_media_path, validate_services
@@ -153,7 +155,9 @@ def _ensure_idle(session, video_id: int) -> None:
     active = session.scalar(select(LocalizationTask.id).where(
         LocalizationTask.video_id == video_id, LocalizationTask.status.in_(ACTIVE),
     ).limit(1))
-    if active is not None:
+    if active is not None or session.scalar(select(LocalizationBatch.id).where(
+        LocalizationBatch.video_id == video_id, LocalizationBatch.status == "running",
+    ).limit(1)) is not None:
         raise HTTPException(409, "This video already has a localization in progress.")
 
 
@@ -273,6 +277,10 @@ def localization_source(video_id: int):
             path = safe_media_path(settings.library_root, video.video_path)
         except (ValueError, OSError) as exc:
             raise HTTPException(410, "The source video file is unavailable.") from exc
+        files = [
+            {"id": sub.id, "lang": sub.lang, "auto_generated": sub.auto_generated, "format": sub.format}
+            for sub in video.subtitles
+        ]
     try:
         _, audios = media.probe_source(path)
         subtitles = embedded_subtitles(path)
@@ -281,7 +289,7 @@ def localization_source(video_id: int):
     defaults = cfg.provider_defaults
     volc_targets = sorted(volcengine.VOLC_TTS_LANGUAGES)
     return {
-        "audio_tracks": audios, "subtitle_streams": subtitles, "languages": list(LANGUAGES),
+        "audio_tracks": audios, "subtitles": files, "subtitle_streams": subtitles, "languages": list(LANGUAGES),
         "defaults": {**defaults, "interpret": _default_interpret_provider(defaults)},
         "visual_speaker_analysis": cfg.enable_visual_speaker_analysis,
         "configured": {
@@ -301,6 +309,7 @@ def localization_source(video_id: int):
 def create_localization(video_id: int, body: LocalizeRequest, request: Request):
     with mutation_lock, get_sessionmaker()() as session:
         batch_snap, snapshots = _resolve_and_create_batch(session, video_id, body)
+    bus.mark_stats_dirty()
     request.app.state.localization_worker.wake()
     return {"batch": batch_snap, "tasks": snapshots}
 
@@ -327,12 +336,14 @@ def cancel_localization(video_id: int, task_id: int, request: Request):
                     tasks_all = session.scalars(
                         select(LocalizationTask).where(LocalizationTask.batch_id == task.batch_id)
                     ).all()
-                    batch.status = _aggregate_batch_status([t.status for t in tasks_all])
-                    if batch.shared_stage in ("pending", "source", "separate", "recognize", "identify_speakers"):
-                        batch.shared_stage = "canceled"
+                    if batch.status != "running":
+                        batch.status = _aggregate_batch_status([t.status for t in tasks_all])
+                        if batch.shared_stage != "completed":
+                            batch.shared_stage = "canceled"
             session.commit()
             publish(task)
             publish_batch(session, task.batch_id)
+            bus.mark_stats_dirty()
         elif task.status == "running":
             request.app.state.localization_worker.cancel(task.id)
         else:
@@ -354,6 +365,7 @@ def retry_localization(video_id: int, task_id: int, request: Request, body: Loca
             if options.get("interpret_provider", "openai") != "openai":
                 raise HTTPException(422, "Only OpenAI speech translation accepts a protocol override.")
             options["interpret_protocol"] = body.interpret_protocol
+        _check_retry_source(session, video_id, options)
         _verify_options(_video(session, video_id), options, [task.language])
         task.options = json.dumps(options)
         task.status = task.stage = "pending"
@@ -372,6 +384,7 @@ def retry_localization(video_id: int, task_id: int, request: Request, body: Loca
         publish(task)
         publish_batch(session, task.batch_id)
         snapshot = task_snapshot(task)
+    bus.mark_stats_dirty()
     request.app.state.localization_worker.wake()
     return {"task": snapshot}
 
@@ -391,6 +404,7 @@ def redub_localization(video_id: int, task_id: int, request: Request, body: Redu
         options = redub.build_options(source_options, source.id, max_speakers)
         _verify_options(video, options, [source.language])
         batch_snap, snapshots = _enqueue_batch(session, video, options, [source.language])
+    bus.mark_stats_dirty()
     request.app.state.localization_worker.wake()
     return {"batch": batch_snap, "tasks": snapshots}
 
@@ -410,20 +424,38 @@ def revise_localization(video_id: int, task_id: int, request: Request, body: rev
         options = revision.build_options(source_options, source.id, body)
         _verify_options(video, options, [source.language])
         batch_snap, snapshots = _enqueue_batch(session, video, options, [source.language])
+    bus.mark_stats_dirty()
     request.app.state.localization_worker.wake()
     return {"batch": batch_snap, "tasks": snapshots}
 
 
-def _ensure_no_active_uploads(session, task_ids: list[int]) -> None:
+def _source_task_id(options: dict) -> int | None:
+    return (options.get("revision") or {}).get("source_task_id") or options.get("redub_source_task_id")
+
+
+def _check_retry_source(session, video_id: int, options: dict) -> None:
+    source_id = _source_task_id(options)
+    if not source_id:
+        return
+    try:
+        module = revision if "revision" in options else redub
+        source, _, source_options = module.resolve_source(session, video_id, source_id)
+        module.load_reference(get_settings(), source, source_options)
+    except (revision.RevisionError, redub.RedubError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+def _ensure_results_unused(session, video_id: int, task_ids: list[int]) -> None:
     if not task_ids:
         return
-    busy = session.scalar(
-        select(UploadTask.id)
-        .where(UploadTask.localization_task_id.in_(task_ids), UploadTask.status.in_(("pending", "running")))
-        .limit(1)
-    )
-    if busy is not None:
+    uploads = session.scalars(select(UploadTask).where(UploadTask.localization_task_id.in_(task_ids)))
+    if any(upload.status in ACTIVE or subtitle_busy(upload) for upload in uploads):
         raise HTTPException(409, "有上传任务正在使用该本地化结果，请先取消上传任务。")
+    dependents = session.scalars(select(LocalizationTask.options).where(
+        LocalizationTask.video_id == video_id, LocalizationTask.status.in_(ACTIVE),
+    ))
+    if any(_source_task_id(json.loads(raw)) in task_ids for raw in dependents):
+        raise HTTPException(409, "A revision or re-dub still depends on this result.")
 
 
 @router.delete("/{task_id}/result")
@@ -432,7 +464,7 @@ def delete_localization_result(video_id: int, task_id: int):
         task = _task(session, video_id, task_id)
         if task.status != "completed":
             raise HTTPException(409, "Only completed localization results can be deleted.")
-        _ensure_no_active_uploads(session, [task.id])
+        _ensure_results_unused(session, video_id, [task.id])
         try:
             removed = remove_result(get_settings(), session, task)
         except ValueError as exc:
@@ -525,6 +557,7 @@ def list_localizations(
 def create_global_localization(body: GlobalLocalizeRequest, request: Request):
     with mutation_lock, get_sessionmaker()() as session:
         batch_snap, snapshots = _resolve_and_create_batch(session, body.video_id, body)
+    bus.mark_stats_dirty()
     request.app.state.localization_worker.wake()
     return {"batch": batch_snap, "tasks": snapshots}
 
@@ -544,7 +577,9 @@ def get_localization_batch(batch_id: str):
 
 
 @global_router.delete("/{batch_id}")
-def delete_or_cancel_localization_batch(batch_id: str, request: Request):
+def delete_or_cancel_localization_batch(
+    batch_id: str, request: Request, intent: Literal["cancel", "delete"] = "cancel",
+):
     from fastapi.responses import JSONResponse
 
     settings = get_settings()
@@ -556,20 +591,26 @@ def delete_or_cancel_localization_batch(batch_id: str, request: Request):
             .order_by(LocalizationTask.id)
         ).all()
         if batch.status in ACTIVE or any(t.status in ACTIVE for t in tasks):
+            if intent != "cancel":
+                raise HTTPException(409, "Cancel the active batch before deleting it.")
             request.app.state.localization_worker.cancel_batch(batch_id)
+            for task in tasks:
+                if task.status == "pending":
+                    finish_activity(task)
+                    task.status = task.stage = "canceled"
             if batch.status == "pending":
-                batch.status = "canceled"
-                batch.shared_stage = "canceled"
-                for t in tasks:
-                    if t.status == "pending":
-                        finish_activity(t)
-                        t.status = t.stage = "canceled"
-                session.commit()
-                for t in tasks:
-                    publish(t)
-                publish_batch(session, batch_id)
+                batch.status = _aggregate_batch_status([t.status for t in tasks])
+                if batch.shared_stage != "completed":
+                    batch.shared_stage = "canceled"
+            session.commit()
+            for task in tasks:
+                publish(task)
+            publish_batch(session, batch_id)
+            bus.mark_stats_dirty()
             return JSONResponse({"canceled": True}, status_code=202)
-        _ensure_no_active_uploads(session, [t.id for t in tasks])
+        if intent != "delete":
+            raise HTTPException(409, "Batch has ended. Refresh before deleting results.")
+        _ensure_results_unused(session, batch.video_id, [t.id for t in tasks])
         try:
             _, cleanup_pending = remove_batch_results(settings, session, batch)
         except ValueError as exc:
@@ -594,6 +635,7 @@ def retry_localization_batch(batch_id: str, request: Request):
         video = _video(session, batch.video_id)
         for task in retryable:
             options = json.loads(task.options)
+            _check_retry_source(session, video.id, options)
             _verify_options(video, options, [task.language])
             task.status = task.stage = "pending"
             task.progress = 0
@@ -610,6 +652,7 @@ def retry_localization_batch(batch_id: str, request: Request):
             publish(task)
         publish_batch(session, batch_id)
         snap = batch_snapshot(settings, batch, tasks, video)
+    bus.mark_stats_dirty()
     request.app.state.localization_worker.wake()
     return {"batch": snap}
 
