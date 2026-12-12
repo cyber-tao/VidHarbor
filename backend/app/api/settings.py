@@ -97,6 +97,10 @@ def _apply_patch(current: dict, patch: dict) -> dict:
         for key, value in fields.items():
             if (section, key) not in EDITABLE_FIELDS:
                 raise HTTPException(status_code=400, detail=f"字段不可修改: {section}.{key}")
+            if section == "library" and value is not None:
+                allowed = {"video_codec": VIDEO_CODECS, "hw_encoder": ENCODERS}.get(key)
+                if allowed and value not in allowed:
+                    raise HTTPException(400, f"Unsupported {key}. Choose one of {', '.join(allowed)}.")
             if value is None:
                 out.get(section, {}).pop(key, None)
             else:

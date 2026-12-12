@@ -51,7 +51,6 @@ def _isolated_project_root():
         db._engine.dispose()
     db._engine = db.SessionLocal = None
     config.invalidate_settings_cache()
-    config._resolve_db_filename.cache_clear()
 
 
 @pytest.fixture

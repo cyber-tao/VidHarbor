@@ -1,13 +1,53 @@
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import RLock
+
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 
-from .config import get_settings
+from .config import DB_FILENAME, LEGACY_DB_FILENAME, get_settings
 
 _engine: Engine | None = None
 SessionLocal: sessionmaker | None = None
+
+# Serialize short transactions that attach or detach work from a media asset.
+lifecycle_lock = RLock()
+
+
+def _prepare_database(data_dir: Path) -> None:
+    """Take a consistent SQLite snapshot, including committed WAL transactions."""
+    source, target = data_dir / LEGACY_DB_FILENAME, data_dir / DB_FILENAME
+    for path in (source, target):
+        if not path.exists() and any(Path(f"{path}{s}").exists() for s in ("-wal", "-journal")):
+            raise RuntimeError(f"Orphaned SQLite journal for {path.name}. Check the database before startup.")
+    if not source.exists():
+        return
+    if target.exists():
+        if not target.stat().st_size:
+            raise RuntimeError("An empty vidharbor.db coexists with vidlib.db. Check both files before startup.")
+        return
+
+    def check_busy(status: int, remaining: int, total: int) -> None:
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise RuntimeError("Legacy database is busy. Stop the previous instance before migration.")
+
+    with TemporaryDirectory(dir=data_dir, prefix="migrate-") as directory:
+        snapshot = Path(directory) / DB_FILENAME
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as old, \
+                closing(sqlite3.connect(snapshot)) as new:
+            if not old.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                raise RuntimeError("Legacy database contains no tables. Check vidlib.db before startup.")
+            old.backup(new, pages=1024, progress=check_busy)
+            new.execute("PRAGMA journal_mode=DELETE")
+            if new.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise RuntimeError("Legacy database copy failed its integrity check.")
+        # Publish only a complete file and never replace a concurrent initializer's copy.
+        target.hardlink_to(snapshot)
 
 
 def get_engine() -> Engine:
@@ -15,6 +55,7 @@ def get_engine() -> Engine:
     if _engine is None:
         settings = get_settings()
         settings.data_dir.mkdir(parents=True, exist_ok=True)
+        _prepare_database(settings.data_dir)
         _engine = create_engine(
             f"sqlite:///{settings.db_path}",
             connect_args={"check_same_thread": False},
@@ -61,6 +102,12 @@ def _migrate(engine: Engine) -> None:
                 conn.execute(text(
                     "ALTER TABLE download_tasks ADD COLUMN schedule_id INTEGER"
                 ))
+
+    if "upload_tasks" in tables and not any(
+        column["name"] == "execution_id" for column in insp.get_columns("upload_tasks")
+    ):
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE upload_tasks ADD COLUMN execution_id VARCHAR(32) NOT NULL DEFAULT ''"))
 
     if "localization_tasks" in tables and not any(
         column["name"] == "activity" for column in insp.get_columns("localization_tasks")

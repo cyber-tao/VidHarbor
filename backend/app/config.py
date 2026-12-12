@@ -21,26 +21,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]  # vidharbor/
 ENV_PREFIX = "VIDHARBOR_"
 
 DB_FILENAME = "vidharbor.db"
-# vidlib 时期的旧库文件名，首次访问时自动改名迁移
+# Read settings from the legacy database until startup has verified a new copy.
 LEGACY_DB_FILENAME = "vidlib.db"
-
-
-@lru_cache
-def _resolve_db_filename(data_dir: Path) -> str:
-    """旧库存在且新库不存在时一次性改名（含 -wal/-shm）；文件被占用则沿用旧名，下次启动再迁。"""
-    legacy = data_dir / LEGACY_DB_FILENAME
-    new = data_dir / DB_FILENAME
-    if legacy.exists() and not new.exists():
-        try:
-            legacy.rename(new)
-            for suffix in ("-wal", "-shm"):
-                side = data_dir / (LEGACY_DB_FILENAME + suffix)
-                if side.exists():
-                    side.rename(data_dir / (DB_FILENAME + suffix))
-            log.info("数据库已迁移改名: %s → %s", legacy, new)
-        except OSError:
-            return LEGACY_DB_FILENAME
-    return DB_FILENAME
 
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
@@ -234,7 +216,7 @@ class Settings(BaseModel):
 
     @property
     def db_path(self) -> Path:
-        return self.data_dir / _resolve_db_filename(self.data_dir)
+        return self.data_dir / DB_FILENAME
 
     @property
     def cookies_dir(self) -> Path:
@@ -327,7 +309,9 @@ SECRET_FIELDS: set[tuple[str, str]] = {
 def _load_overrides() -> dict:
     """直连 SQLite 读取 Web 设置页保存的覆盖值（表可能尚未创建，异常时忽略）。"""
     data = PROJECT_ROOT / "data"
-    db = data / _resolve_db_filename(data)
+    db = data / DB_FILENAME
+    if not db.exists():
+        db = data / LEGACY_DB_FILENAME
     if not db.exists():
         return {}
     try:
@@ -347,7 +331,8 @@ def _load_overrides() -> dict:
 def _deep_merge(base: dict, overlay: dict) -> dict:
     out = dict(base)
     for k, v in overlay.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
+        # The editor submits the complete voice map, including an explicit {}.
+        if k != "volc_voices" and isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _deep_merge(out[k], v)
         else:
             out[k] = v
@@ -405,7 +390,11 @@ def build_settings(overlay: dict | None = None) -> Settings:
 
 @lru_cache
 def get_settings() -> Settings:
-    return build_settings(_load_overrides())
+    settings = build_settings(_load_overrides())
+    for key, valid in (("video_codec", VIDEO_CODECS), ("hw_encoder", ENCODERS)):
+        if getattr(settings.library, key) not in valid:
+            log.warning("Unsupported library.%s setting. Choose one of %s.", key, valid)
+    return settings
 
 
 def invalidate_settings_cache() -> None:

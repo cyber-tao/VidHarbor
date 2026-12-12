@@ -225,6 +225,7 @@ class UploadTask(Base):
     __tablename__ = "upload_tasks"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    execution_id: Mapped[str] = mapped_column(String(32), default="")
     video_id: Mapped[int] = mapped_column(ForeignKey("videos.id", ondelete="CASCADE"), index=True)
     localization_task_id: Mapped[int | None] = mapped_column(
         ForeignKey("localization_tasks.id", ondelete="SET NULL"), nullable=True, index=True,
