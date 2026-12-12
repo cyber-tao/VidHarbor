@@ -35,16 +35,13 @@ cd VidHarbor
 
 1. Verifies Docker and Docker Compose v2.
 2. Creates `.env` if missing (`PORT=8666`, `BIND_IP=0.0.0.0`, `TZ`, `GPU=auto`, `WITH_EVIL0CTAL=1`).
-3. When `WITH_EVIL0CTAL=1` (default), clones [Evil0ctal/Douyin_TikTok_Download_API](https://github.com/Evil0ctal/Douyin_TikTok_Download_API) v5 into `tools/dtk`, starts its stack (`postgres`, `redis`, `api`, `browser`), completes its first-run setup wizard, creates a `douyin:read` + `tiktok:read` API key, and wires it into VidHarbor automatically.
+3. When `WITH_EVIL0CTAL=1` (the default), the script prepares the [Evil0ctal](https://github.com/Evil0ctal/Douyin_TikTok_Download_API) v5 stack under `tools/dtk` and checks its startup. Review [automatic key setup](./deployment.md#evil0ctal) for existing or external services.
    - *Want a fast, lightweight start without the ~5 GB Evil0ctal stack?* Run with `WITH_EVIL0CTAL=0`:
      ```bash
      WITH_EVIL0CTAL=0 ./deploy.sh
      ```
-     or manual Compose:
-     ```bash
-     docker compose up -d --build
-     ```
-4. Builds the multi-stage VidHarbor image (Vue 3 frontend build → Python 3.12 + FFmpeg runtime) and starts the container on port `8666`.
+     In PowerShell use `$env:WITH_EVIL0CTAL = '0'` before `.\deploy.ps1`. Set the value in `.env` to keep it across sessions. A manual Compose startup can use previously saved overrides.
+4. Builds and starts VidHarbor, waits for readiness, and compares `/api/health` with the source version. Docker exposes port `8666` on all interfaces without authentication by default. Set [access controls](./deployment.md#access-control) before starting on an untrusted network.
 
 ## 3. Option B: Bare-Metal Start {#bare-metal-start}
 
@@ -56,9 +53,9 @@ winget install Gyan.FFmpeg
 
 # 2. Sync Python dependencies and build the Vue 3 frontend
 cd backend
-uv sync
+uv sync --locked
 cd ..\frontend
-npm install
+npm ci
 npm run build
 
 # 3. Start the server (binds 127.0.0.1:8666 by default)
@@ -71,8 +68,8 @@ uv run python run.py
 ```bash
 sudo apt update && sudo apt install -y ffmpeg
 curl -LsSf https://astral.sh/uv/install.sh | sh
-cd backend && uv sync
-cd ../frontend && npm install && npm run build
+cd backend && uv sync --locked
+cd ../frontend && npm ci && npm run build
 cd ../backend && uv run python run.py
 ```
 
@@ -80,8 +77,8 @@ cd ../backend && uv run python run.py
 
 ```bash
 brew install ffmpeg uv node
-cd backend && uv sync
-cd ../frontend && npm install && npm run build
+cd backend && uv sync --locked
+cd ../frontend && npm ci && npm run build
 cd ../backend && uv run python run.py
 ```
 
@@ -133,7 +130,7 @@ See [provider settings](../reference/configuration.md#localization-config) and t
 - **`未找到 ffmpeg, ffprobe` warning in logs (Bare Metal):**
   Ensure both `ffmpeg` and `ffprobe` are installed and reachable on your system `PATH` (`ffmpeg -version && ffprobe -version`), then restart `uv run python run.py`.
 - **`前端尚未构建` warning / 404 on `/` (Bare Metal):**
-  You started the backend before building `frontend/dist`. Run `cd frontend && npm install && npm run build`, then restart the backend.
+  You started the backend before building `frontend/dist`. Run `cd frontend && npm ci && npm run build`, then restart the backend.
 - **Bilibili 1080P+ / subtitles missing, or YouTube bot check:**
   Open **Settings → Login Management (Cookies)** in the web console to scan the Bilibili QR code or upload platform `cookies.txt`. See [Cookies & Login Management](./cookies-and-auth).
 - **Cleanup / Stopping the service:**

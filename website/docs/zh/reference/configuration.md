@@ -6,11 +6,13 @@ VidHarbor 的配置由三层合并而成（优先级从低到高）：
 config.toml  <  环境变量 (VIDHARBOR_<SECTION>__<FIELD>)  <  Web 设置页覆盖层 (SQLite app_settings)
 ```
 
-在 Web **设置** 页保存时，仅会将改动过的字段写入 SQLite（`app_settings.id = 1`），未改动的字段继续实时跟随 `config.toml` 与环境变量；在 `PUT /api/settings` 中将某字段设为 `null` 可移除数据库覆盖项并回落至底层默认值。
+网页设置仅将改动的字段保存在 SQLite（`app_settings.id = 1`）。修改底层文件后重启应用，修改容器环境变量后重新创建容器。`PUT /api/settings` 省略字段时保留现值，传 `null` 可删除数据库覆盖项。`localization.volc_voices` 整体替换语种映射，传 `{}` 清空，传 `null` 恢复继承。
 
 ## 1. `config.toml` 字段完整对照表 {#config-toml}
 
 可将仓库根目录下的 `config.example.toml` 复制为 `config.toml`（或放在 `~/.vidharbor/config.toml`）。`config.toml` 为可选文件且被 Git 忽略。
+
+Docker 需先启用 `docker-compose.yml` 注释中的只读挂载。若日志提示旧配置的 `video_codec` 或 `hw_encoder` 不受支持，请按下表修正对应来源。网页设置拒绝未知值。已知硬件编码器探测失败时仍会回退 `libx265`。
 
 | 配置键 | 类型 | 默认值 | Web 可改 | 对应环境变量 | 说明 |
 | --- | --- | --- | --- | --- | --- |
@@ -49,6 +51,8 @@ config.toml  <  环境变量 (VIDHARBOR_<SECTION>__<FIELD>)  <  Web 设置页覆
 | `openai_interpret_protocol`、`openai_interpret_model`、`openai_chat_audio_model` | 原声传译默认使用 `realtime_translate`，通过专用 Realtime Translation WebSocket 调用 `gpt-realtime-translate`。网关支持 Chat Completions 音频输入和输出时，可选择 `chat_audio`，默认模型为 `gpt-audio-1.5`，使用固定合成音色。 |
 | `volc_plan_api_key` | Agent Plan 套餐专属密钥，字幕翻译、语音识别和语音合成共用。 |
 | `volc_llm_model`、`volc_llm_protocol`、`volc_llm_temperature` | 默认 `ark-code-latest`、`chat_completions` 和模型默认采样温度。协议还可选择 `responses`。模型支持时可设置 0 至 2 的采样温度。 |
+| `volc_voice_match_model`、`volc_vision_model` | 音色匹配与说话人视觉分析模型均默认 `doubao-seed-2.1-lite`。 |
+| `enable_visual_speaker_analysis` | 默认 `true`。火山原声参考配音可将说话时刻抽帧、音频样本、视频标题和转写片段发送给模型。关闭或在单次任务传 `visual_speaker_analysis: false` 可停用抽帧。视觉分析失败时尝试使用音频与转写文本继续。 |
 | `volc_asr_model`、`volc_asr_punctuation`、`volc_asr_normalize_numbers`、`volc_asr_smooth` | `doubao-seed-asr-2.0` 映射到 `volc.seedasr.sauc.duration`。默认开启标点和数字规范化，关闭语义顺滑。 |
 | `volc_tts_model`、`volc_voice`、`volc_voices` | `doubao-seed-tts-2.0` 映射到 `seed-tts-2.0`。默认音色为 `zh_female_vv_uranus_bigtts`，语种匹配的音色优先使用。 |
 | `volc_tts_speed`、`volc_tts_pitch`、`volc_tts_volume` | 设定基础语速（0.5 至 2.0 倍，默认 1.0 倍）和固定音高偏移（−12 至 12 个半音，默认 0）。跨语种配音超时的台词可在本机对合成结果做保音高调速。音量倍率作用于从原声估算的响度，范围是 0.5 至 2.0 倍，默认 1.0 倍。 |
@@ -70,10 +74,26 @@ config.toml  <  环境变量 (VIDHARBOR_<SECTION>__<FIELD>)  <  Web 设置页覆
 | `bilibili_default_copyright`、`bilibili_line`、`bilibili_chunk_size_mb` | `2`、`auto`、`5` | B站默认版权（`1` 自制 / `2` 转载自动附原链接）、UPOS 线路与分片大小（MB） |
 | `default_visibility` | `private` | 默认发布可见性（`private` / `draft` / `unlisted` / `public`；B站 `private` 自动映射为 `draft` 草稿箱） |
 | `metadata_prompt_hint` | `""` | 调用 LLM 生成标题/分类/描述时的全局附加提示词 |
+| `enable_youtube_scheduling`、`enable_douyin_scheduling` | `false`、`false` | 仅在对应平台原生定时流程经验证后按需启用。 |
+
+可用选项以 `GET /api/uploads/platforms` 为准。定时发布需提交带时区的 `scheduled_at`，如 `2030-06-30T18:30:00+08:00`。实际时间应位于平台允许的未来时间段内。定时控制发布时刻，上传处理可能立即开始。
+
+| 平台 | 可见性 | 字幕 |
+| --- | --- | --- |
+| 哔哩哔哩 | 草稿（默认）、公开、定时（未来 2 小时至 15 天内） | 过审后外挂、烧录、不加 |
+| YouTube | 私密（默认）、不公开列出、公开、启用后可定时 | 外挂、烧录、不加 |
+| 抖音 | 私密（默认）、公开、草稿、启用后可定时 | 烧录、不加 |
+| TikTok | 私密（默认）、公开、草稿 | 烧录、不加 |
+
+在上传设置中分别启用 YouTube 和抖音的定时能力。请先在获授权的测试账号上验证，使用允许公开发布的素材。核对创作者后台的账号、作品编号、日期、时间和时区是否与预期一致。仅验证私密或草稿无法证明定时发布成功。
+
+提交前无法确认排期控件时，浏览器会停止操作。提交后缺少可靠回执时，需要人工核对。删除本地记录或关闭定时功能不会撤销已交给平台的排期，改期和取消请在创作者后台操作。旧版待执行任务需重新核对并选择时间后再重试。
+
+上传标记 `needs_review` 时，先到创作者后台核对。草稿只能证明作品尚未公开，不能证明已经私密发布。字幕是否交付需单独查看。
 
 ## 2. Docker `.env` 部署变量参考 {#docker-env}
 
-使用 `./deploy.sh`、`.\deploy.ps1` 或 `docker compose` 部署时，根目录 `.env` 控制宿主机端口、GPU 与兜底栈编排：
+脚本优先读取非空的进程环境变量，再读取 `.env`。`GPU` 和 `WITH_EVIL0CTAL` 由脚本用于选择 Compose 文件，直接执行 Compose 命令会沿用 `COMPOSE_FILE` 中的组合。
 
 | `.env` 变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -84,6 +104,6 @@ config.toml  <  环境变量 (VIDHARBOR_<SECTION>__<FIELD>)  <  Web 设置页覆
 | `GPU` | `auto` | 硬件转码模式（`auto`、`nvidia`、`intel`、`cpu`） |
 | `WITH_EVIL0CTAL` | `1` | `1` 自动部署并接线 Evil0ctal v5 兜底栈；`0` 跳过 |
 | `EVIL0CTAL_BASE_URL` | 独立运行默认 `http://host.docker.internal:8000`；脚本联动为 `http://api:8000` | 注入为 `VIDHARBOR_EVIL0CTAL__BASE_URL` |
-| `EVIL0CTAL_API_KEY` | `WITH_EVIL0CTAL=1` 时自动生成 | 注入为 `VIDHARBOR_EVIL0CTAL__API_KEY` |
+| `EVIL0CTAL_API_KEY` | 空 | 注入为 `VIDHARBOR_EVIL0CTAL__API_KEY`。默认托管地址缺少密钥时，脚本会尝试补入网页设置，已有网页覆盖值优先。 |
 | `PROXY` | *(空)* | 注入为 `VIDHARBOR_DOWNLOAD__PROXY` |
 | `PROXY_PLATFORMS` | *(空)* | JSON 数组字符串（如 `["youtube","tiktok"]`），注入为 `VIDHARBOR_DOWNLOAD__PROXY_PLATFORMS` |

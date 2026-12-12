@@ -1,0 +1,47 @@
+name: Application checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  application:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Test and build the console
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y ffmpeg
+          python3 -m venv "$RUNNER_TEMP/uv-cli"
+          "$RUNNER_TEMP/uv-cli/bin/python" -m pip install uv
+          echo "$RUNNER_TEMP/uv-cli/bin" >> "$GITHUB_PATH"
+          command -v pwsh
+      - name: Install locked backend dependencies and Chromium
+        working-directory: backend
+        run: |
+          uv sync --locked --python 3.12
+          uv run --locked python -m playwright install --with-deps chromium
+      - name: Verify backend, deployment simulations and documentation contracts
+        working-directory: backend
+        run: uv run --locked --offline pytest -q
+      - name: Verify the built console against offline fixtures
+        working-directory: backend
+        run: uv run --locked --offline python ../frontend/tests/browser.py

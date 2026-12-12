@@ -19,6 +19,8 @@ Each platform exposes different ranking dimensions. The **Trending Charts** page
 
 Chart responses are cached in SQLite (`charts_cache`) for **30 minutes (`TTL_SECONDS = 1800`)** per `(platform, category, period)`. If an upstream request fails and a cached snapshot exists, VidHarbor serves the cached items with `degraded: true` and displays an amber warning banner in the UI instead of returning a `500` error.
 
+YouTube's day, week, and month options use rolling windows of 1, 7, and 31 days. When few results match or publication dates are unavailable, manual browsing may show additional results with a warning. Scheduled downloads only include items with a known publication age inside the selected window.
+
 ## 2. Batch Download & Per-Task Options {#batch-download}
 
 1. In **Trending Charts**, click the top-right checkbox on any downloadable video card (or click **Select All**), then click **Download Selected (N)**.
@@ -42,6 +44,6 @@ A single scheduled job can combine **multiple chart selections** across platform
 
 ### Scheduled Job Rules & Deduplication
 
-- **Automatic deduplication:** On each run, `scheduler.py` resolves candidate IDs (`source_id_candidates`, including Bilibili `BVxxx` ↔ `BVxxx_p1` equivalence) and checks both active tasks and the `videos` table. Videos already in the library or currently queued are counted as `skipped` without creating duplicate download tasks.
+- **Deduplication.** The scheduler checks active URLs and recognized IDs, including equivalent Bilibili first-part IDs. An existing record skips a download only if the media is available. Downloading a missing file again can repair its original library record.
 - **Single-flight execution:** `claim_run(schedule_id)` ensures that if a scheduled job is already running (or triggered manually via **Run Now**), overlapping triggers are skipped (`409 Conflict` on manual trigger).
 - **Douyin topic guard:** Because Douyin's `hot` list contains topics rather than direct video URLs (`downloadable: false`), the schedule editor and API (`POST /api/schedules`) reject `douyin/hot` and require a custom keyword (`custom:<keyword>`) for Douyin schedules.

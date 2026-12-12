@@ -13,6 +13,12 @@ VidHarbor 在 `data/cookies/{platform}.txt` 下为每个平台维护独立的 Ne
 | **TikTok (`tiktok`)** | `.tiktok.com`, `.tiktokcdn.com`, `.tiktokv.com` | 热门与自定义标签榜拉取（需含 `ttwid` / `sessionid` 并配合 Evil0ctal `/tools/sign` 签名） |
 | **抖音 (`douyin`)** | `.douyin.com`, `.douyinpic.com`, `.douyinvod.com`, `.zjcdn.com`, `.bytegoofp.com` | 热门榜单页与定时任务中的关键词视频搜索（需含 `ttwid` 并配合 Evil0ctal `/tools/sign` 签名） |
 
+## 浏览器登录与切换账号 {#browser-login}
+
+在「设置 → 登录管理」选择 YouTube、抖音或 TikTok，打开浏览器登录，在控制台画面中完成登录。服务会保存浏览器档案和 Cookies。Docker 默认安装 Chromium，裸机安装见[服务配置](../reference/configuration.md#upload-config)。
+
+已有浏览器档案时，直接上传或导入新 Cookies 会返回 `409`。先确认相关任务已结束，移除该平台现有档案与 Cookies，再登录或导入新账号。移除档案后可能需要重新完成平台验证。备份时请保护 `data/browser_profiles/` 和 `data/cookies/`。
+
 ## 2. 方式 A：B站手机扫码登录（B站首选） {#bilibili-qr}
 
 1. 打开 Web 控制台 **设置 → 登录管理（cookies）**。
@@ -20,7 +26,7 @@ VidHarbor 在 `data/cookies/{platform}.txt` 下为每个平台维护独立的 Ne
 3. 使用手机哔哩哔哩 App 扫描弹出的二维码并在手机端确认。
 4. 服务端每 2 秒轮询一次扫码状态，成功后自动将包含 `#HttpOnly_` `SESSDATA` 的登录态写入 `data/cookies/bilibili.txt`，并在卡片上展示当前登录昵称（`✓ 已配置 · <昵称>`）。
 
-## 3. 方式 B：上传 `cookies.txt`（通用方式，Docker 部署必选） {#upload-cookies}
+## 3. 方式 B：上传 `cookies.txt`（适用于 Docker 和裸机部署） {#upload-cookies}
 
 1. 在本地浏览器安装 [Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc) 扩展（或 Firefox 同类 Netscape 格式导出扩展）。
 2. 在浏览器登录对应站点（`bilibili.com`、`youtube.com`、`tiktok.com` 或 `douyin.com`），使用扩展导出 Netscape 格式的 `.txt` 文件。

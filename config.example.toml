@@ -84,6 +84,10 @@ volc_llm_protocol = "chat_completions"
 # volc_llm_temperature = 0.3
 # [Web] 原声参考配音使用此音频理解模型，从目标语种的预设音色中匹配短对白。
 volc_voice_match_model = "doubao-seed-2.1-lite"
+# [Web] 火山原声参考配音默认将说话时刻抽帧与音频样本、字幕文本交给模型分析。
+# 设为 false 可默认关闭抽帧，也可为单次任务调整。
+volc_vision_model = "doubao-seed-2.1-lite"
+enable_visual_speaker_analysis = true
 # 已知模型名自动映射到套餐 Resource ID，也可直接填写账号已开通的 Resource ID。
 volc_asr_model = "doubao-seed-asr-2.0"
 volc_asr_punctuation = true
@@ -94,7 +98,7 @@ volc_voice = "zh_female_vv_uranus_bigtts"
 volc_tts_speed = 1.0
 volc_tts_pitch = 0
 volc_tts_volume = 1.0
-# [Web] 某一语种优先使用指定的 TTS 2.0 音色 ID。
+# [Web] 某一语种优先使用指定的 TTS 2.0 音色 ID。上层配置会整体替换此映射。
 volc_voices = {}
 # 预置官方 MRX ONNX 权重的服务器绝对路径。留空时自动下载到 data/models。
 separator_model_path = ""
@@ -119,5 +123,8 @@ bilibili_line = "auto"
 bilibili_chunk_size_mb = 5
 # [Web] 默认可见性（private / draft / unlisted / public；B站默认映射为草稿箱 draft）
 default_visibility = "private"
+# 仅在已验证对应平台原生定时发布流程后开启。时间必须包含时区。
+enable_youtube_scheduling = false
+enable_douyin_scheduling = false
 # [Web] 调用 LLM 生成标题/分类/描述时的全局附加提示词
 metadata_prompt_hint = ""

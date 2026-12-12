@@ -64,7 +64,7 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
           <div class="vh-step">
             <div class="vh-step-num">STAGE 01</div>
             <div class="vh-step-title">Ingest &amp; Dedup</div>
-            <div class="vh-step-desc">Extract HTTP(S) links, expand <code>v.douyin</code> / <code>vm.tiktok</code> / <code>b23.tv</code> short URLs, resolve canonical IDs (including Bilibili <code>_p1</code> equivalence), and skip active or archived items.</div>
+            <div class="vh-step-desc">Extract links, expand supported Douyin and TikTok short URLs, and check known video IDs against the queue and library. Bilibili <code>_p1</code> and the first part share an ID.</div>
           </div>
           <div class="vh-step">
             <div class="vh-step-num">STAGE 02</div>
@@ -298,7 +298,7 @@ https://www.bilibili.com/video/BV1GJ411x7h7</pre>
           <div class="vh-step">
             <div class="vh-step-num">STAGE 01</div>
             <div class="vh-step-title">文案清洗与去重</div>
-            <div class="vh-step-desc">提取 HTTP(S) 链接，展开 <code>v.douyin</code> / <code>vm.tiktok</code> / <code>b23.tv</code> 短链，解析规范 ID（含 B站 <code>_p1</code> 等价识别），秒跳过已在队列或库中的视频。</div>
+            <div class="vh-step-desc">提取链接，展开支持的抖音和 TikTok 短链，用已识别的视频 ID 检查队列和视频库。B站 <code>_p1</code> 与第一分集视为同一视频。</div>
           </div>
           <div class="vh-step">
             <div class="vh-step-num">STAGE 02</div>

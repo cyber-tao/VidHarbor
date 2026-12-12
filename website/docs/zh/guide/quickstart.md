@@ -35,16 +35,13 @@ cd VidHarbor
 
 1. 检查 Docker 与 Docker Compose v2 环境（Linux 下缺失时可代为安装）。
 2. 自动生成 `.env` 配置文件（包含 `PORT=8666`、`BIND_IP=0.0.0.0`、`TZ`、`GPU=auto`、`WITH_EVIL0CTAL=1`）。
-3. 当 `WITH_EVIL0CTAL=1`（默认）时，自动克隆 [Evil0ctal/Douyin_TikTok_Download_API](https://github.com/Evil0ctal/Douyin_TikTok_Download_API) v5 到 `tools/dtk`，启动其容器栈（`postgres`、`redis`、`api`、`browser`），自动完成初始化向导、创建 `douyin:read` + `tiktok:read` API Key 并写入 VidHarbor 配置。
+3. `WITH_EVIL0CTAL=1`（默认）时，脚本会在 `tools/dtk` 准备 [Evil0ctal](https://github.com/Evil0ctal/Douyin_TikTok_Download_API) v5 并检查服务启动情况。已有或独立部署的实例请参阅[密钥接入规则](./deployment.md#evil0ctal)。
    - *如果希望跳过约 5 GB 的 Evil0ctal 兜底栈快速启动：*
      ```bash
      WITH_EVIL0CTAL=0 ./deploy.sh
      ```
-     或直接使用 Compose 启动核心容器：
-     ```bash
-     docker compose up -d --build
-     ```
-4. 构建多阶段镜像（Vue 3 前端构建 → Python 3.12 + FFmpeg 运行时）并启动服务，监听 `8666` 端口。
+     PowerShell 下先运行 `$env:WITH_EVIL0CTAL = '0'`，再执行 `.\deploy.ps1`。若要持久关闭，请写入 `.env`。手动运行 Compose 时会沿用已保存的组合配置。
+4. 构建并启动 VidHarbor，等待就绪并用 `/api/health` 核对源码版本。Docker 默认在所有网卡开放 `8666`，且未启用鉴权。不可信网络中请先设置[访问控制](./deployment.md#access-control)。
 
 ## 3. 方式 B：裸机运行 {#bare-metal-start}
 
@@ -56,9 +53,9 @@ winget install Gyan.FFmpeg
 
 # 2. 安装后端依赖并构建 Vue 3 前端
 cd backend
-uv sync
+uv sync --locked
 cd ..\frontend
-npm install
+npm ci
 npm run build
 
 # 3. 启动服务（默认读取 config.toml 的 [server]，监听 127.0.0.1:8666）
@@ -71,8 +68,8 @@ uv run python run.py
 ```bash
 sudo apt update && sudo apt install -y ffmpeg
 curl -LsSf https://astral.sh/uv/install.sh | sh
-cd backend && uv sync
-cd ../frontend && npm install && npm run build
+cd backend && uv sync --locked
+cd ../frontend && npm ci && npm run build
 cd ../backend && uv run python run.py
 ```
 
@@ -80,8 +77,8 @@ cd ../backend && uv run python run.py
 
 ```bash
 brew install ffmpeg uv node
-cd backend && uv sync
-cd ../frontend && npm install && npm run build
+cd backend && uv sync --locked
+cd ../frontend && npm ci && npm run build
 cd ../backend && uv run python run.py
 ```
 
@@ -132,7 +129,7 @@ cd ../backend && uv run python run.py
 - **日志提示 `未找到 ffmpeg, ffprobe`（裸机）：**
   确认 `ffmpeg` 与 `ffprobe` 已加入系统 `PATH`（执行 `ffmpeg -version && ffprobe -version` 检查），随后重启 `uv run python run.py`。
 - **日志提示 `前端尚未构建` 或访问 `/` 返回 404（裸机）：**
-  请先在 `frontend/` 目录执行 `npm install && npm run build` 生成 `frontend/dist`，再启动后端。
+  请先在 `frontend/` 目录执行 `npm ci && npm run build` 生成 `frontend/dist`，再启动后端。
 - **B站无法下载 1080P+ / 无字幕，或 YouTube 触发登录校验：**
   进入 Web 控制台 **设置 → 登录管理（cookies）**，使用 B站扫码登录或上传对应平台的 `cookies.txt`。详见 [登录管理与 Cookies](./cookies-and-auth)。
 - **停止服务与清理：**

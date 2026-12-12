@@ -2,6 +2,8 @@
 
 The evidence below records source checks, tests, browser captures, and benchmarks from the **`v0.3.0` development cycle** on **2026-10-24**. Refer to the [API reference](./api.md#localizations-api) for the current localization endpoints.
 
+**Current scope.** The `b23.tv` claim in EV-02 exceeds current test coverage. VidHarbor recognizes the platform and attempts pre-queue expansion only for supported Douyin and TikTok links. The historical test count and timings below apply to their original release and environment.
+
 ## 1. Evidence Map {#evidence-map}
 
 | Claim ID | Claim Summary | Status | Source / Artifact | Verification Method & Result |

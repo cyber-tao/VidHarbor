@@ -9,8 +9,9 @@ VidHarbor is a single-process Python 3.11+ (`FastAPI` + `uvicorn`) and Vue 3 SPA
 | `backend/app/main.py` | FastAPI lifespan management, startup dependency self-checks, API router registration, and static SPA fallback |
 | `backend/app/config.py` | Three-tier settings resolution (`config.toml` < `VIDHARBOR_*` env vars < SQLite `app_settings`), cookie file resolution, and timezone parsing |
 | `backend/app/db.py` & `models.py` | SQLAlchemy 2.0 engine (`check_same_thread=False`, `busy_timeout=5000`) and tables for videos, subtitles, tags, download tasks, localization tasks, chart caches, schedules, and settings |
-| `backend/app/downloader/urlnorm.py` | HTTP(S) URL extraction from messy share text and short-link expansion (`v.douyin.com`, `vm.tiktok.com`, `vt.tiktok.com`, `b23.tv`) |
-| `backend/app/downloader/options.py` | `DownloadOptions` validation, format selector synthesis (`build_format_selector`), and canonical ID extraction (`extract_source_id`, `equivalent_source_ids`) |
+| `backend/app/uploader/` | Resolves media, generates metadata, submits uploads, and tracks receipts and uncertain submissions |
+| `backend/app/downloader/urlnorm.py` | Extracts HTTP(S) links and expands supported Douyin and TikTok short links |
+| `backend/app/downloader/options.py` | `DownloadOptions` validation, format selector synthesis (`build_format_selector`), and canonical ID extraction (`parse_source_id`, `equivalent_source_ids`) |
 | `backend/app/downloader/engine.py` | `TaskQueue` dispatcher thread, global and per-platform concurrency enforcement, pre-download deduplication, and `yt-dlp` → Evil0ctal v5 fallback |
 | `backend/app/downloader/encoders.py` | Runtime `ffmpeg -encoders` parsing and 1-frame `640x360` hardware probe (`hevc_nvenc` → `hevc_qsv` → `hevc_amf` → `hevc_videotoolbox` → `libx265`) |
 | `backend/app/downloader/postprocess.py` | `ffprobe` stream inspection, `ensure_mp4` remux/transcode pipeline, global `_Limiter` transcode semaphore, atomic file move + rollback, and SRT-to-VTT conversion |
@@ -35,11 +36,11 @@ VidHarbor separates network download concurrency from CPU/GPU transcode concurre
 Deduplication happens at three boundaries (`options.py`, `engine.py`, `postprocess.py`):
 
 1. **Queue submission (`POST /api/tasks` & `scheduler.py`):**
-   `dedup_key(platform, url)` normalizes the URL into `<platform>:<source_id>` (for example, `https://youtu.be/dQw4w9WgXcQ` and `https://www.youtube.com/watch?v=dQw4w9WgXcQ` both resolve to `youtube:dQw4w9WgXcQ`). Tasks already in `pending` or `running` with the same key are skipped immediately.
+   `dedup_key(platform, url)` normalizes the URL into `<platform>:<source_id>` (for example, `https://youtu.be/dQw4w9WgXcQ` and `https://www.youtube.com/watch?v=dQw4w9WgXcQ` both resolve to `youtube:dQw4w9WgXcQ`). Tasks already in `pending` or `running` with the same key are skipped immediately. If the ID is unknown, the queue compares URLs. VidHarbor recognizes `b23.tv` as Bilibili but does not expand it before queuing. The short and long links can both be queued.
 2. **Pre-download library check (`TaskQueue._run`):**
-   Before invoking `yt-dlp`, the worker queries `videos` using `source_id_candidates(platform, url)` on the normalized URL. For Bilibili, a bare URL `BV1xx` also matches `BV1xx_p1` (the ID `yt-dlp` assigns to multi-part videos). If it finds a matching record, the task completes (`progress = 1.0`, `stage = "done"`) and links to it.
+   Before invoking `yt-dlp`, the worker queries `videos` using `source_id_candidates(platform, url)` on the normalized URL. For Bilibili, a bare URL `BV1xx` also matches `BV1xx_p1` (the ID `yt-dlp` assigns to multi-part videos). If the record matches and the media is available, the task completes (`progress = 1.0`, `stage = "done"`) and links to it.
 3. **Database uniqueness backstop (`uq_video_platform_source`):**
-   The `videos` table enforces `UniqueConstraint("platform", "source_id")`. If two concurrent downloads of the same video race to completion, `ingest()` catches the constraint conflict, rolls back the duplicate file move, and links the task to the winning `Video` row.
+   The `videos` table enforces `UniqueConstraint("platform", "source_id")`. If two concurrent downloads of the same video race to completion, `ingest()` catches the constraint conflict, rolls back the duplicate file move, and links the task to the winning `Video` row. A new download can repair a missing file while keeping the original library ID.
 
 ## 4. `ensure_mp4` Decision Tree {#ensure-mp4}
 
@@ -71,8 +72,14 @@ Input media file (from yt-dlp or Evil0ctal)
 
 Video details can queue a batch for a library video. One background worker handles localization independently of downloads. SQLite stores a `localization_tasks` row per target language, and the batch shares source preparation across its languages.
 
-The pipeline uses eligible downloaded or embedded text subtitles first and transcribes source audio when needed. Dubbing separates dialogue and background locally with MRX, combines synthesized speech with the estimated music and effects, and copies the video stream into a new MP4. The configured services receive only the input needed for each step, such as audio for transcription, text cues for translation and synthesis, or separated dialogue for OpenAI direct speech translation, which estimates subtitle timing. Text-based translation can record language compliance suggestions in the translation stage. Workbench revisions reuse saved cues and voice assignments where applicable and write a separate result.
+The pipeline uses eligible downloaded or embedded text subtitles first and transcribes source audio when needed. Dubbing separates dialogue and background locally with MRX, combines synthesized speech with the estimated music and effects, and copies the video stream into a new MP4. The configured services receive only the input needed for each step, such as audio for transcription, text cues for translation and synthesis, or separated dialogue for OpenAI direct speech translation, which estimates subtitle timing. Text-based translation can record language compliance suggestions in the translation stage. Workbench revisions reuse saved cues and voice assignments where applicable and write a separate result. Volcengine source-guided dubbing can also send sampled frames, audio, and transcript excerpts by default. Disable frame sampling in provider or task settings.
 
 Batch scratch files live under `<library>/.tmp/localizations/<batch_id>/`. Completed SRT, VTT, and optional dubbed MP4 files are published under `<library>/localizations/<video_id>/<batch_id>/<task_id>/`. Pending tasks survive a restart, and interrupted running tasks become failed and can be retried. Deleting a video removes its localization records and attempts to remove its generated files when file deletion is requested.
 
 See [provider settings](./configuration.md#localization-config) and the [localization API](./api.md#localizations-api).
+
+## 6. Legacy database migration {#database-migration}
+
+On first migration from `data/vidlib.db`, startup creates a consistent SQLite backup, checks its integrity, and publishes it as `data/vidharbor.db` using a hard link. Stop other writers first. The data filesystem must support hard links and have room for the copy.
+
+The old database remains in place. After migration, `data/vidlib.db.migrated` prevents startup from replaying that stale copy if the new database goes missing. Keep the marker with your data and [restore a current backup](../guide/deployment.md#backup) before restarting.

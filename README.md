@@ -8,7 +8,7 @@ VidHarbor is a self-hosted video library for **YouTube, Bilibili, TikTok, and Do
 
 ## Features
 
-- **Download and automate:** Paste links or app share text, batch-download from trending charts, and schedule recurring downloads. VidHarbor skips videos already in the library.
+- **Download and automate:** Paste links or app share text, batch-download from trending charts, and schedule recurring downloads. VidHarbor checks recognized video IDs against the library before downloading.
 - **Organize and play:** Save videos as H.265 or H.264 MP4, remuxing when possible and using hardware encoding when available. Search the library, filter by tags, and switch subtitle tracks in the player.
 - **[Translate and dub](#subtitle-translation-and-dubbing):** Create subtitles and dubs in multiple languages, review translated wording, and adjust individual voices in supported dubs.
 - **Auto-upload & monitoring:** Reuse imported platform cookies and your configured LLM to generate platform- and language-specific titles, categories, descriptions, and tags, attach native or burned-in subtitles, and monitor uploads across Bilibili, YouTube, Douyin, and TikTok.
@@ -27,6 +27,7 @@ On Windows PowerShell, replace the last line with `.\deploy.ps1`. Open <http://1
 
 - Docker publishes port `8666` on all interfaces without authentication by default. Set `TOKEN` in `.env` before exposing the service to an untrusted network, or set `BIND_IP=127.0.0.1` for local-only access.
 - Keep `./data` (database and cookies) and `./library` (video files) when upgrading. For a smaller setup, set `WITH_EVIL0CTAL=0` to skip the optional Douyin/TikTok fallback stack.
+- `up` waits for a healthy container and checks the running version. `update` also updates managed Evil0ctal by default. Review [backup and restore](website/docs/guide/deployment.md#backup) before upgrading.
 - For installation without Docker on Windows, Linux, or macOS, see [bare-metal setup](website/docs/guide/quickstart.md#bare-metal-start).
 
 ## Subtitle Translation and Dubbing
@@ -34,6 +35,7 @@ On Windows PowerShell, replace the last line with `.\deploy.ps1`. Open <http://1
 Configure OpenAI or Volcengine in **Settings → Subtitles and dubbing**, then create a task from a library video. Choose one or more target languages and a mode: **translate subtitles**, **dub from subtitles**, or **translate original speech**. Compare the original and dubbed audio in the player, and export SRT, VTT, or a dubbed MP4, depending on the mode.
 
 - **Change a speaker’s voice:** Open **Matching voices** on a supported Volcengine source-guided dub, select a different voice for that speaker, and create a new version. The previous result stays available.
+- **Visual analysis** is on by default. Volcengine source-guided dubbing may send sampled frames, voice excerpts, and transcripts to the model. Turn off frame sampling in Settings or on a single task.
 - **Review wording:** Optionally enable **Language compliance adaptation** for an audience or target region. Review suggested replacements in **Translating subtitles**, edit them, and save a new version. This option is not available for OpenAI direct speech translation and does not guarantee legal compliance.
 
 <details>
@@ -49,11 +51,12 @@ Configure OpenAI or Volcengine in **Settings → Subtitles and dubbing**, then c
 
 ## Multi-Platform Auto-Upload & Monitoring
 
-After importing platform cookies under **Settings → Login Management**, create upload tasks from **Uploads**, a video detail page, or a completed localization task:
+Use **Settings → Login Management** to sign in with a browser or import cookies. Create uploads from **Uploads**, video details, or a completed localization task. Check the selected account and visibility for every target.
 
-- **Dual-engine adapters:** Bilibili uses native HTTP UPOS chunked uploads and BCC subtitles; YouTube, Douyin, and TikTok run via Playwright browser automation with cookie injection and live step screenshots (run `playwright install chromium` for bare-metal setups; see [configuration](website/docs/reference/configuration.md#upload-config)).
-- **Subtitle delivery:** Native subtitle tracks are the default for YouTube and Bilibili, while FFmpeg hardsub burn-in is the default for Douyin and TikTok (overridable per task).
-- **LLM metadata & safe defaults:** Preview and edit LLM-generated metadata before queuing, or queue multiple platforms in one click for automatic generation and upload. New uploads default to **Draft** (Bilibili) or **Private / Only me** (YouTube, Douyin, TikTok).
+- Bilibili uses HTTP UPOS and BCC. YouTube, Douyin, and TikTok use Playwright. Docker installs Chromium by default. For bare metal, see [configuration](website/docs/reference/configuration.md#upload-config).
+- Bilibili and YouTube default to native subtitles when available. Douyin and TikTok support burned-in subtitles or no subtitles. Bilibili drafts defer native subtitles until after publication and approval.
+- Preview metadata or generate it for several platforms at once. Bilibili defaults to draft. YouTube, Douyin, and TikTok default to private. All support public posting. Douyin and TikTok also support drafts, and YouTube supports unlisted videos.
+- Bilibili supports scheduling. YouTube and Douyin scheduling are disabled by default. Check [availability and timing](website/docs/reference/configuration.md#upload-config) before enabling them. If submission is uncertain, inspect the creator dashboard before taking further action.
 
 ## More documentation
 

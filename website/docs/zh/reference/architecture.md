@@ -9,8 +9,9 @@ VidHarbor 采用单进程 Python 3.11+（`FastAPI` + `uvicorn`）与 Vue 3 单�
 | `backend/app/main.py` | FastAPI 生命周期管理、启动依赖自检、API 路由挂载与前端构建产物 SPA 回退托管 |
 | `backend/app/config.py` | 三层配置合并（`config.toml` < `VIDHARBOR_*` 环境变量 < SQLite `app_settings`）、平台专属 cookies 路径解析与时区校验 |
 | `backend/app/db.py` 与 `models.py` | SQLAlchemy 2.0 引擎（`check_same_thread=False`、`busy_timeout=5000`），存储视频、字幕、标签、下载任务、本地化任务、榜单缓存、定时任务和设置 |
-| `backend/app/downloader/urlnorm.py` | 从杂乱分享文案提取 HTTP(S) 链接，并自动展开 `v.douyin.com`、`vm.tiktok.com`、`vt.tiktok.com`、`b23.tv` 短链 |
-| `backend/app/downloader/options.py` | `DownloadOptions` 校验、`yt-dlp` 格式选择器拼装（`build_format_selector`）与规范视频 ID 提取（`extract_source_id`、`equivalent_source_ids`） |
+| `backend/app/uploader/` | 解析媒体与字幕、生成元数据、适配平台上传、记录提交回执和待核对状态 |
+| `backend/app/downloader/urlnorm.py` | 提取 HTTP(S) 链接并展开支持的抖音、TikTok 短链 |
+| `backend/app/downloader/options.py` | `DownloadOptions` 校验、`yt-dlp` 格式选择器拼装（`build_format_selector`）与规范视频 ID 提取（`parse_source_id`、`equivalent_source_ids`） |
 | `backend/app/downloader/engine.py` | `TaskQueue` 调度线程、全局与分平台并发控制、下载前去重，以及 `yt-dlp` → Evil0ctal v5 自动切换 |
 | `backend/app/downloader/encoders.py` | 运行时解析 `ffmpeg -encoders` 并执行 1 帧 `640x360` 试编码探测（`hevc_nvenc` → `hevc_qsv` → `hevc_amf` → `hevc_videotoolbox` → `libx265`） |
 | `backend/app/downloader/postprocess.py` | `ffprobe` 流信息探测、`ensure_mp4` 封装/转码决策、全局 `_Limiter` 转码信号量、文件原子入库回滚与 SRT 转 VTT |
@@ -35,9 +36,9 @@ VidHarbor 将网络下载并发与耗时的 CPU/GPU 转码并发完全解耦：
 系统在三个阶段执行去重（`options.py`、`engine.py`、`postprocess.py`）：
 
 1. **入队去重（`POST /api/tasks` 与 `scheduler.py`）：**
-   `dedup_key(platform, url)` 将不同形态的链接归一为 `<platform>:<source_id>`（例如 `https://youtu.be/dQw4w9WgXcQ` 与 `https://www.youtube.com/watch?v=dQw4w9WgXcQ` 均归一为 `youtube:dQw4w9WgXcQ`），已在队列中（`pending` / `running`）的视频不重复建任务。
+   `dedup_key(platform, url)` 将不同形态的链接归一为 `<platform>:<source_id>`（例如 `https://youtu.be/dQw4w9WgXcQ` 与 `https://www.youtube.com/watch?v=dQw4w9WgXcQ` 均归一为 `youtube:dQw4w9WgXcQ`），已在队列中（`pending` / `running`）的视频不重复建任务。 未识别 ID 时按原始 URL 比对。`b23.tv` 可识别为 B站，但入队前不展开，长短链接可能分别进入队列。
 2. **下载前查库（`TaskQueue._run`）：**
-   工作线程在调用 `yt-dlp` 前，用已规范化的 URL 通过 `source_id_candidates(platform, url)` 查询 `videos` 表。针对 B站分 P 视频，不带 `p` 的 `BV1xx` 链接会同时匹配库中的 `BV1xx_p1`。找到匹配记录时，任务直接标记为 `completed` 并关联已有 `video_id`。
+   工作线程在调用 `yt-dlp` 前，用已规范化的 URL 通过 `source_id_candidates(platform, url)` 查询 `videos` 表。针对 B站分 P 视频，不带 `p` 的 `BV1xx` 链接会同时匹配库中的 `BV1xx_p1`。匹配到记录且媒体文件可用时，任务直接标记为 `completed` 并关联已有 `video_id`。原媒体文件缺失时可重新下载并修复该记录。
 3. **数据库唯一约束兜底（`uq_video_platform_source`）：**
    `videos` 表强制 `(platform, source_id)` 唯一约束。若极端并发下两个相同视频同时完成下载，`ingest()` 捕获冲突后会回滚并清理多余文件，自动收敛到已入库记录。
 
@@ -71,8 +72,14 @@ VidHarbor 将网络下载并发与耗时的 CPU/GPU 转码并发完全解耦：
 
 从视频详情页为已入库视频提交任务。字幕与配音由独立的后台工作线程处理。每个目标语种在 SQLite 中有一条 `localization_tasks` 记录，同一批任务共享源视频准备结果。
 
-管线优先使用符合条件的下载字幕或内嵌文本字幕，需要时转写源音频。配音使用 MRX 在本机分离对白与背景，将生成的语音和分离出的音乐、音效重新混合，复制原视频流并封装为新的 MP4。所选服务按环节接收所需输入，例如用于转写的源音频、用于翻译和合成的字幕文本，或用于 OpenAI 原声直译的独立对白；OpenAI 原声直译返回的字幕时间为估算值。文本翻译可在翻译阶段记录语言合规建议。工作台修订按需复用已保存的字幕段和音色分配，并生成独立结果。
+管线优先使用符合条件的下载字幕或内嵌文本字幕，需要时转写源音频。配音使用 MRX 在本机分离对白与背景，将生成的语音和分离出的音乐、音效重新混合，复制原视频流并封装为新的 MP4。所选服务按环节接收所需输入，例如用于转写的源音频、用于翻译和合成的字幕文本，或用于 OpenAI 原声直译的独立对白；OpenAI 原声直译返回的字幕时间为估算值。文本翻译可在翻译阶段记录语言合规建议。工作台修订按需复用已保存的字幕段和音色分配，并生成独立结果。 火山原声参考配音默认允许向模型发送视频抽帧、语音和转写片段，服务设置与单次任务均可关闭视觉分析。
 
 临时文件位于 `<library>/.tmp/localizations/<batch_id>/`。任务完成后，SRT、VTT 及配音 MP4 写入 `<library>/localizations/<video_id>/<batch_id>/<task_id>/`。服务器重启后继续处理排队任务，中断的运行中任务标为失败，可重试。删除视频会移除关联任务记录，选择同时删除文件时也会尝试删除生成产物。
 
 具体选项和接口见[服务配置](./configuration.md#localization-config)及[字幕翻译与配音 API](./api.md#localizations-api)。
+
+## 6. 旧库迁移 {#database-migration}
+
+首次从 `data/vidlib.db` 迁移时，应用在启动阶段创建 SQLite 一致性备份，完成完整性检查后通过硬链接生成 `data/vidharbor.db`。升级前请停止其他写入。数据目录所在的文件系统需支持硬链接，并有足够空间存放副本。
+
+迁移成功后保留原库并写入 `data/vidlib.db.migrated` 标记。若新库丢失，应用会停止启动，避免再次迁移已经过时的旧库。请保留标记并[恢复最新备份](../guide/deployment.md#backup)后再启动。

@@ -13,6 +13,12 @@ VidHarbor maintains isolated per-platform cookie files under `data/cookies/{plat
 | **TikTok** | `.tiktok.com`, `.tiktokcdn.com`, `.tiktokv.com` | Hashtag trending charts (`ttwid` + `sessionid` required alongside Evil0ctal `/tools/sign`) |
 | **Douyin** | `.douyin.com`, `.douyinpic.com`, `.douyinvod.com`, `.zjcdn.com`, `.bytegoofp.com` | Keyword video search in Trending Charts & Schedules (`ttwid` required alongside Evil0ctal `/tools/sign`) |
 
+## Browser login and account changes {#browser-login}
+
+For YouTube, Douyin, and TikTok, open **Settings → Login Management**, choose browser login, and sign in through the embedded view. The server saves the browser profile and cookies. Docker includes Chromium by default. See [configuration](../reference/configuration.md#upload-config) for native installations.
+
+Uploading or importing cookies while a profile exists returns `409`. Wait for active jobs to finish, then remove the old profile and cookies before signing in or importing a new account. The platform may require verification again. Protect `data/browser_profiles/` and `data/cookies/` in backups.
+
 ## 2. Method A: Bilibili QR Code Login (Recommended for Bilibili) {#bilibili-qr}
 
 1. Open **Settings → Login Management (Cookies)** in the VidHarbor web console.

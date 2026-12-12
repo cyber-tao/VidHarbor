@@ -6,11 +6,13 @@ VidHarbor merges configuration from three layers (lowest to highest priority):
 config.toml  <  Environment Variables (VIDHARBOR_<SECTION>__<FIELD>)  <  Web Settings UI (SQLite app_settings)
 ```
 
-Fields modified in the **Settings** page are stored in SQLite (`app_settings.id = 1`); unmodified fields continue to follow `config.toml` and environment variables dynamically. Sending `null` for a field in `PUT /api/settings` removes the database override and reverts that field to `config.toml` / environment variables.
+The Web console writes changed fields to SQLite (`app_settings.id = 1`). Restart the process after editing the underlying file, and recreate the container for environment changes. Sending `null` for a field in `PUT /api/settings` removes its database override. Omit a field to leave it unchanged. `localization.volc_voices` replaces the whole mapping. Send `{}` to clear all language overrides or `null` to inherit them.
 
 ## 1. Complete `config.toml` Reference {#config-toml}
 
 Copy `config.example.toml` to `config.toml` in the repository root (or `~/.vidharbor/config.toml`). `config.toml` is optional and git-ignored.
+
+For Docker, enable the commented read-only mount in `docker-compose.yml`. If logs flag an unsupported `video_codec` or `hw_encoder` from older settings, correct it at the source using the list below. The Web settings reject unknown values. A recognized hardware encoder that fails its probe still falls back to `libx265`.
 
 | Key | Type | Default | Web Editable | Env Override Variable | Description |
 | --- | --- | --- | --- | --- | --- |
@@ -49,6 +51,8 @@ Configure `[localization]` in `config.toml` or use **Settings → Subtitles and 
 | `openai_interpret_protocol`, `openai_interpret_model`, `openai_chat_audio_model` | Direct speech translation defaults to `realtime_translate` using `gpt-realtime-translate` on the dedicated Realtime Translation WebSocket. Select `chat_audio` for a gateway that supports audio input and output on Chat Completions. It defaults to `gpt-audio-1.5` and uses a fixed synthesized voice. |
 | `volc_plan_api_key` | One Agent Plan subscription key shared by text translation, speech recognition, and speech synthesis. |
 | `volc_llm_model`, `volc_llm_protocol`, `volc_llm_temperature` | `ark-code-latest`, `chat_completions`, and the model default. `responses` is also selectable. When the selected model supports temperature, set a value from 0 to 2. |
+| `volc_voice_match_model`, `volc_vision_model` | Both voice matching and visual speaker analysis default to `doubao-seed-2.1-lite`. |
+| `enable_visual_speaker_analysis` | Defaults to `true`. Volcengine source-guided dubbing may send sampled frames, voice excerpts, video title, and transcript excerpts to the model. Disable this setting or send `visual_speaker_analysis: false` on a task to skip frames. On vision failure, the pipeline tries audio and transcript analysis. |
 | `volc_asr_model`, `volc_asr_punctuation`, `volc_asr_normalize_numbers`, `volc_asr_smooth` | `doubao-seed-asr-2.0` maps to `volc.seedasr.sauc.duration`. Punctuation and number normalization are enabled and transcript smoothing is disabled by default. |
 | `volc_tts_model`, `volc_voice`, `volc_voices` | `doubao-seed-tts-2.0` maps to `seed-tts-2.0`. The default voice is `zh_female_vv_uranus_bigtts`. A matching language voice overrides the default. |
 | `volc_tts_speed`, `volc_tts_pitch`, `volc_tts_volume` | Sets the base speed (0.5–2.0×, default 1.0×) and fixed pitch shift (−12 to 12 semitones, default 0). A translated line that exceeds its timing budget can use local pitch-preserving tempo adjustment. Volume (0.5–2.0×, default 1.0×) scales the loudness estimated from the source. |
@@ -70,10 +74,26 @@ Configure `[upload]` in `config.toml` or under **Settings → Platform Upload & 
 | `bilibili_default_copyright`, `bilibili_line`, `bilibili_chunk_size_mb` | `2`, `auto`, `5` | Bilibili default copyright (`1` original / `2` repost), UPOS CDN line, and chunk size in MB |
 | `default_visibility` | `private` | Default task visibility (`private` / `draft` / `unlisted` / `public`; `private` maps to `draft` on Bilibili) |
 | `metadata_prompt_hint` | `""` | Global prompt guidance appended when generating upload metadata with an LLM |
+| `enable_youtube_scheduling`, `enable_douyin_scheduling` | `false`, `false` | Enable only after validating the platform's native scheduling flow. |
+
+Check `GET /api/uploads/platforms` for the available options. Scheduled uploads require `scheduled_at` with a time zone, such as `2030-06-30T18:30:00+08:00`. Choose a future date within the platform's allowed window. Scheduling controls publication time. Upload processing may begin immediately.
+
+| Platform | Visibility options | Subtitle options |
+| --- | --- | --- |
+| Bilibili | Draft (default), public, scheduled (2 hours to 15 days ahead) | Native after approval, burned in, none |
+| YouTube | Private (default), unlisted, public, scheduled if enabled | Native, burned in, none |
+| Douyin | Private (default), public, draft, scheduled if enabled | Burned in, none |
+| TikTok | Private (default), public, draft | Burned in, none |
+
+Enable YouTube and Douyin separately in the upload settings. First verify each platform with an authorized test account and media cleared for public release. Compare the account, video ID, date, time and time zone in the creator dashboard with the intended release. Private or draft checks alone do not verify scheduling.
+
+The browser stops before submission if the scheduling controls cannot be verified. If the platform has already received the request, an unconfirmed receipt requires manual review. Deleting a local record or disabling scheduling does not cancel an existing platform schedule. Manage it in the creator dashboard. Review older queued tasks and reselect the time before retrying.
+
+If an upload shows `needs_review`, check the creator dashboard before taking further action. A draft confirms only that the item is non-public. It does not establish a successful private publication. Check subtitle status separately.
 
 ## 2. Docker `.env` Deployment Variables {#docker-env}
 
-When using `./deploy.sh`, `.\deploy.ps1`, or `docker compose`, the root `.env` file controls container port bindings and service composition:
+The scripts read nonempty process variables before `.env`. The scripts use `GPU` and `WITH_EVIL0CTAL` to choose Compose files. Direct Compose commands use the previously selected files in `COMPOSE_FILE`.
 
 | `.env` Variable | Default | Description |
 | --- | --- | --- |
@@ -84,6 +104,6 @@ When using `./deploy.sh`, `.\deploy.ps1`, or `docker compose`, the root `.env` f
 | `GPU` | `auto` | Hardware transcoding mode (`auto`, `nvidia`, `intel`, `cpu`) |
 | `WITH_EVIL0CTAL` | `1` | `1` deploys and wires the Evil0ctal v5 stack; `0` skips it |
 | `EVIL0CTAL_BASE_URL` | `http://host.docker.internal:8000` (standalone) or `http://api:8000` (with `WITH_EVIL0CTAL=1`) | Mapped to `VIDHARBOR_EVIL0CTAL__BASE_URL` |
-| `EVIL0CTAL_API_KEY` | Auto-generated when `WITH_EVIL0CTAL=1` | Mapped to `VIDHARBOR_EVIL0CTAL__API_KEY` |
+| `EVIL0CTAL_API_KEY` | Empty | Maps to `VIDHARBOR_EVIL0CTAL__API_KEY`. For the default managed endpoint, the script can fill a missing key in Web settings. Existing Web overrides take priority. |
 | `PROXY` | *(empty)* | Mapped to `VIDHARBOR_DOWNLOAD__PROXY` |
 | `PROXY_PLATFORMS` | *(empty)* | JSON array string (e.g. `["youtube","tiktok"]`) mapped to `VIDHARBOR_DOWNLOAD__PROXY_PLATFORMS` |
