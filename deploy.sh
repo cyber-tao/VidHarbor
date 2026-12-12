@@ -26,7 +26,8 @@
 set -euo pipefail
 
 APP_NAME="VidHarbor"
-COMPOSE_FILE="docker-compose.yml"
+BASE_COMPOSE_FILE="docker-compose.yml"
+umask 077
 DEFAULT_PORT=8666
 DTK_DIR="tools/dtk"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -94,27 +95,26 @@ ensure_docker() {
   esac
 }
 
-# Compose v2 优先（docker compose），回退 docker-compose v1
-compose() {
-  if docker compose version >/dev/null 2>&1; then
-    docker compose "$@"
-  elif command -v docker-compose >/dev/null 2>&1; then
-    docker-compose "$@"
-  else
-    die "未检测到 Docker Compose。Docker Desktop 自带；Linux 请安装 compose 插件: apt install docker-compose-plugin"
-  fi
-}
+# 与 GPU、依赖栈以及健康检查统一使用 Compose v2。
+compose() { docker compose "$@"; }
 
 # ------------------------------------------------------------------- .env ---
 env_val() {
   local key="$1" def="${2:-}" val file="${3:-.env}"
+  if [[ "$file" == .env && -n "${!key:-}" ]]; then
+    printf '%s' "${!key}"
+    return
+  fi
   val="$(sed -n "s/^${key}=//p" "$file" 2>/dev/null | tail -1 | tr -d '\r' || true)"
+  if [[ "$val" == \"*\" || "$val" == \'*\' ]]; then
+    val="${val:1:${#val}-2}"
+  fi
   printf '%s' "${val:-$def}"
 }
 
 ensure_env() {
-  if [[ ! -f "$COMPOSE_FILE" ]]; then
-    die "未找到 $COMPOSE_FILE —— 请在仓库根目录运行本脚本"
+  if [[ ! -f "$BASE_COMPOSE_FILE" ]]; then
+    die "未找到 $BASE_COMPOSE_FILE —— 请在仓库根目录运行本脚本"
   fi
   if [[ ! -f .env ]]; then
     cat > .env <<EOF
@@ -141,6 +141,8 @@ BIND_IP=0.0.0.0
 EOF
     info "已生成 .env（可编辑 PORT/TZ/GPU/WITH_EVIL0CTAL 后重新 ./deploy.sh up）"
   fi
+  # 编辑器可能没有在最后一行写入换行符。
+  if [[ -s .env && -n "$(tail -c 1 .env)" ]]; then printf '\n' >> .env; fi
   # 旧版 .env 缺失的键自动补全
   grep -q '^PORT=' .env              || echo "PORT=$DEFAULT_PORT" >> .env
   grep -q '^TZ=' .env                || echo "TZ=Asia/Shanghai" >> .env
@@ -154,6 +156,21 @@ EOF
 }
 
 current_port() { env_val PORT "$DEFAULT_PORT"; }
+use_dtk() {
+  case "$(env_val WITH_EVIL0CTAL 1)" in
+    1) return 0 ;;
+    0) return 1 ;;
+    *) die "WITH_EVIL0CTAL 必须是 0 或 1" ;;
+  esac
+}
+
+check_running_version() {
+  local target mode="${1:-standalone}"
+  target="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' backend/pyproject.toml)"
+  [[ -n "$target" ]] || die "无法从 backend/pyproject.toml 读取版本号"
+  # 在容器内访问健康接口，避免宿主机代理、绑定地址或端口干扰。
+  printf '%s\n' "${DTK_API_KEY:-}" | compose exec -T vidharbor python scripts/verify_deployment.py "$target" "$mode"
+}
 
 # ------------------------------------------------------- GPU 与 compose 组合 ---
 docker_has_nvidia_runtime() {
@@ -178,7 +195,7 @@ write_compose_file() {
   local use_dtk="${1:-1}" sep files=() gpu line
   sep=":"
   [[ "$(os_kind)" == "gitbash" ]] && sep=";"
-  files=("$COMPOSE_FILE")
+  files=("$BASE_COMPOSE_FILE")
   [[ "$use_dtk" == "1" ]] && files+=("docker-compose.evil0ctal.yml")
   gpu="$(env_val GPU auto)"
   [[ "$gpu" == "auto" ]] && gpu="$(detect_gpu)"
@@ -197,7 +214,12 @@ write_compose_file() {
   info "GPU 转码: $gpu | Evil0ctal 集成: $([[ $use_dtk == 1 ]] && echo 开 || echo 关)"
   line="$(IFS="$sep"; echo "${files[*]}")"
   if grep -q '^COMPOSE_FILE=' .env 2>/dev/null; then
-    sed -i.bak "s|^COMPOSE_FILE=.*|COMPOSE_FILE=$line|" .env && rm -f .env.bak
+    local updated
+    updated="$(mktemp .env.XXXXXX)"
+    if ! sed "s|^COMPOSE_FILE=.*|COMPOSE_FILE=$line|" .env > "$updated" || ! mv "$updated" .env; then
+      rm -f "$updated"
+      die "无法更新 .env 中的 COMPOSE_FILE"
+    fi
   else
     printf '\n# 由 deploy.sh 自动维护（override 文件组合）\nCOMPOSE_FILE=%s\n' "$line" >> .env
   fi
@@ -218,12 +240,12 @@ dtk_compose() {
 }
 
 ensure_dtk() {
-  command -v git >/dev/null 2>&1 || { warn "未找到 git —— 跳过 Evil0ctal 部署"; return 1; }
+  command -v git >/dev/null 2>&1 || die "未找到 git，无法部署 Evil0ctal"
   if [[ ! -d "$DTK_DIR/.git" ]]; then
     info "克隆 Evil0ctal (Douyin_TikTok_Download_API v5) → $DTK_DIR ..."
     mkdir -p tools
     git clone --depth 1 https://github.com/Evil0ctal/Douyin_TikTok_Download_API.git "$DTK_DIR" \
-      || { warn "克隆失败 —— 跳过 Evil0ctal 部署"; return 1; }
+      || die "克隆 Evil0ctal 失败"
   fi
   if [[ ! -f "$DTK_DIR/.env" ]]; then
     local pg pw
@@ -244,55 +266,39 @@ EOF
     info "已生成 $DTK_DIR/.env（随机密钥）"
   fi
   info "启动 Evil0ctal 栈（api/postgres/redis 拉预构建镜像，浏览器容器本地构建；首次约 10 分钟）..."
-  if dtk_compose --profile browser up -d --build --wait --wait-timeout 300; then
-    touch "$DTK_DIR/.deploy-ok"
-    dtk_setup_hint
-    return 0
+  if ! dtk_compose --profile browser up -d --build --wait --wait-timeout 300; then
+    die "Evil0ctal 启动失败，已保留数据卷。检查 tools/dtk 下 docker compose -p dtk -f docker/compose.yml --profile browser logs，修复后重试 ./deploy.sh up"
   fi
-  if [[ -f "$DTK_DIR/.deploy-ok" ]]; then
-    warn "Evil0ctal 启动失败（已有历史成功部署，不重置其数据卷）；可稍后重试 ./deploy.sh up"
-    return 1
-  fi
-  # 首次部署即失败：常见于 postgres 初始化竞态，重置数据卷（此时无用户数据）重试一次
-  warn "首次启动失败 —— 重置 Evil0ctal 数据卷后自动重试一次..."
-  dtk_compose down -v >/dev/null 2>&1 || true
-  if dtk_compose --profile browser up -d --build --wait --wait-timeout 300; then
-    touch "$DTK_DIR/.deploy-ok"
-    dtk_setup_hint
-    return 0
-  fi
-  warn "Evil0ctal 启动失败 —— VidHarbor 继续部署，可稍后重试 ./deploy.sh up"
-  return 1
-}
-
-dtk_setup_hint() {
-  echo
-  info "Evil0ctal 控制台: http://127.0.0.1:8000（管理员账号密码见 $DTK_DIR/.env；服务器上建议 SSH 隧道访问）"
+  info "Evil0ctal 控制台 http://127.0.0.1:8000（管理员凭据见 $DTK_DIR/.env）"
 }
 
 dtk_down() {
   if [[ -d "$DTK_DIR/docker" ]]; then
     info "停止 Evil0ctal ..."
     # 必须带 --profile browser：compose 只清理当前启用 profile 的服务，否则浏览器容器会残留
-    dtk_compose --profile browser down --remove-orphans || warn "Evil0ctal 停止失败（可忽略）"
+    dtk_compose --profile browser down --remove-orphans
   fi
-  docker network rm dtk_edge >/dev/null 2>&1 || true
 }
 
 # —— Evil0ctal 首次向导 + API Key 全自动配置（无需打开控制台手工操作）——
 # 结果写入全局变量 DTK_API_KEY（为空即失败）；日志走 stdout，不能靠命令替换取值
 ensure_dtk_apikey() {
   DTK_API_KEY=""
-  local api="http://127.0.0.1:8000" cookies="$DTK_DIR/.cookies" user pass token status key
+  local api="http://127.0.0.1:8000" user pass token status key
+  key="$(env_val DTK_VIDHARBOR_KEY '' "$DTK_DIR/.env")"
+  if [[ -n "$key" ]]; then
+    DTK_API_KEY="$key"
+    return 0
+  fi
   # 管理员凭据：生成一次即存 .env（与栈内其他密钥同级）
-  user="$(env_val DTK_ADMIN_USER vidharbor '' "$DTK_DIR/.env")"
+  user="$(env_val DTK_ADMIN_USER vidharbor "$DTK_DIR/.env")"
   pass="$(env_val DTK_ADMIN_PASSWORD '' "$DTK_DIR/.env")"
   if [[ -z "$pass" ]]; then
     pass="$(rand_hex 12)"
     { printf 'DTK_ADMIN_USER=%s\n' "$user"; printf 'DTK_ADMIN_PASSWORD=%s\n' "$pass"; } >> "$DTK_DIR/.env"
     chmod 600 "$DTK_DIR/.env"
   fi
-  status="$(curl -sf "$api/api/setup/status" 2>/dev/null || true)"
+  status="$(curl -sf --max-time 15 --noproxy 127.0.0.1 "$api/api/setup/status" 2>/dev/null || true)"
   if [[ "$status" != *'"initialized":true'* ]]; then
     token="$( (cd "$DTK_DIR" && COMPOSE_ENV_FILES=.env docker compose -p dtk -f docker/compose.yml logs api 2>/dev/null) \
       | grep -oE 'token=[A-Za-z0-9._-]+' | tail -1 | cut -d= -f2 || true)"
@@ -300,117 +306,78 @@ ensure_dtk_apikey() {
       warn "未取得 Evil0ctal setup token，跳过 API Key 自动配置"
       return 1
     fi
-    if ! curl -sf -X POST "$api/api/setup/init" -H 'content-type: application/json' \
+    if ! curl -sf --max-time 15 --noproxy 127.0.0.1 -X POST "$api/api/setup/init" -H 'content-type: application/json' \
          -d "{\"token\":\"$token\",\"username\":\"$user\",\"password\":\"$pass\"}" 2>/dev/null | grep -q '"username"'; then
       warn "Evil0ctal 管理员初始化失败（可能已被人工完成过向导，密码非脚本生成）——跳过 API Key 自动配置"
       return 1
     fi
     info "已自动创建 Evil0ctal 管理员（用户名 $user，密码在 $DTK_DIR/.env）"
   fi
-  key="$(env_val DTK_VIDHARBOR_KEY '' "$DTK_DIR/.env")"
-  if [[ -n "$key" ]]; then
-    DTK_API_KEY="$key"
-    return 0
-  fi
-  rm -f "$cookies"
-  if ! curl -sf -c "$cookies" -X POST "$api/api/v1/auth/login" -H 'content-type: application/json' \
+  local cookies
+  cookies="$(mktemp "$DTK_DIR/.cookies.XXXXXX")" || return 1
+  if ! curl -sf --max-time 15 --noproxy 127.0.0.1 -c "$cookies" -X POST "$api/api/v1/auth/login" -H 'content-type: application/json' \
        -d "{\"username\":\"$user\",\"password\":\"$pass\"}" 2>/dev/null | grep -q '"username"'; then
+    rm -f "$cookies"
     warn "登录 Evil0ctal 控制台失败 —— 跳过 API Key 自动配置（可稍后手动在控制台创建）"
     return 1
   fi
-  key="$(curl -sf -b "$cookies" -X POST "$api/api/v1/admin/api-keys" -H 'content-type: application/json' \
+  key="$(curl -sf --max-time 15 --noproxy 127.0.0.1 -b "$cookies" -X POST "$api/api/v1/admin/api-keys" -H 'content-type: application/json' \
        -d '{"name":"vidharbor","scopes":["douyin:read","tiktok:read"]}' 2>/dev/null \
-       | grep -oE '"key": *"[^"]+"' | head -1 | sed 's/.*: *"//;s/"$//')"
+       | grep -oE '"key": *"[^"]+"' | head -1 | sed 's/.*: *"//;s/"$//' || true)"
+  rm -f "$cookies"
   if [[ -z "$key" ]]; then
     warn "创建 Evil0ctal API Key 失败"
     return 1
   fi
   printf 'DTK_VIDHARBOR_KEY=%s\n' "$key" >> "$DTK_DIR/.env"
   chmod 600 "$DTK_DIR/.env"
-  info "已创建 Evil0ctal API Key（douyin:read + tiktok:read）并自动写入 VidHarbor 设置"
+  info "已创建 Evil0ctal API Key（douyin:read + tiktok:read），仅在未配置密钥时自动写入"
   DTK_API_KEY="$key"
-}
-
-# 同步兜底引擎设置到 VidHarbor（地址 → 容器网络；API Key → 自动创建的那把；仅在有差异时写入）
-sync_evil0ctal_settings() {
-  local port="$1" key="${2:-}" url cur cur_url payload resp code token i key_note=""
-  local -a auth=()
-  url="http://127.0.0.1:${port}/api/settings"
-  # .env 设置了 TOKEN 时 /api 需要鉴权
-  token="$(env_val TOKEN '')"
-  [[ -n "$token" ]] && auth=(-H "X-Vidharbor-Token: $token")
-  cur=""
-  for i in 1 2 3 4 5 6; do
-    # ${auth[@]+...}：bash 3.2（macOS）在 set -u 下展开空数组会报 unbound variable
-    resp="$(curl -s ${auth[@]+"${auth[@]}"} -w '\n%{http_code}' "$url" 2>/dev/null || true)"
-    code="${resp##*$'\n'}"
-    if [[ "$code" == "200" ]]; then
-      cur="${resp%$'\n'*}"
-      break
-    fi
-    if [[ "$code" == "401" ]]; then
-      warn "VidHarbor 拒绝了设置请求（401）：请核对 .env 中的 TOKEN —— 跳过兜底引擎同步"
-      return 0
-    fi
-    sleep 5
-  done
-  [[ -n "$cur" ]] || { warn "VidHarbor API 未就绪，跳过兜底引擎同步"; return 0; }
-  cur_url="$(printf '%s' "$cur" | grep -o '"base_url": *"[^"]*"' | head -1 | sed 's/.*: *"//;s/"$//')"
-  payload=""
-  [[ "$cur_url" == "http://api:8000" ]] || payload='"base_url":"http://api:8000"'
-  # 设置页的 API Key 只写不读，无法比对：有自动 Key 就幂等写入。
-  # .env 手动指定 EVIL0CTAL_API_KEY 时视为手动管理：写 null 删掉设置页里的 Key，让环境变量生效
-  if [[ -n "$(env_val EVIL0CTAL_API_KEY '')" ]]; then
-    key_note="，改用 .env 中的 API Key"
-    payload="${payload:+$payload,}\"api_key\":null"
-  elif [[ -n "$key" ]]; then
-    key_note="，API Key 已写入"
-    payload="${payload:+$payload,}\"api_key\":\"$key\""
-  fi
-  [[ -n "$payload" ]] || return 0
-  if curl -sf ${auth[@]+"${auth[@]}"} -X PUT "$url" -H 'content-type: application/json' \
-       -d "{\"evil0ctal\":{$payload}}" >/dev/null 2>&1; then
-    info "兜底引擎设置已同步（地址=http://api:8000${key_note}，约 1 分钟内生效）"
-  else
-    warn "兜底引擎设置同步失败 —— 请在 VidHarbor 设置页手动填写地址与 API Key"
-  fi
 }
 
 # ---------------------------------------------------------------- 命令 ---
 cmd_up() {
   ensure_docker
   ensure_env
-  local use_dtk=1
-  [[ "$(env_val WITH_EVIL0CTAL 1)" == "1" ]] || use_dtk=0
-  if [[ $use_dtk -eq 1 ]]; then
-    if ensure_dtk; then
-      ensure_dtk_apikey
-    elif ! docker network inspect dtk_edge >/dev/null 2>&1; then
-      warn "Evil0ctal 未就绪且共享网络 dtk_edge 不存在 —— 本次以独立模式启动"
-      use_dtk=0
+  local managed=0 mode=standalone custom_url
+  DTK_API_KEY=""
+  custom_url="$(env_val EVIL0CTAL_BASE_URL '')"
+  if use_dtk; then
+    managed=1
+    mode=managed
+    ensure_dtk
+    if [[ -z "$custom_url" && -z "$(env_val EVIL0CTAL_API_KEY '')" ]]; then
+      ensure_dtk_apikey || warn "未获得自动密钥，将检查 VidHarbor 现有配置"
     fi
   fi
-  write_compose_file "$use_dtk"
+  [[ -z "$custom_url" ]] || mode=external
+  write_compose_file "$managed"
   info "构建并启动 $APP_NAME（首次构建需数分钟：npm + ffmpeg + Python 依赖）..."
-  compose up -d --build
-  [[ "$use_dtk" == "1" ]] && sync_evil0ctal_settings "$(current_port)" "${DTK_API_KEY:-}"
-  info "启动完成: http://127.0.0.1:$(current_port)  （数据保存在 ./data 与 ./library）"
+  compose up -d --build --wait --wait-timeout 120
+  check_running_version "$mode"
+  info "已核验运行版本，宿主机端口 $(current_port)（数据保存在 ./data 与 ./library）"
   compose ps
 }
 
 cmd_down() {
   ensure_docker
   compose down --remove-orphans
-  dtk_down
+  if use_dtk; then dtk_down; fi
   info "已停止"
 }
-cmd_restart(){ ensure_docker; compose restart && compose ps; }
+cmd_restart() {
+  ensure_docker
+  compose restart
+  compose start --wait --wait-timeout 120 vidharbor
+  check_running_version
+  compose ps
+}
 cmd_status() {
   ensure_docker
   compose ps
-  if [[ -d "$DTK_DIR/docker" ]]; then
+  if use_dtk && [[ -d "$DTK_DIR/docker" ]]; then
     echo "--- Evil0ctal ---"
-    ( cd "$DTK_DIR" && COMPOSE_ENV_FILES=.env docker compose -p dtk -f docker/compose.yml --profile browser ps ) || true
+    dtk_compose --profile browser ps
   fi
 }
 
@@ -426,34 +393,49 @@ cmd_logs() {
 cmd_update() {
   ensure_docker
   ensure_env
-  if [[ -d .git ]] && command -v git >/dev/null 2>&1; then
+  if [[ -e .git ]]; then
     info "拉取最新代码..."
-    git pull --ff-only || warn "git pull 失败（可能有本地改动），使用当前代码继续"
+    git pull --ff-only || die "git pull 失败，已停止更新"
   fi
-  if [[ -d "$DTK_DIR/.git" ]]; then
+  if use_dtk && [[ -d "$DTK_DIR/.git" ]]; then
     info "拉取 Evil0ctal 最新代码..."
-    ( cd "$DTK_DIR" && git pull --ff-only ) || warn "Evil0ctal git pull 失败，使用当前代码继续"
+    ( cd "$DTK_DIR" && git pull --ff-only ) || die "Evil0ctal git pull 失败，已停止更新"
   fi
   info "重建镜像并重启..."
   cmd_up
 }
 
-cmd_backup() {
+cmd_backup() (
   ensure_docker
-  local stamp dest
-  stamp="$(date +%Y%m%d-%H%M%S)"
+  local running partial dest
+  running="$(compose ps --status running --services vidharbor)"
+  running="${running%$'\r'}"
   mkdir -p backup
-  dest="backup/vidharbor-${stamp}.tar.gz"
-  info "停止 VidHarbor 以保证 SQLite 备份一致性（Evil0ctal 不受影响）..."
-  compose stop
-  if tar --exclude='library/.tmp' -czf "$dest" data library; then
-    info "已备份: $dest ($(du -h "$dest" | cut -f1))"
-    info "恢复方法: tar -xzf $dest （在仓库根目录、服务停止时解压）"
-  else
-    error "备份失败"
+  dest="backup/vidharbor-$(date +%Y%m%d-%H%M%S).tar.gz"
+  [[ ! -e "$dest" ]] || die "备份已存在，请稍后重试"
+  partial="$(mktemp "$dest.partial.XXXXXX")"
+  finish_backup() {
+    local rc=$?
+    trap - EXIT
+    rm -f "$partial" || rc=1
+    if [[ "$running" == vidharbor ]]; then
+      if ! compose start --wait --wait-timeout 120 vidharbor; then
+        error "恢复服务失败，请检查 docker compose ps 并手动 start"
+        rc=1
+      fi
+    fi
+    exit "$rc"
+  }
+  trap finish_backup EXIT
+  if [[ "$running" == vidharbor ]]; then
+    info "暂停 VidHarbor 以保证 SQLite 备份一致性"
+    compose stop vidharbor
   fi
-  compose start
-}
+  tar --exclude='library/.tmp' -czf "$partial" data library || die "备份打包失败"
+  tar -tzf "$partial" >/dev/null || die "备份校验失败"
+  mv "$partial" "$dest"
+  info "归档已校验并保存至 $dest，请按部署指南在空目录中恢复"
+)
 
 cmd_buildx() {
   ensure_docker

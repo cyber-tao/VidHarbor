@@ -40,6 +40,7 @@ RUN if [ "$INSTALL_PLAYWRIGHT_BROWSER" = "true" ]; then \
 # PROJECT_ROOT inside the container is /app, so the app finds:
 #   /app/backend/app, /app/frontend/dist, /app/data, /app/library, /app/config.toml (optional)
 COPY backend/app ./app
+COPY backend/scripts/verify_deployment.py ./scripts/verify_deployment.py
 COPY --from=frontend-build /build/dist /app/frontend/dist
 
 # Default mount points for data/ and library/ (compose bind-mounts these)

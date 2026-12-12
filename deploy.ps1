@@ -55,10 +55,13 @@ function Compose {
 }
 
 function Get-EnvValue([string]$key, [string]$def) {
+    $override = [Environment]::GetEnvironmentVariable($key)
+    if ($override) { return $override }
     if (Test-Path ".env") {
-        $m = Select-String -Path ".env" -Pattern ("^" + $key + "=(.*)$") | Select-Object -Last 1
+        $m = Select-String -Path ".env" -Encoding UTF8 -Pattern ("^" + $key + "=(.*)$") | Select-Object -Last 1
         if ($m) {
             $v = $m.Matches[0].Groups[1].Value.Trim()
+            if ($v -match '^"(.*)"$' -or $v -match "^'(.*)'$") { $v = $Matches[1] }
             if ($v) { return $v }
         }
     }
@@ -74,12 +77,12 @@ function Add-EnvValueIfMissing([string]$key, [string]$value) {
 function Set-EnvValue([string]$key, [string]$value) {
     if (Test-Path ".env") {
         $found = $false
-        $lines = Get-Content ".env" | ForEach-Object {
+        $lines = Get-Content ".env" -Encoding UTF8 | ForEach-Object {
             if ($_ -match "^$key=") {
                 if (-not $found) { $found = $true; "$key=$value" }
             } else { $_ }
         }
-        Set-Content ".env" $lines -Encoding ASCII
+        [IO.File]::WriteAllLines((Join-Path $PSScriptRoot '.env'), [string[]]$lines, [Text.UTF8Encoding]::new($false))
         if (-not $found) { Add-Content ".env" "$key=$value" -Encoding ASCII }
     } else {
         Set-Content ".env" "$key=$value" -Encoding ASCII
@@ -115,6 +118,9 @@ function Ensure-Env {
         )
         Info "Created .env. Edit PORT/TZ/GPU/WITH_EVIL0CTAL, then re-run '.\deploy.ps1 up' to apply."
     }
+    $path = Join-Path $PSScriptRoot ".env"
+    $content = [IO.File]::ReadAllText($path)
+    if ($content -and -not $content.EndsWith("`n")) { [IO.File]::AppendAllText($path, [Environment]::NewLine) }
     Add-EnvValueIfMissing "PORT" "8666"
     Add-EnvValueIfMissing "TZ" "Asia/Shanghai"
     Add-EnvValueIfMissing "GPU" "auto"
@@ -172,25 +178,30 @@ function Rand-Hex([int]$n) { (Rand-Bytes $n | ForEach-Object { $_.ToString("x2")
 function Rand-B64([int]$n) { [Convert]::ToBase64String((Rand-Bytes $n)) }
 
 function Invoke-DtkCompose {
+    $previous = $env:COMPOSE_ENV_FILES
     Push-Location $DTK_DIR
     try {
         $env:COMPOSE_ENV_FILES = ".env"
         docker compose -p dtk -f docker/compose.yml @args
     } finally {
-        Remove-Item Env:COMPOSE_ENV_FILES -ErrorAction SilentlyContinue
+        $env:COMPOSE_ENV_FILES = $previous
         Pop-Location
     }
 }
 
-$script:DtkReady = $false
+function Test-DtkEnabled {
+    $value = Get-EnvValue "WITH_EVIL0CTAL" "1"
+    if ($value -notin @("0", "1")) { Die "WITH_EVIL0CTAL must be 0 or 1" }
+    return $value -eq "1"
+}
 
 function Ensure-Dtk {
-    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Warn "git not found - skipping Evil0ctal"; return }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Die "git not found - cannot deploy Evil0ctal" }
     if (-not (Test-Path "$DTK_DIR\.git")) {
         Info "Cloning Evil0ctal (Douyin_TikTok_Download_API v5) -> $DTK_DIR ..."
         New-Item -ItemType Directory -Force -Path "tools" | Out-Null
         git clone --depth 1 https://github.com/Evil0ctal/Douyin_TikTok_Download_API.git $DTK_DIR
-        if ($LASTEXITCODE -ne 0) { Warn "Clone failed - skipping Evil0ctal"; return }
+        if ($LASTEXITCODE -ne 0) { Die "Evil0ctal clone failed" }
     }
     if (-not (Test-Path "$DTK_DIR\.env")) {
         $pg = Rand-Hex 24; $pw = Rand-Hex 24
@@ -210,51 +221,10 @@ function Ensure-Dtk {
     }
     Info "Starting Evil0ctal stack (api/postgres/redis pull prebuilt images, browser container builds locally; ~10 min first run)..."
     Invoke-DtkCompose --profile browser up -d --build --wait --wait-timeout 300
-    if ($LASTEXITCODE -eq 0) {
-        New-Item -ItemType File -Force -Path "$DTK_DIR\.deploy-ok" | Out-Null
-        $script:DtkReady = $true
-        Show-DtkSetupHint
-        return
+    if ($LASTEXITCODE -ne 0) {
+        Die "Evil0ctal startup failed. Volumes preserved. Inspect docker compose -p dtk -f docker/compose.yml --profile browser logs in tools/dtk, then retry .\deploy.ps1 up."
     }
-    if (Test-Path "$DTK_DIR\.deploy-ok") {
-        Warn "Evil0ctal failed to start (a previous deployment exists - its data volumes are kept); retry '.\deploy.ps1 up' later"
-        return
-    }
-    # First-ever deployment failed: usually a postgres init race; reset the (still empty) volumes and retry once
-    Warn "First start failed - resetting Evil0ctal volumes and retrying once..."
-    try { Invoke-DtkCompose down -v *> $null } catch { }
-    Invoke-DtkCompose --profile browser up -d --build --wait --wait-timeout 300
-    if ($LASTEXITCODE -eq 0) {
-        New-Item -ItemType File -Force -Path "$DTK_DIR\.deploy-ok" | Out-Null
-        $script:DtkReady = $true
-        Show-DtkSetupHint
-        return
-    }
-    Warn "Evil0ctal failed to start - VidHarbor deployment continues; retry '.\deploy.ps1 up' later"
-}
-
-function Show-DtkSetupHint {
-    try { $logs = Invoke-DtkCompose logs api } catch { $logs = $null }
-    $token = $null
-    if ($logs) {
-        $m = ($logs | Select-String -Pattern 'token=([A-Za-z0-9._-]+)') | Select-Object -Last 1
-        if ($m) { $token = $m.Matches[0].Groups[1].Value }
-    }
-    Write-Host ""
     Info "Evil0ctal console: http://127.0.0.1:8000"
-    if ($token) { Info "First-run setup link (valid 24 h): http://127.0.0.1:8000/setup?token=$token" }
-    if (-not (Get-EnvValue "EVIL0CTAL_API_KEY" "")) {
-        Write-Host "  Wizard: create admin -> skip proxy -> mint douyin identity -> smoke test,"
-        Write-Host "  then create an API key in its console (scopes douyin:read + tiktok:read),"
-        Write-Host "  put it into .env as EVIL0CTAL_API_KEY= and re-run '.\deploy.ps1 up' (or use VidHarbor Settings)."
-    }
-}
-
-function Test-DtkNetwork {
-    try {
-        $name = docker network ls --filter "name=^dtk_edge$" --format "{{.Name}}" 2>$null
-    } catch { $name = "" }
-    return ("$name" -eq "dtk_edge")
 }
 
 function Get-EnvValueIn([string]$file, [string]$key, [string]$def) {
@@ -273,6 +243,8 @@ function Get-EnvValueIn([string]$file, [string]$key, [string]$def) {
 function Ensure-DtkApikey {
     $api = "http://127.0.0.1:8000"
     $dtkEnv = "$DTK_DIR\.env"
+    $key = Get-EnvValueIn $dtkEnv "DTK_VIDHARBOR_KEY" ""
+    if ($key) { return $key }
     $user = Get-EnvValueIn $dtkEnv "DTK_ADMIN_USER" "vidharbor"
     $pass = Get-EnvValueIn $dtkEnv "DTK_ADMIN_PASSWORD" ""
     if (-not $pass) {
@@ -297,8 +269,6 @@ function Ensure-DtkApikey {
         }
         Info "Evil0ctal admin created automatically (user: $user, password in $dtkEnv)"
     }
-    $key = Get-EnvValueIn $dtkEnv "DTK_VIDHARBOR_KEY" ""
-    if ($key) { return $key }
     $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     try {
         $body = @{ username = $user; password = $pass } | ConvertTo-Json
@@ -318,77 +288,40 @@ function Ensure-DtkApikey {
     }
     if (-not $key) { Warn "Evil0ctal API key missing in response"; return $null }
     Add-Content $dtkEnv "DTK_VIDHARBOR_KEY=$key" -Encoding ASCII
-    Info "Evil0ctal API key created (douyin:read + tiktok:read); it will be synced into VidHarbor settings"
+    Info "Evil0ctal API key created (douyin:read + tiktok:read); only missing keys will be populated"
     return $key
 }
 
-# Sync the fallback engine settings into VidHarbor (URL -> container network; API key -> the
-# automatically created one; writes only when something differs)
-function Sync-Evil0ctalSettings([string]$port, [string]$key) {
-    $uri = "http://127.0.0.1:$port/api/settings"
-    # With TOKEN set in .env every /api call must carry it
-    $headers = @{}
-    $token = Get-EnvValue "TOKEN" ""
-    if ($token) { $headers["X-Vidharbor-Token"] = $token }
-    $cur = $null
-    foreach ($i in 1..6) {
-        try { $cur = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 5; break } catch {
-            $status = 0
-            if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
-            if ($status -eq 401) {
-                Warn "VidHarbor rejected the settings request (401) - check TOKEN in .env; skipped fallback engine sync"
-                return
-            }
-            Start-Sleep -Seconds 5
-        }
-    }
-    if (-not $cur) { Warn "VidHarbor API not ready - skipped fallback engine sync"; return }
-    $evil = $cur.settings.evil0ctal
-    $patch = @{}
-    if ($evil.base_url -ne "http://api:8000") { $patch.base_url = "http://api:8000" }
-    # Settings never echo the API key, so there is nothing to compare: write the auto key
-    # (idempotent). A manual EVIL0CTAL_API_KEY in .env means the user manages the key:
-    # null drops any key saved through the Settings page so the environment value applies.
-    $keyNote = ""
-    if (Get-EnvValue "EVIL0CTAL_API_KEY" "") {
-        $patch.api_key = $null
-        $keyNote = ", using the API key from .env"
-    } elseif ($key) {
-        $patch.api_key = $key
-        $keyNote = ", API key written"
-    }
-    if ($patch.Count -eq 0) { return }
-    try {
-        $body = @{ evil0ctal = $patch } | ConvertTo-Json
-        Invoke-RestMethod -Method Put -Uri $uri -Headers $headers `
-            -ContentType "application/json" -Body $body -TimeoutSec 5 | Out-Null
-        Info "Fallback engine settings synced (URL=http://api:8000$keyNote; effective within ~1 min)"
-    } catch {
-        Warn "Could not sync the fallback engine settings - set them in VidHarbor Settings"
-    }
+function Test-RunningVersion([string]$Mode = "standalone", [string]$Key = "") {
+    $version = Select-String -LiteralPath "backend/pyproject.toml" -Pattern '^version = "([^"]+)"'
+    if (-not $version) { Die "Cannot read the target version from backend/pyproject.toml" }
+    $target = $version.Matches[0].Groups[1].Value
+    $Key | docker compose exec -T vidharbor python scripts/verify_deployment.py $target $Mode
+    if ($LASTEXITCODE -ne 0) { Die "VidHarbor deployment check failed." }
 }
 
 # ------------------------------------------------------------------- commands ---
 function Invoke-Up {
     Ensure-Docker; Ensure-Env
-    $useDtk = 1
-    if ((Get-EnvValue "WITH_EVIL0CTAL" "1") -ne "1") { $useDtk = 0 }
-    $script:DtkReady = $false
-    $dtkKey = $null
-    if ($useDtk -eq 1) {
+    $useDtk = 0
+    $mode = "standalone"
+    $dtkKey = ""
+    $customUrl = Get-EnvValue "EVIL0CTAL_BASE_URL" ""
+    if (Test-DtkEnabled) {
+        $useDtk = 1
+        $mode = "managed"
         Ensure-Dtk
-        if ($script:DtkReady) { $dtkKey = Ensure-DtkApikey }
-        if (-not $script:DtkReady -and -not (Test-DtkNetwork)) {
-            Warn "Evil0ctal not ready and shared network dtk_edge missing - starting standalone this time"
-            $useDtk = 0
+        if (-not $customUrl -and -not (Get-EnvValue "EVIL0CTAL_API_KEY" "")) {
+            $dtkKey = Ensure-DtkApikey
         }
     }
+    if ($customUrl) { $mode = "external" }
     Write-ComposeFile $useDtk
     Info "Building and starting VidHarbor (first build takes a few minutes: npm + ffmpeg + Python deps)..."
-    Compose up -d --build
-    if ($useDtk -eq 1) { Sync-Evil0ctalSettings (Get-EnvValue "PORT" "8666") $dtkKey }
+    Compose up -d --build --wait --wait-timeout 120
+    Test-RunningVersion $mode $dtkKey
     $port = Get-EnvValue "PORT" "8666"
-    Info "Started: http://127.0.0.1:$port  (data persists in .\data and .\library)"
+    Info "Verified running version on host port $port (data persists in .\data and .\library)"
     Compose ps
 }
 
@@ -397,23 +330,26 @@ switch ($Command.ToLower()) {
     "down" {
         Ensure-Docker
         Compose down --remove-orphans
-        if (Test-Path "$DTK_DIR\docker\compose.yml") {
+        if ((Test-DtkEnabled) -and (Test-Path "$DTK_DIR\docker\compose.yml")) {
             Info "Stopping Evil0ctal ..."
             # --profile browser is required: compose only removes services in active profiles,
             # otherwise the browser container is left behind
             Invoke-DtkCompose --profile browser down --remove-orphans
-            if ($LASTEXITCODE -ne 0) { Warn "Evil0ctal stop failed (can be ignored)" }
-        }
-        if (Test-DtkNetwork) {
-            try { docker network rm dtk_edge *> $null } catch { }
+            if ($LASTEXITCODE -ne 0) { Die "Evil0ctal stop failed" }
         }
         Info "Stopped."
     }
-    "restart" { Ensure-Docker; Compose restart; Compose ps }
+    "restart" {
+        Ensure-Docker
+        Compose restart
+        Compose start --wait --wait-timeout 120 vidharbor
+        Test-RunningVersion
+        Compose ps
+    }
     "status" {
         Ensure-Docker
         Compose ps
-        if (Test-Path "$DTK_DIR\docker\compose.yml") {
+        if ((Test-DtkEnabled) -and (Test-Path "$DTK_DIR\docker\compose.yml")) {
             Write-Host "--- Evil0ctal ---"
             Invoke-DtkCompose --profile browser ps
         }
@@ -427,14 +363,12 @@ switch ($Command.ToLower()) {
         if (Test-Path ".git") {
             Info "Pulling latest code..."
             git pull --ff-only
-            if ($LASTEXITCODE -ne 0) { Warn "git pull failed (local changes?) - continuing with current code." }
+            if ($LASTEXITCODE -ne 0) { Die "git pull failed. Update stopped." }
         }
-        if (Test-Path "$DTK_DIR\.git") {
+        if ((Test-DtkEnabled) -and (Test-Path "$DTK_DIR\.git")) {
             Info "Pulling latest Evil0ctal code..."
-            Push-Location $DTK_DIR
-            git pull --ff-only
-            if ($LASTEXITCODE -ne 0) { Warn "Evil0ctal git pull failed - continuing with current code." }
-            Pop-Location
+            git -C $DTK_DIR pull --ff-only
+            if ($LASTEXITCODE -ne 0) { Die "Evil0ctal git pull failed. Update stopped." }
         }
         Info "Rebuilding image and restarting..."
         Invoke-Up
@@ -443,19 +377,37 @@ switch ($Command.ToLower()) {
         Ensure-Docker
         $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
         New-Item -ItemType Directory -Force -Path "backup" | Out-Null
-        $dest = "backup\vidharbor-$stamp.tar.gz"
-        Info "Stopping VidHarbor for a consistent SQLite backup (Evil0ctal keeps running)..."
-        Compose stop
-        # bsdtar ships with Windows 10+; same archive format as the bash script
-        tar --exclude=library/.tmp -czf $dest data library
-        if ($LASTEXITCODE -eq 0) {
-            $size = "{0:N1} MB" -f ((Get-Item $dest).Length / 1MB)
-            Info "Backup created: $dest ($size)"
-            Info "Restore: stop the stack, then extract with: tar -xzf $dest (from the repo root)"
-        } else {
-            Die "Backup failed."
+        $dest = Join-Path "backup" "vidharbor-$stamp.tar.gz"
+        if (Test-Path -LiteralPath $dest) { Die "Backup already exists. Retry later." }
+        $partial = "$dest.partial.$([guid]::NewGuid())"
+        $running = (Compose ps --status running --services vidharbor) -contains "vidharbor"
+        $failed = $false
+        try {
+            if ($running) {
+                Info "Stopping VidHarbor for a consistent SQLite backup."
+                docker compose stop vidharbor
+                if ($LASTEXITCODE -ne 0) { throw "Could not stop VidHarbor for backup." }
+            }
+            tar --exclude=library/.tmp -czf $partial data library
+            if ($LASTEXITCODE -ne 0) { throw "Archive creation failed." }
+            tar -tzf $partial | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Archive verification failed." }
+            Move-Item -LiteralPath $partial -Destination $dest
+            Info "Verified backup created: $dest. Restore into an empty directory per the deployment guide."
+        } catch {
+            Warn "Backup failed. $($_.Exception.Message)"
+            $failed = $true
+        } finally {
+            if ($running) {
+                docker compose start --wait --wait-timeout 120 vidharbor
+                if ($LASTEXITCODE -ne 0) {
+                    Warn "Service recovery failed. Inspect docker compose ps and start VidHarbor manually."
+                    $failed = $true
+                }
+            }
+            if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial }
         }
-        Compose start
+        if ($failed) { exit 1 }
     }
     "buildx" {
         Ensure-Docker

@@ -3,6 +3,9 @@
 .gitignore
 .dockerignore
 .env
+.env.*
+.cookies/
+YoutubeAPI.txt
 config.toml
 
 # Runtime data (bind-mounted at runtime, not baked into the image)
@@ -13,6 +16,8 @@ tools/
 
 # Local agent workspaces / research scratch
 .zcode/
+.playwright-mcp/
+.serena/
 .video_agent/
 .vscode/
 .idea/
@@ -28,6 +33,7 @@ backend/.mypy_cache/
 # Node build artifacts (rebuilt inside the image)
 frontend/node_modules/
 frontend/dist/
+website/
 
 # OS / editor noise
 .DS_Store
