@@ -7,7 +7,9 @@
 """
 from __future__ import annotations
 
+import html
 import logging
+import re
 
 import httpx
 
@@ -70,7 +72,8 @@ def _item_from_v2(rank: int, v: dict) -> TrendingItem:
         views=int(stat.get("view") or 0),
         likes=int(stat.get("like") or 0),
         published=fmt_published(v.get("pubdate")),
-        extra={"rank": rank, "danmaku": int(stat.get("danmaku") or 0)},
+        extra={"rank": rank, "danmaku": int(stat.get("danmaku") or 0),
+               "mid": str((v.get("owner") or {}).get("mid") or "")},
     )
 
 
@@ -104,7 +107,7 @@ def _item_from_region(rank: int, v: dict) -> TrendingItem:
         cover=str(v.get("pic") or ""),
         duration=_parse_duration(v.get("duration")),
         views=int(v.get("play") or (v.get("stat") or {}).get("view") or 0),
-        extra={"rank": rank},
+        extra={"rank": rank, "mid": str(v.get("mid") or "")},
     )
 
 
@@ -122,7 +125,7 @@ def _item_from_popular(rank: int, v: dict) -> TrendingItem:
         views=int(stat.get("view") or 0),
         likes=int(stat.get("like") or 0),
         published=fmt_published(v.get("pubdate")),
-        extra={"rank": rank},
+        extra={"rank": rank, "mid": str((v.get("owner") or {}).get("mid") or "")},
     )
 
 
@@ -136,7 +139,7 @@ class BilibiliProvider(ChartProvider):
         out = []
         for cid, cname in REGIONS:
             periods = DEFAULT_PERIODS if cid == "all" else REGION_PERIODS
-            out.append({"id": cid, "name": cname, "periods": periods, "allow_custom": False})
+            out.append({"id": cid, "name": cname, "periods": periods, "allow_custom": cid == "all"})
         out.append({"id": "weekly", "name": "每周必看", "periods": DEFAULT_PERIODS, "allow_custom": False})
         out.append({"id": "precious", "name": "入站必刷", "periods": DEFAULT_PERIODS, "allow_custom": False})
         return out
@@ -147,6 +150,23 @@ class BilibiliProvider(ChartProvider):
         cookie = (cookies_mod.cookie_header(cookies_mod.cookie_jar(self.settings, "bilibili"))
                   if self.settings else "")
         proxy = self.settings.proxy_for("bilibili") if self.settings else ""
+
+        if category.startswith("custom:"):
+            data = _api(
+                "https://api.bilibili.com/x/web-interface/search/type",
+                params={"keyword": category[7:], "search_type": "video", "page": 1, "order": "click"},
+                cookie=cookie, proxy=proxy,
+            )
+            items = []
+            for result in data.get("result") or []:
+                if not result.get("bvid"):
+                    continue
+                item = _item_from_region(len(items) + 1, result)
+                item.title = html.unescape(re.sub(r"<[^>]+>", "", item.title))
+                item.published = fmt_published(result.get("pubdate"))
+                item.likes = int(result.get("like") or 0)
+                items.append(item)
+            return items[:50]
 
         if category == "weekly":
             return self._fetch_weekly(cookie, proxy)

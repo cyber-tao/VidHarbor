@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 
-from .api import access, auth, charts, events, localizations, schedules, settings as settings_api, stats, tasks, uploads, videos
+from .agent.server import AgentEndpoint, http_app
+from .agent.workflows import run_pending
+from .api import access, agent, auth, charts, events, localizations, schedules, settings as settings_api, stats, tasks, uploads, videos
 from .config import PLATFORMS, ensure_dirs, get_settings
 from .db import init_db
 from .downloader.engine import TaskQueue, evil0ctal_health
@@ -75,21 +77,29 @@ async def lifespan(app: FastAPI):
         "VidHarbor 就绪: 视频库=%s 数据库=%s",
         settings.library_root, settings.db_path,
     )
-    yield
     try:
-        scheduler.shutdown(wait=False)
-    except Exception:  # noqa: BLE001
-        pass
-    await asyncio.gather(
-        asyncio.to_thread(queue.stop),
-        asyncio.to_thread(localization_worker.stop),
-        asyncio.to_thread(upload_worker.stop),
-    )
+        async with AsyncExitStack() as stack:
+            stack.callback(scheduler.shutdown, wait=False)
+            if access.agent_token():
+                server = http_app(app.state)
+                await stack.enter_async_context(server.router.lifespan_context(server))
+                app.state.agent_server = server
+                scheduler.add_job(run_pending, "interval", seconds=3, args=[app.state],
+                                  id="agent-workflows", max_instances=1, coalesce=True)
+            yield
+    finally:
+        app.state.agent_server = None
+        await asyncio.gather(
+            asyncio.to_thread(queue.stop),
+            asyncio.to_thread(localization_worker.stop),
+            asyncio.to_thread(upload_worker.stop),
+        )
 
 
 app = FastAPI(title="VidHarbor", version=VERSION, lifespan=lifespan)
 
-for r in (tasks.router, videos.router, localizations.router, localizations.global_router,
+app.add_route("/mcp", AgentEndpoint())
+for r in (agent.router, tasks.router, videos.router, localizations.router, localizations.global_router,
           uploads.router, charts.router, stats.router, events.router, settings_api.router, auth.router, schedules.router):
     app.include_router(r, dependencies=[Depends(access.require_token)])
 # 换取会话的接口本身不能要求已登录

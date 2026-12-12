@@ -11,6 +11,7 @@ import { isZh, t } from '../i18n.js'
 import { useEvents } from '../stores.js'
 import PlatformTag from '../components/PlatformTag.vue'
 import UploadCreateDialog from '../components/UploadCreateDialog.vue'
+import AgentReviews from '../components/AgentReviews.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -26,6 +27,7 @@ const createLocId = ref(null)
 
 const actionBusy = ref(false)
 const platformsMeta = ref([])
+const agentEnabled = ref(false)
 const editingMeta = ref(false)
 const editForm = reactive({
   expected_updated_at: '',
@@ -45,6 +47,7 @@ onMounted(async () => {
   try {
     const res = await api.uploadPlatforms()
     platformsMeta.value = res.platforms
+    agentEnabled.value = res.agent_enabled
   } catch (e) { message.error(e.message) }
 })
 
@@ -311,11 +314,14 @@ async function saveEditMeta() {
         <h1 class="text-xl font-semibold text-zinc-100">{{ t('uploads.title') }}</h1>
         <p class="mt-0.5 text-xs text-zinc-400">{{ t('uploads.subtitle') }}</p>
       </div>
-      <button type="button" @click="openCreateDialog"
-        class="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-indigo-500 px-4 text-xs font-medium text-white shadow-lg shadow-indigo-500/20 hover:bg-indigo-400">
-        <span>+</span>
-        <span>{{ t('uploads.newUpload') }}</span>
-      </button>
+      <div class="flex flex-wrap gap-2">
+        <AgentReviews v-if="agentEnabled" />
+        <button type="button" @click="openCreateDialog"
+          class="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-indigo-500 px-4 text-xs font-medium text-white shadow-lg shadow-indigo-500/20 hover:bg-indigo-400">
+          <span>+</span>
+          <span>{{ t('uploads.newUpload') }}</span>
+        </button>
+      </div>
     </header>
 
     <!-- Master-Detail Split -->

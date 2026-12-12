@@ -12,6 +12,7 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
+from ..agent.policy import Blocked, check_release
 from ..auth.browser_login import has_profile
 from ..auth.cookies import account_revision
 from ..config import Settings, get_settings
@@ -390,10 +391,13 @@ class UploadWorker:
                 row = current(sess)
                 activity = snap["activity"]
                 activity["account_revision"] = (row.activity or {}).get("account_revision")
+                if workflow_id := (row.activity or {}).get("agent_workflow_id"):
+                    activity["agent_workflow_id"] = workflow_id
                 if activity["submission_state"] == "uncertain" and submission_state(row) == "not_submitted":
                     if cancel.is_set():
                         raise UploadCancelled()
                     validate_task(get_settings(), row)
+                    check_release(sess, row)
                     if activity["account_revision"] != account_revision(settings, row.platform):
                         raise UploadError("cookies_expired", "平台账号已更改，已中止提交")
                 if receipt := activity.get("receipt"):
@@ -528,6 +532,9 @@ class UploadWorker:
                 cancel=cancel,
                 reporter=reporter,
             )
+            if (task.activity or {}).get("agent_workflow_id"):
+                with lifecycle_lock, sm() as session:
+                    check_release(session, current(session))
             result = uploader.upload(ctx)
             if (task_visibility == "scheduled" and task_platform in {"youtube", "douyin"}
                     and not result.extra.get("schedule_verified")):
@@ -537,6 +544,8 @@ class UploadWorker:
             self._finish(task_id, execution_id, "completed", "", reporter)
         except UploadCancelled:
             self._finish(task_id, execution_id, "canceled", "", reporter)
+        except Blocked as exc:
+            self._finish(task_id, execution_id, "failed", str(exc), reporter, "metadata_error")
         except UploadError as exc:
             self._finish(task_id, execution_id, "failed", exc.message, reporter, exc.code)
         except Exception as exc:

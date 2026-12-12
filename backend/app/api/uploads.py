@@ -31,6 +31,7 @@ from ..uploader.worker import (
     ACTIVE, can_edit, can_retry_subtitle, cleanup_task_artifacts, publish_upload, subtitle_busy,
     task_screenshots_dir, upload_snapshot, validate_task,
 )
+from .access import agent_token
 
 router = APIRouter(prefix="/api/uploads")
 
@@ -129,6 +130,7 @@ class RetryUploadReq(BaseModel):
 def list_upload_platforms():
     settings = get_settings()
     return {
+        "agent_enabled": bool(agent_token()),
         "platforms": [capabilities_dict(settings, p) for p in PLATFORMS],
         "readiness": {p: check_platform_readiness(settings, p, live=False) for p in PLATFORMS},
     }
@@ -314,8 +316,8 @@ def list_uploads(
         }
 
 
-@router.post("", status_code=202)
-def create_uploads(req: CreateUploadReq, request: Request):
+def prepare_uploads(session, req: CreateUploadReq) -> tuple[Video, list[UploadTask]]:
+    """Validate all platforms and stage tasks in the caller's transaction."""
     settings = get_settings()
     targets: list[str] = []
     if req.platforms:
@@ -333,105 +335,112 @@ def create_uploads(req: CreateUploadReq, request: Request):
         except UploadError as exc:
             raise HTTPException(422, exc.message) from exc
 
-    with lifecycle_lock, get_sessionmaker()() as session:
-        video = session.scalar(
-            select(Video)
-            .options(selectinload(Video.tags), selectinload(Video.subtitles))
-            .where(Video.id == req.video_id)
-        )
-        if video is None:
-            raise HTTPException(404, "视频不存在")
-        if (req.expected_video_created_at is not None
-                and req.expected_video_created_at != iso_utc(video.created_at, timespec="microseconds")):
-            raise HTTPException(409, "源视频已变化，请刷新并重新选择素材")
+    video = session.scalar(
+        select(Video)
+        .options(selectinload(Video.tags), selectinload(Video.subtitles))
+        .where(Video.id == req.video_id)
+    )
+    if video is None:
+        raise HTTPException(404, "视频不存在")
+    if (req.expected_video_created_at is not None
+            and req.expected_video_created_at != iso_utc(video.created_at, timespec="microseconds")):
+        raise HTTPException(409, "源视频已变化，请刷新并重新选择素材")
 
-        loc_task = session.get(LocalizationTask, req.localization_task_id) if req.localization_task_id else None
-        lang = language_tag(req.language or (loc_task.language if loc_task else "zh") or "zh")
+    loc_task = session.get(LocalizationTask, req.localization_task_id) if req.localization_task_id else None
+    lang = language_tag(req.language or (loc_task.language if loc_task else "zh") or "zh")
 
-        created_tasks: list[UploadTask] = []
-        overrides = req.platform_overrides or {}
+    created_tasks: list[UploadTask] = []
+    overrides = req.platform_overrides or {}
 
-        for plat in targets:
-            cap = get_capabilities(plat)
-            ov = overrides[plat].model_dump(exclude_unset=True) if plat in overrides else {}
-            revision = _check_account(settings, plat, ov.get("account_revision", req.account_revision))
-            sub_mode = ov.get("subtitle_mode") or req.subtitle_mode or cap.default_subtitle_mode
-            if sub_mode not in cap.subtitle_modes:
-                raise HTTPException(422, f"{plat} 不支持字幕模式 {sub_mode}")
+    for plat in targets:
+        cap = get_capabilities(plat)
+        ov = overrides[plat].model_dump(exclude_unset=True) if plat in overrides else {}
+        revision = _check_account(settings, plat, ov.get("account_revision", req.account_revision))
+        sub_mode = ov.get("subtitle_mode") or req.subtitle_mode or cap.default_subtitle_mode
+        if sub_mode not in cap.subtitle_modes:
+            raise HTTPException(422, f"{plat} 不支持字幕模式 {sub_mode}")
 
-            sub_source = ov.get("subtitle_source") or req.subtitle_source
-            if sub_mode == "none":
-                sub_source = "none"
+        sub_source = ov.get("subtitle_source") or req.subtitle_source
+        if sub_mode == "none":
+            sub_source = "none"
 
-            visibility = ov.get("visibility") or req.visibility or default_visibility_for(plat, settings)
-            try:
-                scheduled_at = validate_publication(settings, plat, visibility, ov.get("scheduled_at", req.scheduled_at))
-            except UploadError as exc:
-                raise HTTPException(422, exc.message) from exc
+        visibility = ov.get("visibility") or req.visibility or default_visibility_for(plat, settings)
+        try:
+            scheduled_at = validate_publication(settings, plat, visibility, ov.get("scheduled_at", req.scheduled_at))
+        except UploadError as exc:
+            raise HTTPException(422, exc.message) from exc
 
-            try:
-                resolve_upload_assets(
-                    settings,
-                    session,
-                    video,
-                    localization_task_id=req.localization_task_id,
-                    subtitle_id=req.subtitle_id,
-                    video_source=req.video_source,
-                    subtitle_source=sub_source,
-                    subtitle_mode=sub_mode,
-                    language=lang,
-                )
-            except UploadError as exc:
-                raise HTTPException(422, exc.message) from exc
-
-            raw_meta = dict(ov.get("metadata") or req.metadata or {})
-            if req.llm_provider:
-                raw_meta.setdefault("llm_provider", req.llm_provider)
-            if req.custom_prompt:
-                raw_meta.setdefault("custom_prompt", req.custom_prompt)
-
-            if not req.auto_generate_metadata:
-                if not str(raw_meta.get("title") or "").strip():
-                    raw_meta["title"] = video.title or "Untitled Video"
-                meta_clean = sanitize_metadata(
-                    raw_meta,
-                    platform=plat,
-                    settings=settings,
-                    video=video,
-                    custom_prompt=str(raw_meta.get("custom_prompt") or ""),
-                )
-            else:
-                meta_clean = {
-                    "custom_prompt": str(raw_meta.get("custom_prompt") or req.custom_prompt or "").strip()[:1000],
-                    "llm_provider": str(raw_meta.get("llm_provider") or req.llm_provider or ""),
-                }
-                if raw_meta.get("copyright") in (1, 2):
-                    meta_clean["copyright"] = int(raw_meta["copyright"])
-
-            uploader = get_uploader(plat)
-            task = UploadTask(
-                execution_id=uuid4().hex,
-                activity={"account_revision": revision},
-                video_id=video.id,
+        try:
+            resolve_upload_assets(
+                settings,
+                session,
+                video,
                 localization_task_id=req.localization_task_id,
                 subtitle_id=req.subtitle_id,
-                platform=plat,
-                language=lang,
                 video_source=req.video_source,
-                subtitle_mode=sub_mode,
                 subtitle_source=sub_source,
-                visibility=visibility,
-                scheduled_at=scheduled_at,
-                auto_generate_metadata=req.auto_generate_metadata,
-                metadata_json=meta_clean,
-                engine=uploader.engine,
-                status="pending",
-                stage="pending",
-                progress=0.0,
+                subtitle_mode=sub_mode,
+                language=lang,
             )
-            session.add(task)
-            created_tasks.append(task)
+        except UploadError as exc:
+            raise HTTPException(422, exc.message) from exc
 
+        raw_meta = dict(ov.get("metadata") or req.metadata or {})
+        if req.llm_provider:
+            raw_meta.setdefault("llm_provider", req.llm_provider)
+        if req.custom_prompt:
+            raw_meta.setdefault("custom_prompt", req.custom_prompt)
+
+        if not req.auto_generate_metadata:
+            if not str(raw_meta.get("title") or "").strip():
+                raw_meta["title"] = video.title or "Untitled Video"
+            meta_clean = sanitize_metadata(
+                raw_meta,
+                platform=plat,
+                settings=settings,
+                video=video,
+                custom_prompt=str(raw_meta.get("custom_prompt") or ""),
+            )
+        else:
+            meta_clean = {
+                "custom_prompt": str(raw_meta.get("custom_prompt") or req.custom_prompt or "").strip()[:1000],
+                "llm_provider": str(raw_meta.get("llm_provider") or req.llm_provider or ""),
+            }
+            if raw_meta.get("copyright") in (1, 2):
+                meta_clean["copyright"] = int(raw_meta["copyright"])
+
+        uploader = get_uploader(plat)
+        task = UploadTask(
+            execution_id=uuid4().hex,
+            activity={"account_revision": revision},
+            video_id=video.id,
+            localization_task_id=req.localization_task_id,
+            subtitle_id=req.subtitle_id,
+            platform=plat,
+            language=lang,
+            video_source=req.video_source,
+            subtitle_mode=sub_mode,
+            subtitle_source=sub_source,
+            visibility=visibility,
+            scheduled_at=scheduled_at,
+            auto_generate_metadata=req.auto_generate_metadata,
+            metadata_json=meta_clean,
+            engine=uploader.engine,
+            status="pending",
+            stage="pending",
+            progress=0.0,
+        )
+        session.add(task)
+        created_tasks.append(task)
+
+    return video, created_tasks
+
+
+@router.post("", status_code=202)
+def create_uploads(req: CreateUploadReq, request: Request):
+    settings = get_settings()
+    with lifecycle_lock, get_sessionmaker()() as session:
+        video, created_tasks = prepare_uploads(session, req)
         session.commit()
         snaps = [upload_snapshot(settings, t, video) for t in created_tasks]
         for t in created_tasks:

@@ -1,0 +1,28 @@
+{
+  "daily_workflows": 5,
+  "daily_uploads": 5,
+  "daily_media_seconds": 1800,
+  "fen_per_minute": 100,
+  "daily_cost_fen": 3000,
+  "share_library": false,
+  "grants": {
+    "youtube:fixture0001": {
+      "expires_at": "2000-01-01T00:00:00Z",
+      "languages": ["zh"],
+      "modes": ["subtitle", "dub"],
+      "platforms": ["bilibili", "douyin"],
+      "share_transcript": false,
+      "auto_publish": {}
+    }
+  },
+  "creator_grants": {
+    "bilibili:123456": {
+      "expires_at": "2000-01-01T00:00:00Z",
+      "languages": ["en"],
+      "modes": ["dub"],
+      "platforms": ["youtube"],
+      "share_transcript": false,
+      "auto_publish": {}
+    }
+  }
+}

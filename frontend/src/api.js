@@ -121,6 +121,10 @@ export const api = {
 
   // platform uploads
   uploadPlatforms: () => api.get('/api/uploads/platforms'),
+  pendingAgentReviews: () => api.get('/api/agent/workflows?status=pending_review&limit=100'),
+  agentReview: (id) => api.get(`/api/agent/workflows/${id}`),
+  approveAgentReview: (row) => api.post(`/api/agent/workflows/${row.id}/approve`, { expected_updated_at: row.updated_at }),
+  cancelAgentReview: (id) => api.post(`/api/agent/workflows/${id}/cancel`),
   checkUploadPlatform: (platform) => api.post(`/api/uploads/platforms/${platform}/check`),
   uploadSources: (videoId) => api.get(`/api/uploads/sources/${videoId}`),
   generateUploadMetadata: (data) => api.post('/api/uploads/generate-metadata', data),

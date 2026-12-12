@@ -100,6 +100,10 @@ class Fixtures:
             return route.fulfill(json={"deleted": True, "readiness": ACCOUNT})
         if path.endswith("/thumbnail"):
             return route.fulfill(body='<svg xmlns="http://www.w3.org/2000/svg"/>', content_type="image/svg+xml")
+        if path == "/api/fixture/dub.mp4":
+            return route.fulfill(body=b"", content_type="video/mp4")
+        if path == "/api/fixture/subtitles.vtt":
+            return route.fulfill(body="WEBVTT\n\n", content_type="text/vtt")
         return route.fulfill(json=self.get(path, parse_qs(url.query)))
 
     @staticmethod
@@ -122,8 +126,28 @@ class Fixtures:
                 return {"total": 150, key: [row(i) for i in ids], "active_count": 100 if row == download else 0}
         if path == "/api/uploads/platforms":
             return {
+                "agent_enabled": True,
                 "platforms": [capability("bilibili"), capability("youtube")],
                 "readiness": {"youtube": ACCOUNT, "bilibili": ACCOUNT},
+            }
+        if path.startswith("/api/agent/workflows"):
+            rows = [
+                {"id": key, "topic": topic, "platforms": ["bilibili"], "target_language": "zh",
+                 "created_at": "2026-12-12T13:00:00Z", "updated_at": "revision", "status": "pending_review"}
+                for key, topic in [("ready", "海港乐队巡演"), ("changed", "城市漫步"), ("missing", "缺失素材")]
+            ]
+            if path == "/api/agent/workflows":
+                return {"items": rows}
+            row = next(r for r in rows if path.endswith("/" + r["id"]))
+            return {
+                **row, "accounts": {"bilibili": "test-account" if row["id"] == "ready" else "previous"},
+                "source": "youtube:fixture0001", "source_url": "https://example.invalid/video",
+                "review": None if row["id"] == "missing" else {
+                    "srt": "/api/fixture/subtitles.srt", "vtt": "/api/fixture/subtitles.vtt",
+                    "mp4": "/api/fixture/dub.mp4"},
+                "plan": {"targets": [{"platform": "bilibili", "visibility": "draft", "subtitle_mode": "native",
+                                     "title": "海港乐队的第一场码头演出", "description": "回顾 2019 年的现场演出。",
+                                     "tags": ["音乐", "演出回顾"]}]},
             }
         if path.startswith("/api/uploads/sources/"):
             return {
@@ -194,6 +218,34 @@ def check_layout(page: Page):
             }""")
             assert not overflow and page.evaluate("document.documentElement.scrollWidth") == width, (path, width, overflow)
         print(f"Layout checks passed at {width}px ({language}, {theme})", flush=True)
+
+
+def check_agent_reviews(page: Page, fixtures: Fixtures):
+    go(page, "/uploads")
+    page.get_by_role("button", name="Agent 待审稿").click()
+    modal = page.get_by_role("dialog", name="Agent 待审稿")
+    modal.get_by_text("城市漫步").click()
+    approve = modal.get_by_role("button", name="批准并上传")
+    expect(approve).to_be_disabled()
+    expect(modal.get_by_text(re.compile("账号已变化或未就绪"))).to_be_visible()
+    with page.expect_response(ORIGIN + "/api/agent/workflows/changed/cancel"):
+        modal.get_by_role("button", name="取消稿件").click()
+    modal.get_by_text("缺失素材", exact=True).click()
+    expect(modal.get_by_role("alert")).to_contain_text("成片或字幕不可用")
+    expect(approve).to_be_disabled()
+    with page.expect_response(ORIGIN + "/api/agent/workflows/missing/cancel"):
+        modal.get_by_role("button", name="取消稿件").click()
+    modal.get_by_text("海港乐队巡演", exact=True).click()
+    expect(approve).to_be_enabled()
+    expect(modal.locator("video")).to_have_attribute("src", "/api/fixture/dub.mp4")
+    expect(modal.get_by_text("海港乐队的第一场码头演出")).to_be_visible()
+    assert modal.evaluate("el => el.scrollWidth <= el.clientWidth")
+    with page.expect_response(ORIGIN + "/api/agent/workflows/ready/approve"):
+        approve.click()
+    assert fixtures.writes[-1][-1] == {"expected_updated_at": "revision"}
+    expect(modal.get_by_text("暂无待审核的本地稿件")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(modal).not_to_be_visible()
 
 
 def check_uploads(page: Page, fixtures: Fixtures):
@@ -364,6 +416,7 @@ def main():
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.on("console", lambda msg: errors.append(msg.text) if msg.type in {"error", "warning"}
                     and "404" not in msg.text else None)
+            check_agent_reviews(page, fixtures)
             check_uploads(page, fixtures)
             check_localization(page, fixtures)
             check_lists(page, fixtures)

@@ -165,9 +165,10 @@ def _default_interpret_provider(stages: dict[str, LocalizationProvider]) -> Loca
     return "volc" if all(provider == "volc" for provider in stages.values()) else "openai"
 
 
-def _resolve_and_create_batch(
+def prepare_localization(
     session, video_id: int, body: LocalizeRequest,
-) -> tuple[dict, list[dict]]:
+) -> tuple[Video, LocalizationBatch, list[LocalizationTask]]:
+    """Validate and stage jobs. Callers commit their own links before notifying workers."""
     languages = list(dict.fromkeys(language_tag(tag) for tag in body.target_languages))
     source = language_tag(body.source_language)
     if any(not _LANGUAGE.fullmatch(tag) for tag in languages) or (
@@ -206,10 +207,10 @@ def _resolve_and_create_batch(
     video = _video(session, video_id)
     _ensure_idle(session, video_id)
     _verify_options(video, options, languages)
-    return _enqueue_batch(session, video, options, languages)
+    return _prepare_batch(session, video, options, languages)
 
 
-def _enqueue_batch(session, video: Video, options: dict, languages: list[str]) -> tuple[dict, list[dict]]:
+def _prepare_batch(session, video: Video, options: dict, languages: list[str]):
     batch_id = uuid.uuid4().hex
     serialized = json.dumps(options)
     batch = LocalizationBatch(
@@ -225,10 +226,18 @@ def _enqueue_batch(session, video: Video, options: dict, languages: list[str]) -
     ]
     session.add(batch)
     session.add_all(tasks)
+    return video, batch, tasks
+
+
+def _enqueue_batch(session, video: Video, options: dict, languages: list[str]) -> tuple[dict, list[dict]]:
+    return _commit_batch(session, *_prepare_batch(session, video, options, languages))
+
+
+def _commit_batch(session, video: Video, batch: LocalizationBatch, tasks: list[LocalizationTask]):
     session.commit()
     for task in tasks:
         publish(task)
-    publish_batch(session, batch_id)
+    publish_batch(session, batch.id)
     return batch_snapshot(get_settings(), batch, tasks, video), [task_snapshot(task) for task in tasks]
 
 
@@ -308,7 +317,7 @@ def localization_source(video_id: int):
 @router.post("", status_code=202)
 def create_localization(video_id: int, body: LocalizeRequest, request: Request):
     with mutation_lock, get_sessionmaker()() as session:
-        batch_snap, snapshots = _resolve_and_create_batch(session, video_id, body)
+        batch_snap, snapshots = _commit_batch(session, *prepare_localization(session, video_id, body))
     bus.mark_stats_dirty()
     request.app.state.localization_worker.wake()
     return {"batch": batch_snap, "tasks": snapshots}
@@ -556,7 +565,7 @@ def list_localizations(
 @global_router.post("", status_code=202)
 def create_global_localization(body: GlobalLocalizeRequest, request: Request):
     with mutation_lock, get_sessionmaker()() as session:
-        batch_snap, snapshots = _resolve_and_create_batch(session, body.video_id, body)
+        batch_snap, snapshots = _commit_batch(session, *prepare_localization(session, body.video_id, body))
     bus.mark_stats_dirty()
     request.app.state.localization_worker.wake()
     return {"batch": batch_snap, "tasks": snapshots}

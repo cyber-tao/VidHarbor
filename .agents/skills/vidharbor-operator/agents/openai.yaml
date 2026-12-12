@@ -1,0 +1,4 @@
+interface:
+  display_name: "VidHarbor 视频运营"
+  short_description: "发现跨平台热点，筛选获授权的视频并跟踪翻译、配音与投稿审核"
+  default_prompt: "使用 $vidharbor-operator 从国内热点中寻找相关的海外经典视频，核对授权并推荐最值得制作的一条。"

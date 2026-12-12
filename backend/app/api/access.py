@@ -17,6 +17,16 @@ from pydantic import BaseModel
 
 _AUTH_TOKEN = os.environ.get("VIDHARBOR_TOKEN", "").strip()
 
+
+def agent_token() -> str:
+    """Never accept the console's credential at the agent endpoint or vice versa."""
+    token = os.environ.get("VIDHARBOR_MCP_TOKEN", "").strip()
+    if (not _AUTH_TOKEN or not token.isascii() or not token.isprintable() or " " in token
+            or len(token) < 32 or token == _AUTH_TOKEN):
+        return ""
+    return token
+
+
 SESSION_COOKIE = "vidharbor_session"
 _SESSION_MAX_AGE = 365 * 24 * 3600
 

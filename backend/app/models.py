@@ -181,6 +181,55 @@ class ChartCache(Base):
     fetched_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class AgentWorkflow(Base):
+    """Keep an audit trail even when a user removes an individual queue item."""
+
+    __tablename__ = "agent_workflows"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(80), unique=True)
+    source: Mapped[str] = mapped_column(String(96), index=True)
+    creator: Mapped[str] = mapped_column(String(64), default="")
+    plan: Mapped[dict] = mapped_column(JSON)
+    accounts: Mapped[dict] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(32), index=True)
+    reason: Mapped[str] = mapped_column(String(128), default="")
+    download_id: Mapped[int] = mapped_column()
+    download_created_at: Mapped[datetime] = mapped_column(DateTime)
+    video_id: Mapped[int | None] = mapped_column()
+    video_created_at: Mapped[datetime | None] = mapped_column(DateTime)
+    batch_id: Mapped[str | None] = mapped_column(String(32))
+    duration_seconds: Mapped[int] = mapped_column(default=0)
+    estimate_fen: Mapped[int | None] = mapped_column()
+    localized_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+    uploads: Mapped[list] = mapped_column(JSON, default=list)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class CreatorObservation(Base):
+    """Provider-supplied IDs for recently discovered videos. Never accept these from a tool caller."""
+
+    __tablename__ = "agent_creator_observations"
+
+    source: Mapped[str] = mapped_column(String(96), primary_key=True)
+    creator: Mapped[str] = mapped_column(String(64))
+    observed_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+
+
+class TrendSample(Base):
+    __tablename__ = "agent_trend_samples"
+    __table_args__ = (UniqueConstraint("chart", "item", "observed_at"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    chart: Mapped[str] = mapped_column(String(160))
+    item: Mapped[str] = mapped_column(String(160), index=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    rank: Mapped[int] = mapped_column()
+    metric: Mapped[int] = mapped_column()
+
+
 class AppSetting(Base):
     """Web 设置页覆盖值（id=1 单行，JSON：{section: {field: value}}）。"""
 

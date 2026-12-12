@@ -112,6 +112,7 @@ export default defineConfig({
             items: [
               { text: 'Cookies & Login Management', link: '/guide/cookies-and-auth' },
               { text: 'Charts, Schedules & Batch', link: '/guide/charts-and-schedules' },
+              { text: 'Codex & MCP workflows', link: '/guide/agent' },
             ],
           },
           {
@@ -170,6 +171,7 @@ export default defineConfig({
             items: [
               { text: '登录管理与 Cookies', link: '/zh/guide/cookies-and-auth' },
               { text: '热门榜单、定时与批量下载', link: '/zh/guide/charts-and-schedules' },
+              { text: 'Codex 热点运营与 MCP', link: '/zh/guide/agent' },
             ],
           },
           {

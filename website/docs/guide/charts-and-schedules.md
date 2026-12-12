@@ -19,7 +19,9 @@ Each platform exposes different ranking dimensions. The **Trending Charts** page
 
 Chart responses are cached in SQLite (`charts_cache`) for **30 minutes (`TTL_SECONDS = 1800`)** per `(platform, category, period)`. If an upstream request fails and a cached snapshot exists, VidHarbor serves the cached items with `degraded: true` and displays an amber warning banner in the UI instead of returning a `500` error.
 
-YouTube's day, week, and month options use rolling windows of 1, 7, and 31 days. When few results match or publication dates are unavailable, manual browsing may show additional results with a warning. Scheduled downloads only include items with a known publication age inside the selected window.
+YouTube's day, week, and month options use rolling windows of 1, 7, and 31 days. When few results match or publication dates are unavailable, manual browsing may show additional results with a warning. Scheduled downloads using these windows only include items with a known publication age inside the selected window.
+
+YouTube's `all_time` removes the date filter for archive searches. Bilibili accepts `custom:<keyword>` and uses `search/type` to get the first page ordered by plays. See [Codex & MCP workflows](./agent.md) for cross-market discovery.
 
 ## 2. Batch Download & Per-Task Options {#batch-download}
 

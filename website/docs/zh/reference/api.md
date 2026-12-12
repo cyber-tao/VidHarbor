@@ -128,3 +128,15 @@
 | `GET /api/uploads/{task_id}/screenshots/{filename}` | `execution_id` | 使用快照中带执行标识的地址读取 PNG。旧执行标识返回 `404`。 |
 
 入队前请核对[各平台选项](./configuration.md#upload-config)。YouTube 和抖音定时时间需精确到整分钟。`submission_state` 取 `not_submitted`、`uncertain` 或 `confirmed`。操作前检查 `can_cancel`、`can_edit` 和 `can_retry`。`needs_review` 为真时，请到创作者后台核对。提交结果不明时禁止直接重试。`schedule_verified` 表示排期是否核实。`subtitle_status` 独立报告 `none`、`pending`、`deferred`、`confirmed`、`failed` 或 `uncertain`。
+
+
+## 7. Agent 工作流审核 {#agent-workflows}
+
+仅在启用 [MCP 与运营策略](../guide/agent.md) 后可用。下列接口使用控制台令牌或会话。MCP 客户端单独向 `/mcp` 发送带专用 Bearer 令牌的 Streamable HTTP 请求，无法调用控制台的审批接口。
+
+| 方法与路径 | 参数 | 行为 |
+| --- | --- | --- |
+| `GET /api/agent/workflows` | 可选 `status`、`limit`（1–100，默认 30） | 最近创建的工作流摘要，`pending_review` 表示尚未上传的本地待审稿。 |
+| `GET /api/agent/workflows/{workflow_id}` | — | 查看计划、账号版本、下载、配音、预览路径和各平台回执。 |
+| `POST /api/agent/workflows/{workflow_id}/approve` | `{"expected_updated_at":"<详情中的 updated_at 原值>"}` | 放行后创建真实上传任务，返回 202。账号、状态或版本变化时返回 409。 |
+| `POST /api/agent/workflows/{workflow_id}/cancel` | — | 在放行前停止流程，保留已有素材和产物。放行后需在上传中心单独处理。 |

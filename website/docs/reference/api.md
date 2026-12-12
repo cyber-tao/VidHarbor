@@ -128,3 +128,15 @@ Upload snapshots include `account_revision`, `execution_id`, and microsecond tim
 | `GET /api/uploads/{task_id}/screenshots/{filename}` | `execution_id` | Use the snapshot URL including its attempt identifier. An old attempt returns `404`. |
 
 Check [platform options](./configuration.md#upload-config) before queueing. For YouTube and Douyin, scheduled times must be whole minutes. `submission_state` is `not_submitted`, `uncertain`, or `confirmed`. Use `can_cancel`, `can_edit`, and `can_retry` before each action. If `needs_review` is true, check the creator dashboard. Uncertain submissions cannot be retried automatically. `schedule_verified` tracks schedule confirmation. `subtitle_status` independently reports `none`, `pending`, `deferred`, `confirmed`, `failed`, or `uncertain`.
+
+
+## 7. Agent workflow review {#agent-workflows}
+
+Available when [MCP is enabled](../guide/agent.md). These routes use console authentication. The Streamable HTTP endpoint at `/mcp` uses its own Bearer token. That token cannot approve a review.
+
+| Method and path | Input | Behavior |
+| --- | --- | --- |
+| `GET /api/agent/workflows` | Optional `status`, `limit` (1–100, default 30) | Recent workflows, newest first. Filter by `pending_review` for local drafts. |
+| `GET /api/agent/workflows/{workflow_id}` | — | Plan, account revisions, queue status, review links and receipts. |
+| `POST /api/agent/workflows/{workflow_id}/approve` | `{"expected_updated_at":"<exact updated_at from detail>"}` | Queue actual uploads and return 202. Changed account, state or version returns 409. |
+| `POST /api/agent/workflows/{workflow_id}/cancel` | — | Stop before release and keep existing assets. Manage released jobs separately in Uploads. |

@@ -8,6 +8,8 @@ VidHarbor is a self-hosted video library for **YouTube, Bilibili, TikTok, and Do
 
 ## Features
 
+- **[Codex video operations](website/docs/guide/agent.md)**. Use the bundled `vidharbor-operator` Skill and opt-in MCP server to find archive clips related to current trends, check rights, produce localized drafts, and review them before upload. Automatic release requires an explicit source, account, and visibility grant.
+
 - **Download and automate:** Paste links or app share text, batch-download from trending charts, and schedule recurring downloads. VidHarbor checks recognized video IDs against the library before downloading.
 - **Organize and play:** Save videos as H.265 or H.264 MP4, remuxing when possible and using hardware encoding when available. Search the library, filter by tags, and switch subtitle tracks in the player.
 - **[Translate and dub](#subtitle-translation-and-dubbing):** Create subtitles and dubs in multiple languages, review translated wording, and adjust individual voices in supported dubs.

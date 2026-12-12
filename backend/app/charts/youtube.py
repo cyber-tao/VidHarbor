@@ -46,6 +46,7 @@ PERIODS = [
     {"id": "day", "name": "今日"},
     {"id": "week", "name": "本周"},
     {"id": "month", "name": "本月", "default": True},
+    {"id": "all_time", "name": "不限时间"},
 ]
 # 周期 → publishedTimeText 折算天数上限
 PERIOD_MAX_DAYS = {"day": 1, "week": 7, "month": 31}
@@ -217,7 +218,7 @@ def _item_from_api_video(rank: int, v: dict) -> TrendingItem:
         views=int(stat.get("viewCount") or 0),
         likes=int(stat.get("likeCount") or 0),
         published=fmt_published(ts),
-        extra={"rank": rank, "source": "api", "published_ts": ts},
+        extra={"rank": rank, "source": "api", "published_ts": ts, "channel_id": sn.get("channelId", "")},
     )
 
 
@@ -276,7 +277,7 @@ class YoutubeProvider(ChartProvider):
             except ChartError:
                 raise
             except Exception as e:  # noqa: BLE001
-                log.warning("官方 API 失败，回退 InnerTube: %s", e)
+                log.warning("官方 API 失败，回退 InnerTube: %s", type(e).__name__)
 
         # 2) InnerTube
         try:
@@ -321,16 +322,25 @@ class YoutubeProvider(ChartProvider):
             items = [_item_from_api_video(rank, v)
                      for rank, v in enumerate(data.get("items") or [], start=1)]
             return _filter_by_ts(items, period)
-        # 其余分类/自定义关键词：search.list 按热度排序 + 周期publishedAfter
-        days = PERIOD_MAX_DAYS.get(period) or 31
-        published_after = (datetime.now(dt_timezone.utc) - timedelta(days=days)
-                           ).strftime("%Y-%m-%dT%H:%M:%SZ")
-        search = self._data_api_get("search", {
-            "part": "id", "q": query, "type": "video",
+        return self.search_official(query, period)
+
+    def search_official(self, query: str, period: str, *, channel_id: str = "", year: int | None = None):
+        """Do not silently drop a requested channel or year on fallback."""
+        params = {
+            "part": "snippet", "q": query, "type": "video",
             "order": "viewCount", "maxResults": "25",
-            "publishedAfter": published_after,
             "regionCode": self.settings.youtube.region_code or "US",
-        })
+        }
+        if channel_id:
+            params["channelId"] = channel_id
+        if year:
+            params["publishedAfter"] = f"{year}-01-01T00:00:00Z"
+            params["publishedBefore"] = f"{year + 1}-01-01T00:00:00Z"
+        elif period != "all_time":
+            days = PERIOD_MAX_DAYS.get(period, 31)
+            params["publishedAfter"] = (datetime.now(dt_timezone.utc) - timedelta(days=days)
+                                        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        search = self._data_api_get("search", params)
         ids = [str((it.get("id") or {}).get("videoId") or "")
                for it in search.get("items") or []]
         ids = [i for i in ids if i][:50]

@@ -29,6 +29,9 @@ services:
       # (X-Vidharbor-Token header, or the browser session cookie obtained by
       # opening http://<host>:<port>/#token=<token> once).
       VIDHARBOR_TOKEN: ${TOKEN:-}
+      # Optional agent endpoint. Requires TOKEN and a separate strong bearer token.
+      VIDHARBOR_MCP_TOKEN: ${MCP_TOKEN:-}
+      VIDHARBOR_MCP_HOSTS: ${MCP_HOSTS:-}
       # Evil0ctal fallback engine. Standalone default points at a service on the
       # host (Docker Desktop resolves host.docker.internal; Linux needs the
       # extra_hosts entry below). docker-compose.evil0ctal.yml overrides the
