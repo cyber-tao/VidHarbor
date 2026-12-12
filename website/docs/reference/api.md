@@ -1,6 +1,6 @@
 # REST & SSE API Reference
 
-FastAPI serves these endpoints from `backend/app/main.py` (version `0.5.0`). Task timestamps use ISO 8601 with an explicit offset, such as `2026-10-24T02:00:00.000+00:00`.
+FastAPI serves these endpoints from `backend/app/main.py` (version `0.6.0`). Task timestamps use ISO 8601 with an explicit offset, such as `2026-10-24T02:00:00.000+00:00`.
 
 ## 1. Authentication & Session (`backend/app/api/access.py`) {#auth-session}
 
@@ -11,7 +11,7 @@ When `VIDHARBOR_TOKEN` (`TOKEN` in `.env`) is set, every `/api/*` endpoint excep
 
 | Method & Path | Auth Required | Description |
 | --- | --- | --- |
-| `GET /api/health` | No | Returns `{"ok": true, "version": "0.5.0"}` |
+| `GET /api/health` | No | Returns `{"ok": true, "version": "0.6.0"}` |
 | `GET /api/auth/session` | No | Returns `{"required": bool, "authenticated": bool}` |
 | `POST /api/auth/session` | No | Submit `{"token":"..."}` to get the `vidharbor_session` cookie with `HttpOnly`, `SameSite=Strict`, a 365-day maximum age, and `Secure` over HTTPS. Changing the server token invalidates old cookies. |
 

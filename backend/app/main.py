@@ -22,7 +22,7 @@ from .uploader.worker import UploadWorker
 setup_logging()
 log = logging.getLogger("vidharbor.main")
 settings = get_settings()
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 
 def _startup_checks() -> None:

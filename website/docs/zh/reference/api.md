@@ -1,6 +1,6 @@
 # REST 与 SSE 接口参考
 
-接口由 `backend/app/main.py` 的 FastAPI 应用提供（版本 `0.5.0`）。任务时间戳使用带时区偏移量的 ISO 8601 格式，如 `2026-10-24T02:00:00.000+00:00`。
+接口由 `backend/app/main.py` 的 FastAPI 应用提供（版本 `0.6.0`）。任务时间戳使用带时区偏移量的 ISO 8601 格式，如 `2026-10-24T02:00:00.000+00:00`。
 
 ## 1. 访问令牌与会话鉴权 (`backend/app/api/access.py`) {#auth-session}
 
@@ -11,7 +11,7 @@
 
 | 方法与路径 | 是否需鉴权 | 说明 |
 | --- | --- | --- |
-| `GET /api/health` | 否 | 健康检查，返回 `{"ok": true, "version": "0.5.0"}` |
+| `GET /api/health` | 否 | 健康检查，返回 `{"ok": true, "version": "0.6.0"}` |
 | `GET /api/auth/session` | 否 | 返回 `{"required": bool, "authenticated": bool}` |
 | `POST /api/auth/session` | 否 | 请求体 `{"token":"..."}`。下发 `vidharbor_session` Cookie，设有 `HttpOnly`、`SameSite=Strict`，最长保存 365 天，HTTPS 下附加 `Secure`。服务端更换令牌后原会话失效。 |
 
