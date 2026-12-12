@@ -181,6 +181,7 @@ class TikTokUploader(PlatformUploader):
             if private_control is not None:
                 _assert_private_visibility(private_control, page, ctx)
             capture_step(page, ctx, "submit", f"准备提交 TikTok ({ctx.visibility})")
+            ctx.begin_submission()
             btn.click()
             reporter.finish_stage("submit", overall=0.90)
 

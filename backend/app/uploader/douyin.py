@@ -8,6 +8,7 @@ from typing import Any
 from .base import PlatformCapabilities, PlatformUploader, UploadCancelled, UploadContext, UploadError, UploadResult
 from .browser import BrowserSession, assert_no_auth_or_captcha, capture_step, check_cancel_and_sleep, wait_first_visible
 from .catalogs import get_capabilities
+from .scheduling import set_native_schedule, validate_publication, verify_schedule_receipt
 from .metadata import merge_description_and_hashtags
 
 _DOUYIN_UPLOAD_URL = "https://creator.douyin.com/creator-micro/content/upload"
@@ -137,6 +138,7 @@ class DouyinUploader(PlatformUploader):
         return get_capabilities("douyin")
 
     def upload(self, ctx: UploadContext) -> UploadResult:
+        validate_publication(ctx.settings, self.platform, ctx.visibility, ctx.scheduled_at)
         reporter = ctx.reporter
         meta = ctx.metadata
         video_path = ctx.media.video_path
@@ -165,7 +167,7 @@ class DouyinUploader(PlatformUploader):
             )
             _dismiss_guides(page)
             capture_step(page, ctx, "validate", "进入抖音创作者上传页")
-            if ctx.visibility in {"draft", "private"} and _DRAFT_RESUME_PROMPT in _safe_body_text(page):
+            if ctx.visibility in {"draft", "private", "scheduled"} and _DRAFT_RESUME_PROMPT in _safe_body_text(page):
                 raise UploadError("platform_rejected", "抖音已有未发布的暂存作品，未上传以免覆盖现有草稿")
             reporter.finish_stage("validate", overall=0.14)
 
@@ -306,7 +308,10 @@ class DouyinUploader(PlatformUploader):
             reporter.begin_stage("submit", overall=0.84)
             _dismiss_guides(page)
             priv = None
-            if ctx.visibility == "private":
+            schedule = None
+            if ctx.visibility == "scheduled":
+                schedule = set_native_schedule(page, ctx, self.platform)
+            elif ctx.visibility == "private":
                 priv = wait_first_visible(page, ("label:has-text('仅自己可见')", "span:text-is('仅自己可见')"), timeout_ms=5000, cancel=ctx.cancel)
                 if priv is not None:
                     priv.click()
@@ -320,7 +325,10 @@ class DouyinUploader(PlatformUploader):
                         pass
                     pub.click()
 
-            if ctx.visibility == "draft":
+            if schedule:
+                btn_selectors = ("button:text-is('定时发布')", "button:text-is('确认定时发布')")
+                expected_texts = {"定时发布", "确认定时发布"}
+            elif ctx.visibility == "draft":
                 btn_selectors = ("button:text-is('暂存离开')", "button:text-is('存草稿')")
                 expected_texts = {"暂存离开", "存草稿"}
             else:
@@ -370,6 +378,9 @@ class DouyinUploader(PlatformUploader):
             if ctx.visibility == "private":
                 _assert_private_visibility(priv, page, ctx)
             capture_step(page, ctx, "submit", f"准备提交抖音作品 ({ctx.visibility})")
+            if schedule:
+                schedule.verify(page, ctx)
+            ctx.begin_submission()
             btn.click()
             reporter.finish_stage("submit", overall=0.90)
 
@@ -437,22 +448,29 @@ class DouyinUploader(PlatformUploader):
                                       detail={"remote_status": "draft", "draft_resume_available": draft_resume_available})
                 return UploadResult(remote_id="", remote_url=_DOUYIN_UPLOAD_URL, remote_status="draft")
 
-            manage_text = _safe_body_text(page)
-            title_snippet = title_text.replace(" ", "")[:8]
-            verified_in_manage = bool(
-                (title_snippet and title_snippet in manage_text.replace(" ", ""))
-                or ("审核中" in manage_text)
-            )
+            if schedule:
+                remote_id = verify_schedule_receipt(page, ctx, schedule, title=title_text)
+                capture_step(page, ctx, "verify", "抖音定时发布已确认")
+                reporter.finish_stage("verify", overall=1.0, detail={"remote_id": remote_id, "schedule_verified": True})
+                return UploadResult(remote_id=remote_id, remote_url=_DOUYIN_MANAGE_URL, remote_status="scheduled",
+                                    extra={"schedule_verified": True})
+
+            matches = page.locator("article, [data-e2e='video-card']").get_by_text(
+                title_text, exact=True,
+            ).filter(visible=True)
+            if matches.count() != 1:
+                capture_step(page, ctx, "verify", "未找到唯一匹配的抖音作品")
+                raise UploadError("platform_rejected", "无法核对抖音作品，请在创作后台核对稿件和可见性")
             capture_step(page, ctx, "verify", "抖音作品发布已确认")
             remote_url = getattr(page, "url", "") or _DOUYIN_MANAGE_URL
             reporter.finish_stage(
                 "verify",
                 overall=1.0,
-                detail={"remote_url": remote_url, "verified_in_manage": verified_in_manage},
+                detail={"remote_url": remote_url, "verified_in_manage": True},
             )
             return UploadResult(
                 remote_id="",
                 remote_url=remote_url,
                 remote_status=ctx.visibility,
-                extra={"verified_in_manage": verified_in_manage},
+                extra={"verified_in_manage": True},
             )

@@ -34,7 +34,7 @@ PLATFORM_CAPABILITIES: dict[str, PlatformCapabilities] = {
     "youtube": PlatformCapabilities(
         platform="youtube",
         engine="playwright",
-        visibilities=("private", "unlisted", "public", "scheduled"),
+        visibilities=("private", "unlisted", "public"),
         default_visibility="private",
         subtitle_modes=("native", "burn_in", "none"),
         default_subtitle_mode="native",
@@ -53,7 +53,7 @@ PLATFORM_CAPABILITIES: dict[str, PlatformCapabilities] = {
     "douyin": PlatformCapabilities(
         platform="douyin",
         engine="playwright",
-        visibilities=("private", "public", "draft", "scheduled"),
+        visibilities=("private", "public", "draft"),
         default_visibility="private",
         subtitle_modes=("burn_in", "none"),
         default_subtitle_mode="burn_in",
@@ -183,6 +183,14 @@ def default_visibility_for(platform: str, settings: Settings) -> str:
     return cap.default_visibility
 
 
+def available_visibilities(platform: str, settings: Settings) -> tuple[str, ...]:
+    modes = get_capabilities(platform).visibilities
+    if ((platform == "youtube" and settings.upload.enable_youtube_scheduling)
+            or (platform == "douyin" and settings.upload.enable_douyin_scheduling)):
+        return (*modes, "scheduled")
+    return modes
+
+
 def _bilibili_cache_path(settings: Settings) -> Path:
     return settings.uploads_dir / "bilibili_categories.json"
 
@@ -251,9 +259,10 @@ def capabilities_dict(settings: Settings, platform: str) -> dict[str, Any]:
     return {
         "platform": cap.platform,
         "engine": cap.engine,
-        "visibilities": list(cap.visibilities),
+        "visibilities": list(available_visibilities(platform, settings)),
         "guarded_visibilities": list(_GUARDED_VISIBILITIES[platform]),
         "default_visibility": default_visibility_for(platform, settings),
+        "default_copyright": settings.upload.bilibili_default_copyright if cap.supports_copyright else None,
         "subtitle_modes": list(cap.subtitle_modes),
         "default_subtitle_mode": cap.default_subtitle_mode,
         "title_max_len": cap.title_max_len,

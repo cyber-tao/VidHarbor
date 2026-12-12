@@ -109,6 +109,16 @@ class TestNetscapeFullAndPlaywrightCookies:
 
 
 class TestReadinessChecks:
+    def test_unconfirmed_live_probe_is_not_ready(self, settings, monkeypatch):
+        cookies_mod.save_text(settings, "youtube", ".youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tlogin\n")
+        monkeypatch.setattr(readiness, "_detect_playwright_browser", lambda *args: (True, True, "browser"))
+        monkeypatch.setattr(readiness.accounts, "probe_account",
+                            lambda *args, **kwargs: readiness.accounts.AccountProbe(None, "", "unknown"))
+        assert readiness.check_platform_readiness(settings, "youtube")["account_source"] == "platform"
+        result = readiness.check_platform_readiness(settings, "youtube", live=True)
+        assert result["live_ok"] is None
+        assert result["ready"] is False
+
     def test_readiness_detects_missing_and_valid_cookies_without_leaking_values(self, settings, monkeypatch):
         r0 = readiness.check_platform_readiness(settings, "bilibili", live=False)
         assert r0["ready"] is False

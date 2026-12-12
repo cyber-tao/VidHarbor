@@ -172,6 +172,8 @@ class LocalizationCfg(BaseModel):
 class UploadCfg(BaseModel):
     model_config = {"str_strip_whitespace": True}
 
+    enable_youtube_scheduling: bool = False
+    enable_douyin_scheduling: bool = False
     concurrency: int = Field(default=1, ge=1, le=4)
     per_platform_concurrency: int = Field(default=1, ge=1, le=2)
     browser_headless: bool = True

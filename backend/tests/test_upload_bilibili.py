@@ -152,6 +152,9 @@ class TestBilibiliUploader:
         assert captured["draft"]["videos"][0]["cid"] == 1
         snap = ctx.reporter.snapshot()
         assert any("草稿箱" in w for w in snap["activity"]["warnings"])
+        assert snap["activity"]["receipt"]["remote_id"] == "888"
+        assert snap["activity"]["subtitle_status"] == "deferred"
+        assert snap["activity"]["steps"]["upload_subtitle"]["status"] == "deferred"
 
     def test_draft_upload_non_json_404_reports_http_status(self, tmp_path, bili_settings, monkeypatch):
         ctx = _make_ctx(tmp_path, bili_settings, visibility="draft", subtitle_mode="none")

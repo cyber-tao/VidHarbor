@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Literal
 
 import segno
@@ -22,6 +23,19 @@ SUPPORTED_BROWSERS = ("chrome", "edge", "firefox", "brave", "chromium", "opera",
 def _check_platform(platform: str) -> None:
     if platform not in PLATFORMS:
         raise HTTPException(status_code=404, detail=f"不支持的平台: {platform}")
+
+
+@contextmanager
+def _change_account(platform: str, *, replace_cookie: bool = False):
+    try:
+        with browser_login.reserve_account_change(platform):
+            if replace_cookie and browser_login.has_profile(get_settings(), platform):
+                raise HTTPException(409, "已有浏览器登录档案，请先移除旧档案，再导入或上传 Cookie")
+            yield
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(500, "无法更新账号文件，请检查占用和权限") from exc
 
 
 @router.get("/api/auth/cookies")
@@ -49,7 +63,10 @@ def browser_login_start(platform: str):
     _check_platform(platform)
     settings = get_settings()
     try:
-        return browser_login.start_login(settings, platform)
+        if browser_login.is_login_active(platform):
+            return browser_login.get_login_status(platform)
+        with _change_account(platform):
+            return browser_login.start_login(settings, platform)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -122,7 +139,8 @@ def bilibili_qr_create():
 def bilibili_qr_poll(qrcode_key: str):
     settings = get_settings()
     try:
-        res = bilibili_qr.poll_qr(settings, qrcode_key)
+        with _change_account("bilibili"):
+            res = bilibili_qr.poll_qr(settings, qrcode_key)
     except bilibili_qr.QRLoginError as e:
         raise HTTPException(status_code=502, detail=e.message) from e
     if res.get("status") == "success":
@@ -136,7 +154,8 @@ async def cookies_upload(platform: str, file: UploadFile):
     settings = get_settings()
     text = (await file.read()).decode("utf-8", errors="replace")
     try:
-        count = cookies_mod.save_text(settings, platform, text)
+        with _change_account(platform, replace_cookie=True):
+            count = cookies_mod.save_text(settings, platform, text)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     accounts.invalidate_cache(platform)
@@ -155,11 +174,11 @@ def cookies_import(platform: str, req: ImportReq):
     if req.browser not in SUPPORTED_BROWSERS:
         raise HTTPException(status_code=400, detail=f"不支持的浏览器: {req.browser}")
     settings = get_settings()
-    try:
-        count = cookies_mod.import_from_browser(settings, platform, req.browser, req.profile)
-    except Exception as e:  # noqa: BLE001
-        log.warning("浏览器导入 %s/%s 失败: %s", platform, req.browser, e)
-        raise HTTPException(status_code=400, detail=f"导入失败: {e}") from e
+    with _change_account(platform, replace_cookie=True):
+        try:
+            count = cookies_mod.import_from_browser(settings, platform, req.browser, req.profile)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"导入失败: {exc}") from exc
     if count == 0:
         raise HTTPException(status_code=400, detail="未从浏览器导出任何 cookie（该浏览器可能未登录此网站）")
     accounts.invalidate_cache(platform)
@@ -171,7 +190,9 @@ def cookies_import(platform: str, req: ImportReq):
 def cookies_delete(platform: str):
     _check_platform(platform)
     settings = get_settings()
-    accounts.invalidate_cache(platform)
-    deleted = cookies_mod.delete(settings, platform)
-    profile_deleted = browser_login.clear_profile(settings, platform)
+    with _change_account(platform):
+        cookies_mod.rotate_account(settings, platform)
+        profile_deleted = browser_login.clear_profile(settings, platform)
+        deleted = cookies_mod.delete(settings, platform)
+        accounts.invalidate_cache(platform)
     return {"deleted": deleted or profile_deleted, "profile_deleted": profile_deleted}

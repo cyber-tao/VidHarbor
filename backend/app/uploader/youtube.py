@@ -7,12 +7,49 @@ import time
 from .base import PlatformCapabilities, PlatformUploader, UploadCancelled, UploadContext, UploadError, UploadResult
 from .browser import BrowserSession, assert_no_auth_or_captcha, capture_step, check_cancel_and_sleep, wait_first_visible
 from .catalogs import YOUTUBE_CATEGORIES, get_capabilities
+from .scheduling import set_native_schedule, validate_publication, verify_schedule_receipt
 
 _STUDIO_URL = "https://studio.youtube.com"
 _LOGIN_URL_PARTS = ("accounts.google.com", "signin", "ServiceLogin")
 _CAPTCHA_SELECTORS = ("iframe[src*='recaptcha']", "#captcha-form")
 _SAVE_CONFIRM_TIMEOUT = 60
 _VIDEO_ID_RE = re.compile(r"(?:youtu\.be/|youtube\.com/watch\?v=|/video/)([A-Za-z0-9_-]{11})")
+
+
+def _upload_subtitles(page, ctx: UploadContext) -> None:
+    """Only interact with caption-specific controls. The upload wizard also has a publish action."""
+    reporter = ctx.reporter
+    reporter.begin_stage("upload_subtitle", overall=0.82)
+    editor = ":is(ytcp-subtitle-editor, ytcp-translations-editor, ytcp-video-caption-editor):visible"
+    state = "deferred"
+    try:
+        def control(selector: str):
+            loc = wait_first_visible(page, (selector,), timeout_ms=5000, cancel=ctx.cancel)
+            if loc is None or page.locator(selector).count() != 1:
+                raise UploadError("selector_changed", "无法唯一确认字幕编辑控件")
+            return loc
+
+        control("ytcp-uploads-dialog #subtitles-button:visible").click()
+        state = "uncertain"
+        control(f"{editor} :is(button, ytcp-button):text-is('Upload file'):visible").click()
+        cont = page.locator(f"{editor} #confirm-button:text-is('Continue'):visible")
+        if cont.count() == 1:
+            cont.click()
+        field = page.locator(f"{editor} input[type='file'][accept*='srt']")
+        if field.count() != 1:
+            raise UploadError("selector_changed", "无法唯一确认 SRT 文件输入框")
+        field.set_input_files(str(ctx.media.subtitle_path))
+        control(f"{editor} :is(button, ytcp-button):text-is('Done'):visible").click()
+        control("ytcp-uploads-dialog #subtitles-button:text-is('Edit'):visible")
+        state = "confirmed"
+        capture_step(page, ctx, "upload_subtitle", "已确认 SRT 字幕")
+    except UploadCancelled:
+        raise
+    except Exception as exc:
+        reporter.add_warning(f"YouTube 字幕附加未确认（{type(exc).__name__}），请在平台核对字幕")
+        capture_step(page, ctx, "upload_subtitle", "字幕未确认")
+    reporter.record_subtitle(state)
+    reporter.finish_stage("upload_subtitle", overall=0.86, detail={"deferred": state != "confirmed"})
 
 
 class YouTubeUploader(PlatformUploader):
@@ -23,6 +60,7 @@ class YouTubeUploader(PlatformUploader):
         return get_capabilities("youtube")
 
     def upload(self, ctx: UploadContext) -> UploadResult:
+        validate_publication(ctx.settings, self.platform, ctx.visibility, ctx.scheduled_at)
         reporter = ctx.reporter
         meta = ctx.metadata
         video_path = ctx.media.video_path
@@ -215,51 +253,7 @@ class YouTubeUploader(PlatformUploader):
             check_cancel_and_sleep(ctx, 1.2)
 
             if ctx.subtitle_mode == "native" and ctx.media.subtitle_path is not None and ctx.media.subtitle_path.is_file():
-                reporter.begin_stage("upload_subtitle", overall=0.82)
-                try:
-                    sub_btn = wait_first_visible(
-                        page,
-                        ("ytcp-button#subtitles-button", "button:has-text('Add')"),
-                        timeout_ms=5000,
-                        cancel=ctx.cancel,
-                    )
-                    if sub_btn is not None:
-                        sub_btn.click()
-                        check_cancel_and_sleep(ctx, 1.0)
-                        upload_file_opt = wait_first_visible(
-                            page, ("ytcp-button:has-text('Upload file')", "div:has-text('Upload file')"),
-                            timeout_ms=5000, cancel=ctx.cancel,
-                        )
-                        if upload_file_opt is not None:
-                            upload_file_opt.click()
-                            check_cancel_and_sleep(ctx, 0.5)
-                            cont_btn = wait_first_visible(
-                                page, ("ytcp-button#confirm-button", "button:has-text('Continue')"),
-                                timeout_ms=4000, cancel=ctx.cancel,
-                            )
-                            if cont_btn is not None:
-                                cont_btn.click()
-                                check_cancel_and_sleep(ctx, 0.5)
-                            sub_file = page.locator("input[type='file'][accept*='srt'], input[type='file']").last
-                            sub_file.set_input_files(str(ctx.media.subtitle_path))
-                            check_cancel_and_sleep(ctx, 1.5)
-                            done_sub = wait_first_visible(
-                                page, ("ytcp-button#publish-button", "ytcp-button:has-text('Done')"),
-                                timeout_ms=5000, cancel=ctx.cancel,
-                            )
-                            if done_sub is not None:
-                                done_sub.click()
-                                check_cancel_and_sleep(ctx, 1.0)
-                            capture_step(page, ctx, "upload_subtitle", "已附加 SRT 字幕")
-                        else:
-                            reporter.add_warning("未在视频元素页定位到字幕上传按钮，视频主流程继续提交")
-                    else:
-                        reporter.add_warning("当前视频处理阶段暂不可点击字幕按钮，已跳过外挂字幕")
-                except UploadCancelled:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    reporter.add_warning(f"YouTube 字幕附加异常（主视频继续提交）: {exc}")
-                reporter.finish_stage("upload_subtitle", overall=0.86)
+                _upload_subtitles(page, ctx)
 
             # 下一步 -> 检查 -> 下一步 -> 可见性
             reporter.begin_stage("submit", overall=0.88)
@@ -273,32 +267,40 @@ class YouTubeUploader(PlatformUploader):
                 "private": ("tp-yt-paper-radio-button[name='PRIVATE']", "#private-radio-button"),
                 "unlisted": ("tp-yt-paper-radio-button[name='UNLISTED']", "#unlisted-radio-button"),
                 "public": ("tp-yt-paper-radio-button[name='PUBLIC']", "#public-radio-button"),
-                "scheduled": ("tp-yt-paper-radio-button[name='SCHEDULE']", "#schedule-radio-button"),
             }
-            vis_sel = vis_map.get(ctx.visibility, vis_map["private"])
-            vis_btn = wait_first_visible(page, vis_sel, timeout_ms=10000, cancel=ctx.cancel)
-            if vis_btn is not None:
-                vis_btn.click()
-                check_cancel_and_sleep(ctx, 0.5)
-
-            if ctx.visibility in {"private", "unlisted"}:
+            schedule = None
+            if ctx.visibility == "scheduled":
+                schedule = set_native_schedule(page, ctx, self.platform)
+            else:
+                vis_btn = wait_first_visible(page, vis_map[ctx.visibility], timeout_ms=10000, cancel=ctx.cancel)
+                if vis_btn is not None:
+                    vis_btn.click()
+                    check_cancel_and_sleep(ctx, 0.5)
                 selected = vis_btn is not None and vis_btn.evaluate(
                     "el => el.checked === true || el.getAttribute('aria-checked') === 'true'"
                 ) is True
                 if not selected:
-                    capture_step(page, ctx, "submit", "未确认非公开可见性，已停止提交")
-                    raise UploadError("selector_changed", "未能确认 YouTube 的非公开可见性，未点击保存或发布")
+                    capture_step(page, ctx, "submit", "未确认可见性，已停止提交")
+                    raise UploadError("selector_changed", "未能确认 YouTube 的可见性，未点击保存或发布")
 
             capture_step(page, ctx, "submit", f"已设置可见性 ({ctx.visibility})")
-            done_btn = wait_first_visible(page, ("#done-button", "ytcp-button#done-button"), timeout_ms=10000, cancel=ctx.cancel)
-            if done_btn is None:
+            wizard = page.locator("ytcp-uploads-dialog [role='dialog']:visible")
+            selector = "ytcp-uploads-dialog #done-button:visible"
+            done_btn = wait_first_visible(page, (selector,), timeout_ms=10000, cancel=ctx.cancel)
+            if done_btn is None or wizard.count() != 1 or page.locator(selector).count() != 1:
                 capture_step(page, ctx, "submit", "未找到保存/发布按钮")
                 raise UploadError("selector_changed", "YouTube Studio 未找到保存/发布按钮")
+            if schedule:
+                if done_btn.inner_text().strip().lower() not in {"schedule", "安排发布", "定时发布"}:
+                    raise UploadError("selector_changed", "未找到明确的 YouTube 定时发布按钮，已停止提交")
+                schedule.verify(page, ctx)
+            elif not vis_btn.evaluate("el => el.checked === true || el.getAttribute('aria-checked') === 'true'"):
+                raise UploadError("selector_changed", "YouTube 可见性已变化，未点击保存或发布")
+            ctx.begin_submission()
             done_btn.click()
             reporter.finish_stage("submit", overall=0.90)
 
             reporter.begin_stage("verify", overall=0.94)
-            wizard = page.locator("ytcp-uploads-dialog [role='dialog']:visible")
             verify_deadline = time.monotonic() + _SAVE_CONFIRM_TIMEOUT
             while time.monotonic() < verify_deadline:
                 ctx.check_cancel()
@@ -309,12 +311,16 @@ class YouTubeUploader(PlatformUploader):
                     captcha_keywords=("verify it's you", "unusual traffic", "confirm you're not a robot"),
                 )
                 try:
-                    share_loc = page.locator("a#share-url, a[href*='youtu.be']").first
+                    share_loc = page.locator("ytcp-video-share-dialog a#share-url, ytcp-video-share-dialog a[href*='youtu.be']").first
                     if share_loc.count() > 0:
                         href = share_loc.get_attribute("href") or ""
                         if m := _VIDEO_ID_RE.search(href):
+                            if remote_id and remote_id != m.group(1):
+                                raise UploadError("platform_rejected", "YouTube 稿件编号不一致，请在创作后台核对")
                             remote_id = m.group(1)
                             remote_url = f"https://youtu.be/{remote_id}"
+                except UploadError:
+                    raise
                 except Exception:  # noqa: BLE001
                     pass
                 # A share link is already present while upload/save is pending; keep the browser open.
@@ -325,8 +331,12 @@ class YouTubeUploader(PlatformUploader):
                 capture_step(page, ctx, "verify", "YouTube 保存尚未确认")
                 raise UploadError("platform_rejected", "YouTube 未确认保存完成；请先在创作后台核对现有稿件")
 
+            if not remote_id:
+                capture_step(page, ctx, "verify", "YouTube 稿件编号未确认")
+                raise UploadError("platform_rejected", "未确认 YouTube 稿件编号，请在创作后台核对")
+            if schedule:
+                remote_id = verify_schedule_receipt(page, ctx, schedule, remote_id=remote_id)
             capture_step(page, ctx, "verify", "提交完成")
-            if not remote_url:
-                remote_url = _STUDIO_URL
             reporter.finish_stage("verify", overall=1.0, detail={"remote_id": remote_id, "remote_url": remote_url})
-            return UploadResult(remote_id=remote_id, remote_url=remote_url, remote_status=ctx.visibility)
+            return UploadResult(remote_id=remote_id, remote_url=remote_url, remote_status=ctx.visibility,
+                                extra={"schedule_verified": schedule is not None})

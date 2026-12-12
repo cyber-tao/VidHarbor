@@ -14,9 +14,12 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
+from uuid import uuid4
 
 from ..config import PLATFORM_NAMES, PLATFORMS, Settings
 
@@ -172,6 +175,35 @@ def playwright_cookies(settings: Settings, platform: str) -> list[dict]:
     return list(deduped.values())
 
 
+@contextmanager
+def _cookie_replacement(path: Path):
+    """Keep the previous account intact until the new file has been fully written."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".cookies-", delete=False) as handle:
+        staging = Path(handle.name)
+    try:
+        yield staging
+        staging.replace(path)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def account_revision(settings: Settings, platform: str) -> str:
+    """Opaque revision of an explicit login, independent of automatic Cookie refreshes."""
+    path = settings.data_dir / "account_revisions" / platform
+    try:
+        return path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return "legacy"
+
+
+def rotate_account(settings: Settings, platform: str) -> None:
+    # Update before publishing new credentials. A failed replacement can invalidate
+    # a preview, but can never pair its old revision with another account.
+    with _cookie_replacement(settings.data_dir / "account_revisions" / platform) as tmp:
+        tmp.write_text(uuid4().hex, encoding="ascii")
+
+
 def save_playwright_cookies(settings: Settings, platform: str, pw_cookies: list[dict]) -> int:
     """将 Playwright context.cookies() 序列化并原子写回平台 Netscape cookies.txt。"""
     lines: list[str] = []
@@ -195,11 +227,9 @@ def save_playwright_cookies(settings: Settings, platform: str, pw_cookies: list[
         return 0
 
     target = cookie_path(settings, platform)
-    target.parent.mkdir(parents=True, exist_ok=True)
     content = "# Netscape HTTP Cookie File (exported by VidHarbor)\n" + "\n".join(lines) + "\n"
-    tmp = target.with_name(f".{target.name}.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(target)
+    with _cookie_replacement(target) as tmp:
+        tmp.write_text(content, encoding="utf-8")
     return len(lines)
 
 
@@ -223,9 +253,10 @@ def save_text(settings: Settings, platform: str, text: str) -> int:
             f"文件中没有属于该平台域名（{'、'.join(PLATFORM_DOMAINS[platform])}）的 cookie"
         )
     path = cookie_path(settings, platform)
-    path.parent.mkdir(parents=True, exist_ok=True)
     header = "# Netscape HTTP Cookie File (exported by VidHarbor)\n"
-    path.write_text(header + "\n".join(kept) + "\n", encoding="utf-8")
+    with _cookie_replacement(path) as tmp:
+        tmp.write_text(header + "\n".join(kept) + "\n", encoding="utf-8")
+        rotate_account(settings, platform)
     log.info("保存 %s cookies: %d 条 → %s", platform, len(kept), path)
     return len(kept)
 
@@ -239,9 +270,12 @@ def save_cookiejar(settings: Settings, platform: str, jar) -> int:
     if not filtered:
         return 0
     path = cookie_path(settings, platform)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    filtered.save(filename=str(path), ignore_discard=True, ignore_expires=True)
-    count = len(parse_netscape(path.read_text(encoding="utf-8", errors="replace")))
+    with _cookie_replacement(path) as tmp:
+        filtered.save(filename=str(tmp), ignore_discard=True, ignore_expires=True)
+        count = len(parse_netscape(tmp.read_text(encoding="utf-8", errors="replace")))
+        if not count:
+            raise ValueError("未从浏览器读取到有效平台 Cookie")
+        rotate_account(settings, platform)
     log.info("保存 %s cookies: %d 条 → %s", platform, count, path)
     return count
 

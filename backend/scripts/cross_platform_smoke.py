@@ -79,6 +79,7 @@ class SmokeRun:
         self.page = page
         self.output = output
         self.timeout = timeout
+        self.account_revisions = {}
 
     def event(self, name, **fields):
         entry = {"ts": datetime.now(timezone.utc).isoformat(), "event": name, **fields}
@@ -193,7 +194,7 @@ class SmokeRun:
         self.page.screenshot(path=str(self.output / f"{platform}-dub-preview.png"))
         return cues
 
-    def verify_creator_entry(self, platform, title, filename, *, accept_draft=False):
+    def verify_creator_entry(self, platform, title, filename):
         sites = {
             "bilibili": "https://member.bilibili.com/platform/upload-manager/article?group=draft",
             "youtube": "https://studio.youtube.com/",
@@ -232,9 +233,8 @@ class SmokeRun:
                     page.goto(f"https://studio.youtube.com{channel.group()}/videos/upload",
                               wait_until="domcontentloaded", timeout=30_000)
                     row = page.locator("ytcp-video-row").filter(has_text=title)
-                    safe_labels = r"Private|私享|私密|私人"
-                    labels = safe_labels + (r"|Draft|草稿" if accept_draft else "")
-                    label = row.get_by_text(re.compile(rf"^(?:{labels})$", re.I)).first
+                    safe_labels = r"Private|私享|私密|私人|Draft|草稿"
+                    label = row.get_by_text(re.compile(rf"^(?:{safe_labels})$", re.I)).first
                     label.wait_for(timeout=15_000)
                     if urlsplit(page.url).hostname != "studio.youtube.com" or row.count() != 1:
                         return False
@@ -274,6 +274,7 @@ class SmokeRun:
         self.event("upload.request", route=name, visibility=visibility, marker=marker)
         result = self.request("/api/uploads", {"video_id": ids[0], "localization_task_id": ids[1],
                               "language": lang, "platform": dest, "visibility": visibility,
+                              "account_revision": self.account_revisions.get(dest),
                               "video_source": "localized_dub", "subtitle_source": "localized", "subtitle_mode": "burn_in",
                               "metadata": {"title": title, "description": f"{credit}\n{url}",
                                            "copyright": 2, "source_url": url}})["upload"]
@@ -288,7 +289,9 @@ class SmokeRun:
                    error_code=result.get("error_code"),
                    steps={key: step['status'] for key, step in result.get("steps", {}).items()})
         for shot in result.get("screenshots", []):
-            image = self.client.get(f"/api/uploads/{task_id}/screenshots/{Path(shot['filename']).name}")
+            path = f"/api/uploads/{task_id}/screenshots/{Path(shot['filename']).name}"
+            query = urlsplit(shot.get("url") or "").query
+            image = self.client.get(f"{path}?{query}" if query else path)
             image.raise_for_status()
             (self.output / f"{name}-{Path(shot['filename']).name}").write_bytes(image.content)
         try:
@@ -297,13 +300,12 @@ class SmokeRun:
         finally:
             if result["status"] != "completed" or result.get("remote_status") != visibility:
                 raise RuntimeError(f"Upload #{task_id}: {result.get('error') or result['status']}")
-        observed = self.verify_creator_entry(dest, result["metadata"]["title"], f"{name}-creator-entry.png",
-                                             accept_draft=(dest == "youtube"))
-        if observed:
+        observed = self.verify_creator_entry(dest, result["metadata"]["title"], f"{name}-creator-entry.png")
+        if observed is True or observed == visibility:
             self.event("upload.platform_verified", id=task_id, route=name, requested_visibility=visibility,
                        visibility=observed if isinstance(observed, str) else visibility, marker=marker)
             return True
-        self.event("upload.review_required", id=task_id, route=name, marker=marker,
+        self.event("upload.review_required", id=task_id, route=name, marker=marker, observed_visibility=observed,
                    reason="Verify the uniquely marked work and its visibility in the platform UI")
         return False
 
@@ -360,6 +362,10 @@ def main():
         run.event("preflight", version=health["version"], routes=matrix, upload=args.upload, run_id=run_id)
         if args.upload and not upload_targets_ready(caps, matrix):
             parser.error("Upload requires a test server advertising guarded non-public modes and configured accounts")
+        if args.upload:
+            run.account_revisions = {dest: caps["readiness"][dest].get("account_revision") for _, dest in matrix}
+            if not all(run.account_revisions.values()):
+                parser.error("Upload requires account revision checks on the test server")
         for source, dest in matrix:
             if source not in results:
                 try:

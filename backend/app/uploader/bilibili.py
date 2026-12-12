@@ -183,7 +183,9 @@ def attach_subtitle(
             raise UploadError("network_error", f"提交 B站字幕请求失败: {exc}") from exc
         save_json = _parse_json_response(save_resp, "提交 B站字幕")
 
-        save_code = int(save_json.get("code") or 0)
+        if save_resp.status_code != 200 or "code" not in save_json:
+            raise UploadError("network_error", "B站未明确确认字幕提交结果，请在创作后台核对")
+        save_code = int(save_json["code"])
         if save_code != 0:
             raise _classify_bili_code(save_code, str(save_json.get("message") or "字幕提交失败"))
         if reporter is not None:
@@ -427,6 +429,7 @@ class BilibiliUploader(PlatformUploader):
                 payload["dtime"] = dtime
 
             submit_url = _DRAFT_ADD_URL if ctx.visibility == "draft" else _ADD_V3_URL
+            ctx.begin_submission()
             try:
                 sub_resp = client.post(
                     submit_url,
@@ -438,8 +441,11 @@ class BilibiliUploader(PlatformUploader):
                 raise UploadError("network_error", f"B站提交稿件失败: {exc}") from exc
             sub_json = _parse_json_response(sub_resp, "B站提交稿件")
 
-            sub_code = int(sub_json.get("code") or 0)
+            if sub_resp.status_code != 200 or "code" not in sub_json:
+                raise UploadError("network_error", "B站未明确确认投稿结果，请在创作后台核对")
+            sub_code = int(sub_json["code"])
             if sub_code != 0:
+                reporter.record_rejection()
                 raise _classify_bili_code(sub_code, str(sub_json.get("message") or "提交失败"))
 
             sub_data = sub_json.get("data")
@@ -459,18 +465,24 @@ class BilibiliUploader(PlatformUploader):
                     else "https://member.bilibili.com/platform/upload-manager/article"
                 )
                 remote_status = "scheduled" if ctx.visibility == "scheduled" else "submitted"
+            if not remote_id:
+                raise UploadError("network_error", "B站未返回稿件编号，请在创作后台核对")
+            result = UploadResult(remote_id=remote_id, remote_url=remote_url, remote_status=remote_status,
+                                  extra={"schedule_verified": ctx.visibility == "scheduled" and
+                                         str(sub_data.get("dtime", "")) == str(payload.get("dtime"))})
+            reporter.record_submission(result)
             reporter.finish_stage("submit", overall=0.94, detail={"remote_id": remote_id, "remote_status": remote_status})
 
         # 5. 提交 BCC 外挂字幕（非致命，失败时记录告警供过审后补传）
         if ctx.subtitle_mode == "native" and ctx.media.subtitle_text.strip():
             reporter.begin_stage("upload_subtitle", overall=0.96)
             if ctx.visibility == "draft" or (not bvid and not aid):
-                reporter.add_warning(
-                    "稿件已保存至草稿箱：草稿暂不支持绑定 BCC 外挂字幕，转为正式投稿并过审后可点击「补传字幕」"
-                )
+                reporter.add_warning("稿件已保存至草稿箱。草稿不能绑定 BCC 字幕，请在正式投稿后到平台添加。")
+                reporter.record_subtitle("deferred")
                 reporter.finish_stage("upload_subtitle", overall=0.98, detail={"deferred": True})
             else:
                 try:
+                    reporter.record_subtitle("pending")
                     sub_res = attach_subtitle(
                         ctx.settings,
                         aid=aid,
@@ -480,13 +492,18 @@ class BilibiliUploader(PlatformUploader):
                         cancel=ctx.cancel,
                         reporter=reporter,
                     )
+                    reporter.record_subtitle("confirmed")
                     reporter.finish_stage("upload_subtitle", overall=0.98, detail=sub_res)
                 except UploadCancelled:
+                    reporter.record_subtitle("uncertain")
                     raise
                 except UploadError as exc:
-                    reporter.add_warning(f"外挂字幕暂未挂载成功（{exc.message}），稿件已上传，可在过审后点击「补传字幕」")
+                    uncertain = exc.code == "network_error"
+                    reporter.record_subtitle("uncertain" if uncertain else "deferred")
+                    action = "请先在平台核对" if uncertain else "过审后可补传字幕"
+                    reporter.add_warning(f"稿件已上传，外挂字幕未确认（{exc.message}），{action}")
                     reporter.finish_stage("upload_subtitle", overall=0.98, detail={"deferred": True, "reason": exc.message})
 
         reporter.begin_stage("verify", overall=0.99)
         reporter.finish_stage("verify", overall=1.0, detail={"remote_id": remote_id, "remote_url": remote_url})
-        return UploadResult(remote_id=remote_id, remote_url=remote_url, remote_status=remote_status)
+        return result

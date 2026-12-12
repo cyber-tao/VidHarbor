@@ -36,9 +36,21 @@ class _FakeLocator:
     def nth(self, idx: int):
         return _FakeLocator(self._page, self._selector, idx)
 
+    def get_by_text(self, title: str, *, exact: bool):
+        assert exact
+        return _FakeLocator(self._page, "matched:" + title)
+
+    def filter(self, *, visible):
+        assert visible
+        return self
+
     def count(self) -> int:
+        if self._selector.startswith("matched:"):
+            return self._page.current_body_text().count(self._selector.removeprefix("matched:"))
+        if self._selector in self._page.missing:
+            return 0
         if self._selector == "ytcp-uploads-dialog [role='dialog']:visible":
-            return int(self._page.keep_youtube_wizard_open or "#done-button" not in self._page.clicked)
+            return int(self._page.keep_youtube_wizard_open or "ytcp-uploads-dialog #done-button:visible" not in self._page.clicked)
         if any(k in self._selector for k in ("captcha", "verify")):
             return 1 if self._selector in self._page.captcha_selectors else 0
         if "知道了" in self._selector or "我知道了" in self._selector:
@@ -91,7 +103,7 @@ class _FakeLocator:
         return self._page.current_body_text()
 
     def get_attribute(self, name: str) -> str:
-        if name == "href" and ("youtu" in self._selector or "share" in self._selector):
+        if self._page.has_receipt and name == "href" and ("youtu" in self._selector or "share" in self._selector):
             return "https://youtu.be/dQw4w9WgXcQ"
         return ""
 
@@ -137,6 +149,8 @@ class _FakePage:
         self.visibility_selectable = True
         self.visibility_label = "Everyone"
         self.keep_youtube_wizard_open = False
+        self.missing: set[str] = set()
+        self.has_receipt = True
         self.uploaded_files: list[str] = []
         self.uploaded_selectors: list[str] = []
         self.clicked: list[str] = []
@@ -281,9 +295,54 @@ class TestPlaywrightUploaders:
         assert rec["cookies"][0]["name"] == "LOGIN_INFO"
         assert str(ctx.media.video_path) in page.uploaded_files
         assert str(ctx.media.subtitle_path) in page.uploaded_files
+        assert ctx.reporter.snapshot()["activity"]["subtitle_status"] == "confirmed"
+        assert not any("#publish-button" in selector for selector in page.clicked)
         shots = ctx.reporter.snapshot()["activity"]["screenshots"]
         assert len(shots) >= 4
         assert (ctx.screenshots_dir / shots[0]["filename"]).is_file()
+
+    def test_unverified_subtitle_is_visible_without_losing_the_video(self, tmp_path, pw_settings, monkeypatch):
+        page = _FakePage()
+        page.missing.add("ytcp-uploads-dialog #subtitles-button:text-is('Edit'):visible")
+        _install_fake_playwright(monkeypatch, page, {})
+        monkeypatch.setattr("app.uploader.youtube.check_cancel_and_sleep", lambda *args: None)
+        from app.uploader.browser import wait_first_visible
+
+        monkeypatch.setattr(
+            "app.uploader.youtube.wait_first_visible",
+            lambda page, selectors, timeout_ms, **kw: wait_first_visible(page, selectors, min(timeout_ms, 20), **kw),
+        )
+        ctx = _ctx(tmp_path, pw_settings, "youtube", subtitle_mode="native")
+        result = YouTubeUploader().upload(ctx)
+        activity = ctx.reporter.snapshot()["activity"]
+        assert result.remote_id and activity["subtitle_status"] == "uncertain"
+        assert activity["steps"]["upload_subtitle"]["status"] == "uncertain"
+        assert not any("#publish-button" in selector for selector in page.clicked)
+
+    def test_youtube_requires_an_identifiable_receipt(self, tmp_path, pw_settings, monkeypatch):
+        page = _FakePage()
+        page.has_receipt = False
+        _install_fake_playwright(monkeypatch, page, {})
+        monkeypatch.setattr("app.uploader.youtube.check_cancel_and_sleep", lambda *args: None)
+        ctx = _ctx(tmp_path, pw_settings, "youtube")
+        with pytest.raises(UploadError, match="稿件编号"):
+            YouTubeUploader().upload(ctx)
+        assert ctx.reporter.snapshot()["activity"]["submission_state"] == "uncertain"
+
+    @pytest.mark.parametrize("body", ["其他作品 审核中", "Test Title Test Title"])
+    def test_douyin_requires_one_matching_work_after_redirect(self, tmp_path, pw_settings, monkeypatch, body):
+        def redirect(page, selector):
+            if selector == "button:text-is('发布')":
+                page.url = "https://creator.douyin.com/creator-micro/content/manage"
+                page.body_text = body
+
+        page = _FakePage(on_click=redirect)
+        _install_fake_playwright(monkeypatch, page, {})
+        monkeypatch.setattr("app.uploader.douyin.check_cancel_and_sleep", lambda *args: None)
+        ctx = _ctx(tmp_path, pw_settings, "douyin")
+        with pytest.raises(UploadError, match="无法核对"):
+            DouyinUploader().upload(ctx)
+        assert ctx.reporter.snapshot()["activity"]["submission_state"] == "uncertain"
 
     def test_youtube_does_not_count_an_existing_share_link_as_save_confirmation(self, tmp_path, pw_settings, monkeypatch):
         page = _FakePage()
@@ -294,7 +353,7 @@ class TestPlaywrightUploaders:
 
         with pytest.raises(UploadError, match="未确认保存完成"):
             YouTubeUploader().upload(_ctx(tmp_path, pw_settings, "youtube"))
-        assert "#done-button" in page.clicked
+        assert "ytcp-uploads-dialog #done-button:visible" in page.clicked
 
     def test_youtube_closes_unmatched_category_menu(self, tmp_path, pw_settings, monkeypatch):
         from app.uploader.browser import wait_first_visible
@@ -342,6 +401,7 @@ class TestPlaywrightUploaders:
             def _on_click(pg, sel, platform=plat):
                 if platform == "douyin" and "text-is('发布')" in sel:
                     pg.url = "https://creator.douyin.com/creator-micro/content/manage"
+                    pg.body_text = "Test Title 私密"
                 elif platform == "tiktok" and "text-is('Post')" in sel:
                     pg.url = "https://www.tiktok.com/tiktokstudio/content"
 

@@ -8,10 +8,13 @@ import queue
 import shutil
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from ..config import PLATFORM_NAMES, Settings
+from ..db import get_sessionmaker, lifecycle_lock
+from ..models import UploadTask
 from . import accounts
 from . import cookies as cookies_mod
 
@@ -105,25 +108,51 @@ def _write_profile_meta(settings: Settings, platform: str) -> str:
     return updated_at
 
 
-def clear_profile(settings: Settings, platform: str) -> bool:
-    """取消活跃登录并删除指定平台的持久化浏览器配置目录。"""
-    cancel_login(platform)
-    pdir = profile_dir(settings, platform)
-    existed = pdir.exists()
-    lock = get_profile_lock(platform)
-    acquired = lock.acquire(timeout=2.0)
+_changing_accounts: set[str] = set()
+
+
+def account_changing(platform: str) -> bool:
+    with lifecycle_lock:
+        return platform in _changing_accounts or is_login_active(platform)
+
+
+@contextmanager
+def reserve_account_change(platform: str):
+    """Exclude new uploads during account replacement without holding the DB lock across I/O."""
+    with lifecycle_lock, get_sessionmaker()() as session:
+        if account_changing(platform) or get_profile_lock(platform).locked():
+            raise RuntimeError("账号正在使用中，请稍后再操作")
+        if session.query(UploadTask.id).filter(
+            UploadTask.platform == platform,
+            (UploadTask.status.in_(("pending", "running"))) |
+            (UploadTask.activity["subtitle_status"].as_string() == "pending"),
+        ).first():
+            raise RuntimeError("该平台有排队或运行中的上传，请先完成或取消任务")
+        _changing_accounts.add(platform)
     try:
-        if pdir.exists():
-            shutil.rmtree(pdir, ignore_errors=True)
-            existed = True
+        yield
     finally:
-        if acquired:
-            lock.release()
-    with _sessions_lock:
-        entry = _sessions.get(platform)
-        if entry and entry.get("status") != "running":
+        with lifecycle_lock:
+            _changing_accounts.discard(platform)
+
+
+def clear_profile(settings: Settings, platform: str) -> bool:
+    """Never remove a profile that is still open in Chromium."""
+    lock = get_profile_lock(platform)
+    if not lock.acquire(blocking=False):
+        raise RuntimeError("账号档案正在使用中，未删除登录信息")
+    try:
+        if is_login_active(platform):
+            raise RuntimeError("请先结束浏览器登录")
+        pdir = profile_dir(settings, platform)
+        exists = pdir.exists()
+        if exists:
+            shutil.rmtree(pdir)
+        with _sessions_lock:
             _sessions.pop(platform, None)
-    return existed
+        return exists
+    finally:
+        lock.release()
 
 
 def launch_persistent_chromium(
@@ -539,8 +568,15 @@ def _run_login_worker(
                         settled_cookies = context.cookies()
                     except Exception:  # noqa: BLE001
                         settled_cookies = pw_cookies
-                    count = cookies_mod.save_playwright_cookies(settings, platform, settled_cookies)
-                    _write_profile_meta(settings, platform)
+                    with _sessions_lock:
+                        current = _sessions.get(platform)
+                        if not current or current.get("gen") != gen or cancel_ev.is_set():
+                            return
+                        cookies_mod.rotate_account(settings, platform)
+                        count = cookies_mod.save_playwright_cookies(settings, platform, settled_cookies)
+                        if not count:
+                            raise ValueError("未获取到平台登录信息，请重试")
+                        _write_profile_meta(settings, platform)
                     accounts.invalidate_cache(platform)
                     nickname = accounts.login_nickname(settings, platform, force_refresh=True)
                     final_status = "success"
@@ -568,7 +604,7 @@ def _run_login_worker(
         with _sessions_lock:
             cur = _sessions.get(platform)
             if cur and cur.get("gen") == gen:
-                if cur.get("status") == "canceled" and final_status != "success":
+                if cur.get("status") == "canceled":
                     final_status = "canceled"
                 cur.update({
                     "status": final_status,

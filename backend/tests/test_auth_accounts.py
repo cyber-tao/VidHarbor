@@ -145,6 +145,16 @@ class TestAccountProbes:
             assert status["platforms"]["douyin"]["browser_login_supported"] is True
             assert status["platforms"]["bilibili"]["browser_login_supported"] is False
 
+            response = c.post("/api/auth/cookies/douyin/upload", files={
+                "file": ("cookies.txt", b".douyin.com\tTRUE\t/\tTRUE\t0\tsessionid\tnew\n", "text/plain"),
+            })
+            assert response.status_code == 409
+            assert cookies_mod.cookie_jar(settings, "douyin")["sessionid"] == "d1"
+            with browser_login.get_profile_lock("douyin"):
+                assert c.delete("/api/auth/cookies/douyin").status_code == 409
+                assert browser_login.has_profile(settings, "douyin")
+                assert cookies_mod.cookie_jar(settings, "douyin")["sessionid"] == "d1"
+
             assert c.post("/api/auth/browser-login/bilibili").status_code == 400
             del_res = c.delete("/api/auth/cookies/douyin").json()
             assert del_res["deleted"] is True

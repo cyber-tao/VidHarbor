@@ -7,19 +7,24 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
+from ..auth.browser_login import has_profile
+from ..auth.cookies import account_revision
 from ..config import Settings, get_settings
-from ..db import get_sessionmaker
+from ..db import get_sessionmaker, lifecycle_lock
 from ..events import bus
 from ..localization.worker import register_artifact_reader, release_artifact_reader
-from ..models import LocalizationTask, UploadTask, Video, iso_utc, utcnow
+from ..models import UploadTask, Video, iso_utc, utcnow
 from . import get_uploader
 from .base import ProgressReporter, UploadCancelled, UploadContext, UploadError
 from .media_prep import prepare_media, resolve_upload_assets
 from .metadata import generate_metadata, sanitize_metadata
+from .readiness import check_platform_readiness
+from .scheduling import validate_publication
 
 log = logging.getLogger("vidharbor.uploader.worker")
 
@@ -45,12 +50,67 @@ def stage_plan(platform: str, subtitle_mode: str, auto_generate_metadata: bool) 
     return plan
 
 
-def task_screenshots_dir(settings: Settings, task_id: int) -> Path:
-    return settings.uploads_dir / str(task_id)
+def task_screenshots_dir(settings: Settings, task_id: int, execution_id: str = "") -> Path:
+    return settings.uploads_dir / str(task_id) / execution_id
 
 
-def task_work_dir(settings: Settings, task_id: int) -> Path:
-    return settings.tmp_dir / "uploads" / str(task_id)
+def task_work_dir(settings: Settings, task_id: int, execution_id: str = "") -> Path:
+    return settings.tmp_dir / "uploads" / str(task_id) / execution_id
+
+
+def submission_state(task: UploadTask) -> str:
+    activity = task.activity or {}
+    if state := activity.get("submission_state"):
+        return state
+    if task.status == "completed" or task.remote_id:
+        return "confirmed"
+    # Legacy attempts did not record the exact instant of a click or POST.
+    steps = activity.get("steps") or {}
+    if task.stage in ("submit", "verify") or "submit" in steps or "verify" in steps:
+        return "uncertain"
+    return "not_submitted"
+
+
+def subtitle_busy(task: UploadTask) -> bool:
+    return (task.activity or {}).get("subtitle_status") == "pending"
+
+
+def subtitle_status(task: UploadTask) -> str:
+    if task.subtitle_mode != "native":
+        return "none"
+    act = task.activity or {}
+    if state := act.get("subtitle_status"):
+        return state
+    step = (act.get("steps") or {}).get("upload_subtitle", {})
+    detail = step.get("detail", {})
+    if detail.get("deferred"):
+        return "deferred"
+    if detail.get("cid") and step.get("status") == "completed":
+        return "confirmed"
+    if task.status == "completed":
+        return "deferred" if task.platform == "bilibili" else "uncertain"
+    return "none"
+
+
+def can_retry_subtitle(task: UploadTask) -> bool:
+    return (
+        task.status == "completed" and task.platform == "bilibili"
+        and task.visibility != "draft" and task.remote_status != "draft"
+        and bool(task.remote_id) and (task.remote_id.startswith("BV") or task.remote_id.isdigit())
+        and subtitle_status(task) in {"deferred", "failed"}
+    )
+
+
+def can_edit(task: UploadTask) -> bool:
+    return task.status in ("failed", "canceled") and submission_state(task) == "not_submitted"
+
+
+def validate_task(settings: Settings, task: UploadTask) -> None:
+    if submission_state(task) != "not_submitted":
+        raise UploadError("metadata_error", "稿件可能已提交，请先到创作后台核对")
+    if task.visibility == "scheduled" and not task.execution_id:
+        raise UploadError("metadata_error", "旧版任务的时区无法确认，请编辑并重新设置定时发布时间")
+    validate_publication(settings, task.platform, task.visibility, task.scheduled_at)
 
 
 def cleanup_task_artifacts(settings: Settings, task_id: int) -> None:
@@ -65,6 +125,16 @@ def cleanup_task_artifacts(settings: Settings, task_id: int) -> None:
 def upload_snapshot(settings: Settings, task: UploadTask, video: Video | None = None) -> dict[str, Any]:
     act = dict(task.activity or {})
     meta = dict(task.metadata_json or {})
+    state = submission_state(task)
+    editable = can_edit(task)
+    retryable = editable
+    if retryable:
+        try:
+            validate_task(settings, task)
+        except UploadError:
+            retryable = False
+    subtitle = subtitle_status(task)
+    schedule_verified = bool((act.get("receipt") or {}).get("schedule_verified"))
     screenshots = []
     for item in act.get("screenshots") or []:
         fn = str(item.get("filename") or "")
@@ -72,7 +142,7 @@ def upload_snapshot(settings: Settings, task: UploadTask, video: Video | None = 
             continue
         screenshots.append({
             **item,
-            "url": f"/api/uploads/{task.id}/screenshots/{fn}",
+            "url": f"/api/uploads/{task.id}/screenshots/{fn}" + (f"?execution_id={task.execution_id}" if task.execution_id else ""),
         })
 
     plan = stage_plan(task.platform, task.subtitle_mode, bool(task.auto_generate_metadata))
@@ -89,6 +159,8 @@ def upload_snapshot(settings: Settings, task: UploadTask, video: Video | None = 
 
     return {
         "id": task.id,
+        "execution_id": task.execution_id,
+        "account_revision": act.get("account_revision"),
         "video_id": task.video_id,
         "localization_task_id": task.localization_task_id,
         "subtitle_id": task.subtitle_id,
@@ -122,23 +194,29 @@ def upload_snapshot(settings: Settings, task: UploadTask, video: Video | None = 
         "remote_status": task.remote_status or "",
         "error": task.error or "",
         "video": video_info,
-        "can_retry": task.status in ("failed", "canceled"),
-        "can_edit": task.status in ("failed", "canceled"),
-        "can_retry_subtitle": (
-            task.status == "completed"
-            and task.platform == "bilibili"
-            and task.subtitle_mode == "native"
-            and bool(task.remote_id)
+        "submission_state": state,
+        "needs_review": (
+            (state == "uncertain" and task.status not in ACTIVE)
+            or subtitle == "uncertain"
+            or (task.visibility == "scheduled" and task.status == "completed" and not schedule_verified)
         ),
-        "created_at": iso_utc(task.created_at),
+        "schedule_verified": schedule_verified,
+        "subtitle_status": subtitle,
+        "can_cancel": task.status in ACTIVE and state == "not_submitted",
+        "can_retry": retryable,
+        "can_edit": editable,
+        "can_retry_subtitle": can_retry_subtitle(task),
+        "created_at": iso_utc(task.created_at, timespec="microseconds"),
         "updated_at": iso_utc(task.updated_at, timespec="microseconds"),
     }
 
 
-def publish_upload(session, task: UploadTask, video: Video | None = None) -> None:
+def publish_upload(session, task: UploadTask, video: Video | None = None, *, progress: bool = False) -> None:
     if video is None:
         video = session.get(Video, task.video_id)
     bus.publish("upload", upload_snapshot(get_settings(), task, video))
+    if not progress:
+        bus.mark_stats_dirty()
 
 
 class UploadWorker:
@@ -176,121 +254,120 @@ class UploadWorker:
         self._wake.set()
 
     def cancel(self, task_id: int) -> bool:
-        with self._lock:
-            if ev := self._cancels.get(task_id):
-                ev.set()
-                return True
-        sm = get_sessionmaker()
-        with sm() as session:
+        with lifecycle_lock, get_sessionmaker()() as session:
             task = session.get(UploadTask, task_id)
-            if task is not None and task.status == "pending":
-                act = dict(task.activity or {}, finished_at=iso_utc(utcnow()))
-                task.status = "canceled"
-                task.stage = "canceled"
-                task.activity = act
-                session.commit()
-                publish_upload(session, task)
-                return True
-        return False
-
-    def cancel_for_video(self, video_id: int) -> list[int]:
-        sm = get_sessionmaker()
-        with sm() as session:
-            active_ids = list(session.scalars(
-                select(UploadTask.id).where(UploadTask.video_id == video_id, UploadTask.status.in_(ACTIVE))
-            ))
-        for tid in active_ids:
-            self.cancel(tid)
-        return active_ids
+            if task is None or task.status not in ACTIVE or submission_state(task) != "not_submitted":
+                return False
+            if task.status == "running":
+                with self._lock:
+                    if ev := self._cancels.get(task_id):
+                        ev.set()
+                        return True
+                return False
+            task.status = task.stage = "canceled"
+            task.activity = dict(task.activity or {}, finished_at=iso_utc(utcnow()))
+            session.commit()
+            publish_upload(session, task)
+            return True
 
     def _recover_interrupted(self, settings: Settings) -> None:
         sm = get_sessionmaker()
         now = iso_utc(utcnow())
-        with sm() as session:
-            rows = session.scalars(select(UploadTask).where(UploadTask.status == "running")).all()
+        with lifecycle_lock, sm() as session:
+            rows = session.scalars(select(UploadTask).where(
+                (UploadTask.status == "running") | (UploadTask.activity["subtitle_status"].as_string() == "pending")
+            )).all()
             for task in rows:
-                act = dict(task.activity or {})
-                failed_stage = task.stage if task.stage not in ("pending", "completed", "failed", "canceled") else "upload_media"
-                steps = dict(act.get("steps") or {})
-                if failed_stage in steps:
-                    step = dict(steps[failed_stage])
-                    step["status"] = "failed"
-                    step["finished_at"] = now
-                    steps[failed_stage] = step
-                act.update({
-                    "finished_at": now,
-                    "failed_stage": failed_stage,
-                    "error_code": act.get("error_code") or "network_error",
-                    "steps": steps,
-                })
-                task.status = "failed"
-                task.stage = "failed"
-                task.error = "服务重启，上传任务中断，请重试"
-                task.speed = ""
-                task.eta = ""
+                act = dict(task.activity or {}, finished_at=now)
+                if subtitle_busy(task):
+                    act["subtitle_status"] = "uncertain"
+                state = submission_state(task)
+                act["submission_state"] = state
+                if state == "confirmed":
+                    task.status = task.stage = "completed"
+                    task.progress = 1
+                    act["warnings"] = [*(act.get("warnings") or []), "服务重启，稿件已提交，请核对平台字幕状态"]
+                else:
+                    stage = task.stage
+                    steps = dict(act.get("steps") or {})
+                    if stage in steps and steps[stage].get("status") == "running":
+                        steps[stage] = dict(steps[stage], status="failed", finished_at=now)
+                    act.update(failed_stage=stage, error_code="network_error", steps=steps)
+                    task.status = task.stage = "failed"
+                    task.error = ("投稿结果未知，请先在创作后台核对，已阻止重复提交" if state == "uncertain"
+                                  else "服务重启，上传任务中断，请重试")
+                task.speed = task.eta = ""
                 task.activity = act
             if rows:
                 session.commit()
+                bus.mark_stats_dirty()
 
     def _prune_orphan_tmp(self, settings: Settings) -> None:
         root = settings.tmp_dir / "uploads"
         if not root.is_dir():
             return
         for entry in root.iterdir():
-            if entry.is_dir():
+            if entry.name.isdigit() and entry.is_dir() and entry.resolve() == entry.absolute():
                 shutil.rmtree(entry, ignore_errors=True)
 
     def _dispatch_loop(self) -> None:
-        sm = get_sessionmaker()
         while not self._stop.is_set():
             self._wake.clear()
             try:
-                settings = get_settings()
-                max_global = max(1, int(settings.upload.concurrency))
-                max_per_platform = max(1, int(settings.upload.per_platform_concurrency))
-                dispatched = False
-
-                with self._lock:
-                    running_total = len(self._running)
-                    platform_counts: dict[str, int] = {}
-                    for plat in self._running.values():
-                        platform_counts[plat] = platform_counts.get(plat, 0) + 1
-
-                if running_total < max_global:
-                    with sm() as session:
-                        candidates = session.scalars(
-                            select(UploadTask)
-                            .where(UploadTask.status == "pending")
-                            .order_by(UploadTask.id)
-                            .limit(20)
-                        ).all()
-                        for task in candidates:
-                            if running_total >= max_global:
-                                break
-                            if platform_counts.get(task.platform, 0) >= max_per_platform:
-                                continue
-                            with self._lock:
-                                if task.id in self._running or task.id in self._cancels:
-                                    continue
-                                cancel_ev = threading.Event()
-                                self._cancels[task.id] = cancel_ev
-                                self._running[task.id] = task.platform
-                            task.status = "running"
-                            task.stage = "validate"
-                            task.error = ""
-                            session.commit()
-                            publish_upload(session, task)
-                            self._executor.submit(self._run_task, task.id)
-                            running_total += 1
-                            platform_counts[task.platform] = platform_counts.get(task.platform, 0) + 1
-                            dispatched = True
-                if dispatched:
-                    continue
-            except Exception:  # noqa: BLE001
+                while not self._stop.is_set() and self._dispatch_one():
+                    pass
+            except Exception:
                 log.exception("上传任务调度异常")
             self._wake.wait(timeout=1.5)
 
-    def _run_task(self, task_id: int) -> None:
+    def _dispatch_one(self) -> bool:
+        settings = get_settings()
+        with lifecycle_lock, get_sessionmaker()() as session:
+            with self._lock:
+                if self._stop.is_set() or len(self._running) >= settings.upload.concurrency:
+                    return False
+                platforms = list(self._running.values())
+                # Only one Chromium context can own a persistent account profile.
+                full = {
+                    p for p in platforms
+                    if platforms.count(p) >= settings.upload.per_platform_concurrency or has_profile(settings, p)
+                }
+                task = session.scalar(select(UploadTask).where(
+                    UploadTask.status == "pending",
+                    UploadTask.platform.not_in(full),
+                    UploadTask.id.not_in(list(self._running)),
+                ).order_by(UploadTask.id).limit(1))
+                if task is None:
+                    return False
+                try:
+                    validate_task(settings, task)
+                except UploadError as exc:
+                    task.status = task.stage = "failed"
+                    task.error = exc.message
+                    task.activity = dict(task.activity or {}, failed_stage="validate", error_code=exc.code,
+                                         finished_at=iso_utc(utcnow()))
+                    session.commit()
+                    publish_upload(session, task)
+                    return True
+                task.execution_id = task.execution_id or uuid4().hex
+                task.status = "running"
+                task.stage = "validate"
+                task.error = ""
+                session.commit()
+                self._cancels[task.id] = threading.Event()
+                self._running[task.id] = task.platform
+                try:
+                    self._executor.submit(self._run_task, task.id, task.execution_id)
+                except RuntimeError:
+                    self._cancels.pop(task.id, None)
+                    self._running.pop(task.id, None)
+                    task.status = task.stage = "pending"
+                    session.commit()
+                    raise
+                publish_upload(session, task)
+                return True
+
+    def _run_task(self, task_id: int, execution_id: str) -> None:
         settings = get_settings()
         sm = get_sessionmaker()
         with self._lock:
@@ -299,28 +376,43 @@ class UploadWorker:
             return
 
         loc_task_id: int | None = None
-        work_dir = task_work_dir(settings, task_id)
-        screenshots_dir = task_screenshots_dir(settings, task_id)
+        work_dir = task_work_dir(settings, task_id, execution_id)
+        screenshots_dir = task_screenshots_dir(settings, task_id, execution_id)
+
+        def current(session):
+            row = session.get(UploadTask, task_id)
+            if row is None or row.execution_id != execution_id or row.status != "running":
+                raise UploadCancelled()
+            return row
 
         def flush_snapshot(snap: dict[str, Any]) -> None:
-            with sm() as sess:
-                row = sess.get(UploadTask, task_id)
-                if row is None or row.status in ("completed", "canceled"):
-                    return
+            with lifecycle_lock, sm() as sess:
+                row = current(sess)
+                activity = snap["activity"]
+                activity["account_revision"] = (row.activity or {}).get("account_revision")
+                if activity["submission_state"] == "uncertain" and submission_state(row) == "not_submitted":
+                    if cancel.is_set():
+                        raise UploadCancelled()
+                    validate_task(get_settings(), row)
+                    if activity["account_revision"] != account_revision(settings, row.platform):
+                        raise UploadError("cookies_expired", "平台账号已更改，已中止提交")
+                if receipt := activity.get("receipt"):
+                    row.remote_id = receipt["remote_id"]
+                    row.remote_url = receipt["remote_url"]
+                    row.remote_status = receipt["remote_status"]
                 row.stage = snap["stage"]
                 row.progress = snap["progress"]
                 row.speed = snap["speed"]
                 row.eta = snap["eta"]
-                row.activity = snap["activity"]
+                row.activity = activity
                 sess.commit()
-                publish_upload(sess, row)
+                publish_upload(sess, row, progress=True)
 
         reporter = ProgressReporter(task_id, on_flush=flush_snapshot)
         try:
-            with sm() as session:
-                task = session.get(UploadTask, task_id)
-                if task is None:
-                    return
+            with lifecycle_lock, sm() as session:
+                task = current(session)
+                validate_task(settings, task)
                 loc_task_id = task.localization_task_id
                 if loc_task_id is not None:
                     register_artifact_reader(loc_task_id)
@@ -331,7 +423,6 @@ class UploadWorker:
                 )
                 if video is None:
                     raise UploadError("invalid_media", "源视频已不存在")
-
                 task_platform = task.platform
                 task_language = task.language
                 task_video_source = task.video_source
@@ -343,19 +434,22 @@ class UploadWorker:
                 task_auto_meta = bool(task.auto_generate_metadata)
                 meta = dict(task.metadata_json or {})
                 video_url = video.url
-
                 source_video, _, source_sub_text, source_cover = resolve_upload_assets(
-                    settings,
-                    session,
-                    video,
-                    localization_task_id=loc_task_id,
-                    subtitle_id=task_subtitle_id,
-                    video_source=task_video_source,
-                    subtitle_source=task_subtitle_source,
-                    subtitle_mode=task_subtitle_mode,
-                    language=task_language,
+                    settings, session, video, localization_task_id=loc_task_id,
+                    subtitle_id=task_subtitle_id, video_source=task_video_source,
+                    subtitle_source=task_subtitle_source, subtitle_mode=task_subtitle_mode, language=task_language,
                 )
 
+            if cancel.is_set():
+                raise UploadCancelled()
+            reporter.begin_stage("validate", overall=0.01)
+            readiness = check_platform_readiness(settings, task_platform, live=False)
+            if not readiness["ready"]:
+                code = "playwright_missing" if not readiness["browser_ready"] else "cookies_missing"
+                raise UploadError(code, "，".join(readiness["issues"]) or "上传账号尚未就绪")
+            revision = (task.activity or {}).get("account_revision")
+            if not revision or revision != account_revision(settings, task_platform):
+                raise UploadError("cookies_expired", "无法确认排队时的账号，请核对当前账号后重试")
             if cancel.is_set():
                 raise UploadCancelled()
 
@@ -366,7 +460,8 @@ class UploadWorker:
                     video_obj = session.scalar(
                         select(Video).options(selectinload(Video.tags)).where(Video.id == video.id)
                     )
-                    assert video_obj is not None
+                    if video_obj is None:
+                        raise UploadError("invalid_media", "源视频已不存在")
                     generated = generate_metadata(
                         settings,
                         video_obj,
@@ -379,11 +474,11 @@ class UploadWorker:
                         cancel=cancel,
                     )
                 meta = generated
-                with sm() as session:
-                    if row := session.get(UploadTask, task_id):
-                        row.metadata_json = meta
-                        session.commit()
-                        publish_upload(session, row)
+                with lifecycle_lock, sm() as session:
+                    row = current(session)
+                    row.metadata_json = meta
+                    session.commit()
+                    publish_upload(session, row, progress=True)
                 reporter.finish_stage("generate_metadata", overall=0.14, detail={"title": meta.get("title")})
             else:
                 meta = sanitize_metadata(
@@ -434,69 +529,61 @@ class UploadWorker:
                 reporter=reporter,
             )
             result = uploader.upload(ctx)
+            if (task_visibility == "scheduled" and task_platform in {"youtube", "douyin"}
+                    and not result.extra.get("schedule_verified")):
+                raise UploadError("platform_rejected", "未能确认平台定时结果，请核对创作后台")
+            reporter.record_submission(result)
             reporter.mark_completed()
-            snap = reporter.snapshot()
-            with sm() as session:
-                if row := session.get(UploadTask, task_id):
-                    row.status = "completed"
-                    row.stage = "completed"
-                    row.progress = 1.0
-                    row.speed = ""
-                    row.eta = ""
-                    row.remote_id = result.remote_id
-                    row.remote_url = result.remote_url
-                    row.remote_status = result.remote_status
-                    row.error = ""
-                    row.activity = snap["activity"]
-                    session.commit()
-                    publish_upload(session, row)
-            reporter.log("info", "上传完成: platform=%s remote_id=%s", task_platform, result.remote_id or "-")
+            self._finish(task_id, execution_id, "completed", "", reporter)
         except UploadCancelled:
-            reporter.mark_canceled()
-            snap = reporter.snapshot()
-            with sm() as session:
-                if row := session.get(UploadTask, task_id):
-                    row.status = "canceled"
-                    row.stage = "canceled"
-                    row.speed = ""
-                    row.eta = ""
-                    row.activity = snap["activity"]
-                    session.commit()
-                    publish_upload(session, row)
-            reporter.log("info", "上传任务已取消")
+            self._finish(task_id, execution_id, "canceled", "", reporter)
         except UploadError as exc:
-            reporter.mark_failed(reporter.stage, exc.code)
-            snap = reporter.snapshot()
-            with sm() as session:
-                if row := session.get(UploadTask, task_id):
-                    row.status = "failed"
-                    row.stage = "failed"
-                    row.speed = ""
-                    row.eta = ""
-                    row.error = exc.message
-                    row.activity = snap["activity"]
-                    session.commit()
-                    publish_upload(session, row)
-            reporter.log("warning", "上传失败 [%s]: %s", exc.code, exc.message)
-        except Exception as exc:  # noqa: BLE001
-            log.exception("[upload #%d] 未预期上传异常", task_id)
-            reporter.mark_failed(reporter.stage, "platform_rejected")
-            snap = reporter.snapshot()
-            with sm() as session:
-                if row := session.get(UploadTask, task_id):
-                    row.status = "failed"
-                    row.stage = "failed"
-                    row.speed = ""
-                    row.eta = ""
-                    row.error = f"{type(exc).__name__}: {exc}"
-                    row.activity = snap["activity"]
-                    session.commit()
-                    publish_upload(session, row)
+            self._finish(task_id, execution_id, "failed", exc.message, reporter, exc.code)
+        except Exception as exc:
+            log.error("[upload #%d] 未预期上传异常: %s", task_id, type(exc).__name__)
+            self._finish(task_id, execution_id, "failed", type(exc).__name__, reporter, "platform_rejected")
         finally:
             if loc_task_id is not None:
                 release_artifact_reader(loc_task_id)
             shutil.rmtree(work_dir, ignore_errors=True)
             with self._lock:
-                self._cancels.pop(task_id, None)
-                self._running.pop(task_id, None)
+                if self._cancels.get(task_id) is cancel:
+                    self._cancels.pop(task_id, None)
+                    self._running.pop(task_id, None)
             self.wake()
+
+    @staticmethod
+    def _finish(task_id: int, execution_id: str, status: str, error: str, reporter: ProgressReporter,
+                code: str = "") -> None:
+        with lifecycle_lock, get_sessionmaker()() as session:
+            row = session.get(UploadTask, task_id)
+            if row is None or row.execution_id != execution_id or row.status != "running":
+                return
+            state = submission_state(row)
+            act = dict(row.activity or {}, finished_at=iso_utc(utcnow()), submission_state=state)
+            stage = reporter.stage if reporter.stage != "pending" else "validate"
+            if status != "completed":
+                steps = dict(act.get("steps") or {})
+                if steps.get(stage, {}).get("status") == "running":
+                    steps[stage] = dict(steps[stage], status=status, finished_at=act["finished_at"])
+                act["steps"] = steps
+                if state == "confirmed":
+                    status = "completed"
+                    act["warnings"] = [*(act.get("warnings") or []), "稿件已提交，后续处理被中断，请核对平台状态"]
+                    if act.get("subtitle_status") == "pending":
+                        act["subtitle_status"] = "uncertain"
+                    error = ""
+                elif state == "uncertain":
+                    status = "failed"
+                    error = "提交结果未知，请先到创作后台核对，已阻止重复投稿。" + error
+                if status == "failed":
+                    act.update(failed_stage=stage, error_code=code or "network_error")
+            row.status = row.stage = status
+            if status == "completed":
+                row.progress = 1.0
+            row.speed = row.eta = ""
+            row.error = error
+            row.activity = act
+            session.commit()
+            publish_upload(session, row)
+            reporter.log("info" if status == "completed" else "warning", "上传结束: %s %s", status, error)

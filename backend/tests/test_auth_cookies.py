@@ -24,6 +24,16 @@ def _make_cookie(domain, name="SESSDATA", value="x"):
 
 
 class TestDomainFilter:
+    def test_failed_cookie_replacement_preserves_original_account(self, settings):
+        cookies_mod.save_text(settings, "douyin", ".douyin.com\tTRUE\t/\tTRUE\t0\tsessionid\toriginal\n")
+        path = cookies_mod.cookie_path(settings, "douyin")
+        with pytest.raises(OSError, match="full"):
+            with cookies_mod._cookie_replacement(path) as tmp:
+                tmp.write_bytes(b"incomplete")
+                raise OSError("disk full")
+        assert cookies_mod.cookie_jar(settings, "douyin") == {"sessionid": "original"}
+        assert list(path.parent.iterdir()) == [path]
+
     def test_save_text_keeps_only_platform_domains(self, settings):
         text = "\n".join([
             "# Netscape HTTP Cookie File",

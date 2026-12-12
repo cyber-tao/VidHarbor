@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -63,9 +64,11 @@ def _detect_playwright_browser(channel: str = "auto") -> tuple[bool, bool, str]:
             continue
         for entry in root.iterdir():
             if entry.is_dir() and entry.name.startswith("chromium"):
-                return True, True, entry.name
-    if shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome"):
-        return True, True, "system-path"
+                names = {"chrome", "chrome.exe", "Chromium", "headless_shell", "headless_shell.exe",
+                         "chrome-headless-shell", "chrome-headless-shell.exe"}
+                if any(file.name in names and file.is_file() and os.access(file, os.X_OK)
+                       for file in entry.glob("**/*")):
+                    return True, True, entry.name
     return True, False, "已安装 playwright，但尚未下载 Chromium（请运行 playwright install chromium）"
 
 
@@ -139,8 +142,13 @@ def check_bilibili_live(settings: Settings) -> dict[str, Any]:
 
 def check_platform_readiness(settings: Settings, platform: str, *, live: bool = False) -> dict[str, Any]:
     cap = get_capabilities(platform)
+    revision = cookies_mod.account_revision(settings, platform)
+    changing = browser_login.account_changing(platform)
     cookie_path = settings.cookie_file_for(platform)
-    jar = cookies_mod.cookie_jar(settings, platform)
+    jar = {
+        c.name: c.value for c in cookies_mod.read_cookies_full(cookie_path, platform)
+        if c.expires <= 0 or c.expires > time.time()
+    }
     cookies_valid_shape, missing_keys = _has_required_cookies(platform, jar)
     browser_profile_saved = browser_login.has_profile(settings, platform)
     has_profile_auth = cap.engine == "playwright" and browser_profile_saved
@@ -187,17 +195,8 @@ def check_platform_readiness(settings: Settings, platform: str, *, live: bool = 
                     if live_message not in issues:
                         issues.append(live_message)
                 else:
-                    live_ok = True
-                    if has_profile_auth:
-                        live_message = "已保存持久化浏览器会话（上传时将自动复用完整登录态）"
-                    else:
-                        live_message = (
-                            f"已检测到有效格式的登录 Cookies（{probe.detail}）"
-                            if probe.detail
-                            else "已检测到有效格式的登录 Cookies（浏览器上传时将验证页面登录态）"
-                        )
-                        if platform == "douyin":
-                            live_message += "；建议改用「浏览器登录」扫码保存完整会话"
+                    live_message = probe.detail or "尚未确认平台账号登录状态"
+                    issues.append(live_message)
             else:
                 live_ok = False
                 live_message = issues[0] if issues else "Cookies 无效"
@@ -209,7 +208,13 @@ def check_platform_readiness(settings: Settings, platform: str, *, live: bool = 
         ((bool(jar) and cookies_valid_shape) or has_profile_auth)
         and (cap.engine != "playwright" or (playwright_installed and browser_ready))
     )
-    if live and live_ok is False:
+    if live and live_ok is not True:
+        ready = False
+    if changing or browser_login.account_changing(platform) or revision != cookies_mod.account_revision(settings, platform):
+        issues.append("正在切换平台账号")
+        nickname = ""
+        live_message = issues[-1]
+        live_ok = None
         ready = False
 
     return {
@@ -220,6 +225,9 @@ def check_platform_readiness(settings: Settings, platform: str, *, live: bool = 
         "cookies_count": len(jar),
         "cookies_valid_shape": cookies_valid_shape or has_profile_auth,
         "browser_profile_saved": browser_profile_saved,
+        "account_revision": revision,
+        "account_source": ("profile" if has_profile_auth else "none" if not cookie_path else
+                           "platform" if cookie_path == cookies_mod.cookie_path(settings, platform) else "global"),
         "playwright_installed": playwright_installed,
         "browser_ready": browser_ready,
         "browser_detail": browser_detail,

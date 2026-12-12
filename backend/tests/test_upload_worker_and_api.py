@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import json
-import shutil
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -91,6 +90,233 @@ def sample_assets(isolated_env):
 
 
 class TestUploadsAPIAndWorker:
+    def test_stale_editor_retry_or_delete_cannot_change_a_newer_public_task(self, client, sample_assets, monkeypatch):
+        body = {
+            "platform": "youtube", "visibility": "private",
+            "video_id": sample_assets["video_id"], "localization_task_id": sample_assets["localization_id"],
+        }
+        source = client.get(f"/api/uploads/sources/{body['video_id']}").json()["video"]
+        stale = {**body, "expected_video_created_at": "2000-01-01T00:00:00.000000+00:00"}
+        assert client.post("/api/uploads", json=stale).status_code == 409
+        body["expected_video_created_at"] = source["created_at"]
+        initial = client.post("/api/uploads", json=body).json()["upload"]
+        path = f"/api/uploads/{initial['id']}"
+        assert client.delete(path, params={"expected_execution_id": initial["execution_id"]}).status_code == 202
+        private = client.get(path).json()["upload"]
+        first = {"expected_updated_at": private["updated_at"], "expected_execution_id": private["execution_id"]}
+        public = client.put(path, json={**first, "visibility": "public"}).json()["upload"]
+        assert public["visibility"] == "public" and public["updated_at"] != private["updated_at"]
+        assert client.post(path + "/retry", json=first).status_code == 409
+        assert client.put(path, json={**first, "visibility": "private"}).status_code == 409
+        assert client.delete(path, params={**first, "intent": "delete"}).status_code == 409
+        assert client.post(path + "/upload-subtitle", params=first).status_code == 409
+        fresh = {**first, "expected_updated_at": public["updated_at"]}
+        retried = client.post(path + "/retry", json=fresh).json()["upload"]
+        assert retried["execution_id"] != first["expected_execution_id"]
+        assert client.delete(path, params={"expected_execution_id": first["expected_execution_id"]}).status_code == 409
+        assert client.get(path).json()["upload"]["status"] == "pending"
+        assert client.delete(path).status_code == 202
+        emitted = []
+        monkeypatch.setattr("app.api.uploads.bus.publish", lambda event, data: emitted.append((event, data)))
+        assert client.delete(path + "?intent=delete").status_code == 200
+        assert any(event == "upload" and data.get("deleted")
+                   and data["execution_id"] == retried["execution_id"] and data["created_at"] == initial["created_at"]
+                   for event, data in emitted)
+
+    def test_account_revision_survives_refresh_but_guards_preview_batch_retry_and_subtitles(self, client, sample_assets):
+        from app.auth import cookies
+
+        settings = config.get_settings()
+        cookies.save_text(settings, "bilibili", ".bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\taccount-A\n")
+        ready = client.get("/api/uploads/platforms").json()["readiness"]
+        original = ready["bilibili"]["account_revision"]
+        assert original and "account-A" not in original
+        cookies.save_playwright_cookies(settings, "bilibili", [
+            {"domain": ".bilibili.com", "name": "SESSDATA", "value": "refreshed"},
+        ])
+        assert cookies.account_revision(settings, "bilibili") == original
+        body = {
+            "platform": "bilibili", "visibility": "public", "account_revision": original,
+            "video_id": sample_assets["video_id"], "localization_task_id": sample_assets["localization_id"],
+        }
+        task = client.post("/api/uploads", json=body).json()["upload"]
+        assert task["account_revision"] == original
+        path = f"/api/uploads/{task['id']}"
+        assert client.delete(path).status_code == 202
+        cookies.save_text(settings, "bilibili", ".bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\taccount-B\n")
+        new = client.get("/api/uploads/platforms").json()["readiness"]["bilibili"]["account_revision"]
+        assert new != original
+        assert client.post("/api/uploads", json=body).status_code == 409
+        batch = {**body, "platforms": ["youtube", "bilibili"], "platform_overrides": {
+            "youtube": {"account_revision": ready["youtube"]["account_revision"]},
+            "bilibili": {"account_revision": original},
+        }}
+        assert client.post("/api/uploads", json=batch).status_code == 409
+        assert client.get(f"/api/uploads?video_id={sample_assets['video_id']}").json()["total"] == 1
+        assert client.post(path + "/retry").status_code == 409
+        assert client.post(path + "/retry", json={"account_revision": original}).status_code == 409
+        retried = client.post(path + "/retry", json={"account_revision": new}).json()["upload"]
+        assert retried["account_revision"] == new
+        with get_sessionmaker()() as session:
+            row = session.get(UploadTask, task["id"])
+            row.status = row.stage = "completed"
+            row.remote_id = "BVtest"
+            row.remote_status = "submitted"
+            session.commit()
+        cookies.rotate_account(settings, "bilibili")
+        assert client.post(path + "/upload-subtitle").status_code == 409
+
+    def test_disabled_native_schedule_rejected_on_create_edit_and_old_pending(self, client, sample_assets, monkeypatch):
+        for platform in ("youtube", "douyin"):
+            body = {
+                "video_id": sample_assets["video_id"], "localization_task_id": sample_assets["localization_id"],
+                "platform": platform, "visibility": "scheduled", "scheduled_at": "2090-12-23T15:40:00Z",
+            }
+            assert client.post("/api/uploads", json=body).status_code == 422
+            body["visibility"] = "private"
+            item = client.post("/api/uploads", json=body).json()["upload"]
+            path = f"/api/uploads/{item['id']}"
+            assert item["scheduled_at"] is None
+            assert client.delete(path + "?intent=delete").status_code == 409
+            assert client.delete(path).status_code == 202
+            assert client.delete(path).status_code == 409
+            assert client.delete(path + "?intent=cancel").status_code == 409
+            assert client.put(path, json={"visibility": "scheduled", "scheduled_at": body["scheduled_at"]}).status_code == 422
+            with get_sessionmaker()() as session:
+                row = session.get(UploadTask, item["id"])
+                row.execution_id = ""
+                row.visibility = "scheduled"
+                row.status = row.stage = "pending"
+                row.scheduled_at = datetime(2090, 12, 23, 15, 40)
+                session.commit()
+            worker = client.app.state.upload_worker
+            monkeypatch.setattr(worker._executor, "submit", lambda *_: pytest.fail("old schedule must not execute"))
+            assert worker._dispatch_one()
+            snap = client.get(path).json()["upload"]
+            assert snap["status"] == "failed" and snap["can_edit"] and not snap["can_retry"]
+            assert client.post(path + "/retry").status_code == 422
+            assert client.delete(path + "?intent=delete").status_code == 200
+
+    def test_batch_schedule_canonical_time_and_atomic_validation(self, client, sample_assets, restore_settings_overlay):
+        assert client.put("/api/settings", json={"upload": {"enable_youtube_scheduling": True}}).status_code == 200
+        caps = {p["platform"]: p for p in client.get("/api/uploads/platforms").json()["platforms"]}
+        assert "scheduled" in caps["youtube"]["visibilities"]
+        assert "scheduled" not in caps["youtube"]["guarded_visibilities"]
+        assert "scheduled" not in caps["douyin"]["visibilities"]
+        target = (datetime.now(timezone.utc) + timedelta(days=1)).replace(second=0, microsecond=0)
+        local = target.astimezone(timezone(timedelta(hours=8))).isoformat()
+        overrides = {
+            "bilibili": {"visibility": "scheduled", "scheduled_at": local},
+            "youtube": {"visibility": "scheduled", "scheduled_at": "2090-01-03T12:00:00"},
+        }
+        body = {"video_id": sample_assets["video_id"], "localization_task_id": sample_assets["localization_id"],
+                "platforms": ["bilibili", "youtube"], "platform_overrides": overrides}
+        assert client.post("/api/uploads", json=body).status_code == 422
+        assert client.get(f"/api/uploads?video_id={sample_assets['video_id']}").json()["total"] == 0
+        overrides["youtube"]["scheduled_at"] = target.isoformat()
+        response = client.post("/api/uploads", json=body)
+        assert response.status_code == 202
+        for item in response.json()["uploads"]:
+            path = f"/api/uploads/{item['id']}"
+            assert datetime.fromisoformat(item["scheduled_at"]) == target
+            assert client.get(path).json()["upload"]["scheduled_at"] == item["scheduled_at"]
+            assert client.delete(path + "?intent=cancel").status_code == 202
+            visibility = "draft" if item["platform"] == "bilibili" else "private"
+            assert client.put(path, json={"visibility": visibility}).json()["upload"]["scheduled_at"] is None
+            assert client.put(path, json={"visibility": "scheduled"}).status_code == 422
+
+    def test_pending_cancel_and_account_mutation_are_serialized(self, client, sample_assets, monkeypatch):
+        monkeypatch.setattr("app.auth.browser_login.start_login", lambda *a: pytest.fail("unexpected browser launch"))
+        result = client.post("/api/uploads", json={
+            "video_id": sample_assets["video_id"], "localization_task_id": sample_assets["localization_id"],
+            "platform": "douyin",
+        }).json()["upload"]
+        assert client.delete("/api/auth/cookies/douyin").status_code == 409
+        assert client.post("/api/auth/browser-login/douyin").status_code == 409
+        path = f"/api/uploads/{result['id']}"
+        assert client.delete(path + "?intent=cancel").status_code == 202
+        assert not client.app.state.upload_worker._dispatch_one()
+        assert client.get(path).json()["upload"]["status"] == "canceled"
+
+    @pytest.mark.parametrize("outcome", ["cancel", "timeout", "receipt", "reused_id", "unready"])
+    def test_submission_boundary_and_late_writes(self, client, sample_assets, monkeypatch, outcome):
+        from app.uploader.base import UploadCancelled
+
+        item = client.post("/api/uploads", json={
+            "video_id": sample_assets["video_id"], "localization_task_id": sample_assets["localization_id"],
+            "platform": "bilibili", "visibility": "public",
+        }).json()["upload"]
+        path = f"/api/uploads/{item['id']}"
+        worker = client.app.state.upload_worker
+        submissions = []
+        monkeypatch.setattr("app.uploader.worker.check_platform_readiness", lambda *a, **kw: {
+            "ready": outcome != "unready", "browser_ready": True, "issues": ["Account not ready"],
+        })
+
+        def prepare(**kw):
+            assert outcome != "unready"
+            return PreparedMedia(video_path=kw["source_video"])
+
+        monkeypatch.setattr("app.uploader.worker.prepare_media", prepare)
+
+        class FakeUploader:
+            @staticmethod
+            def upload(ctx):
+                if outcome == "reused_id":
+                    with get_sessionmaker()() as session:
+                        row = session.get(UploadTask, item["id"])
+                        row.execution_id = "a" * 32
+                        row.status = row.stage = "pending"
+                        session.commit()
+                if outcome == "cancel":
+                    assert worker.cancel(item["id"])
+                ctx.begin_submission()
+                submissions.append(ctx.task_id)
+                assert not worker.cancel(item["id"])
+                if outcome == "timeout":
+                    raise UploadError("network_error", "timeout")
+                ctx.reporter.record_submission(UploadResult(remote_id="BVdemo", remote_status="submitted"))
+                raise UploadCancelled()
+
+        monkeypatch.setattr("app.uploader.worker.get_uploader", lambda p: FakeUploader())
+        dispatch = []
+        monkeypatch.setattr(worker._executor, "submit", lambda *args: dispatch.append(args))
+        assert worker._dispatch_one()
+        fn, task_id, execution_id = dispatch.pop()
+        fn(task_id, execution_id)
+        result = client.get(path).json()["upload"]
+        if outcome == "reused_id":
+            assert result["status"] == "pending" and not submissions
+        elif outcome == "cancel":
+            assert result["status"] == "canceled" and not submissions and result["can_retry"]
+        elif outcome == "unready":
+            assert result["error_code"] == "cookies_missing" and result["failed_stage"] == "validate"
+        else:
+            assert submissions == [item["id"]]
+            assert not result["can_retry"] and not result["can_edit"]
+            assert client.post(path + "/retry").status_code == 409
+            assert client.put(path, json={"visibility": "draft"}).status_code == 409
+            if outcome == "timeout":
+                assert result["needs_review"] and result["submission_state"] == "uncertain"
+            else:
+                assert result["status"] == "completed" and result["remote_id"] == "BVdemo"
+                assert result["can_retry_subtitle"]
+
+    def test_restart_retains_unknown_receipts_and_blocks_draft_subtitles(self, client, sample_assets):
+        worker = client.app.state.upload_worker
+        with get_sessionmaker()() as session:
+            rows = [UploadTask(video_id=sample_assets["video_id"], platform="bilibili", status="running",
+                               visibility="draft", stage="submit", activity={"steps": {"submit": {"status": "running"}}}),
+                    UploadTask(video_id=sample_assets["video_id"], platform="bilibili", status="running",
+                               visibility="draft", remote_id="1234", remote_status="draft", stage="upload_subtitle")]
+            session.add_all(rows)
+            session.commit()
+        worker._recover_interrupted(config.get_settings())
+        unknown, draft = [client.get(f"/api/uploads/{row.id}").json()["upload"] for row in rows]
+        assert unknown["needs_review"] and not unknown["can_retry"]
+        assert draft["status"] == "completed" and not draft["can_retry_subtitle"]
+        assert client.post(f"/api/uploads/{draft['id']}/upload-subtitle").status_code == 409
+
     def test_platforms_and_sources_endpoints(self, client, sample_assets):
         res = client.get("/api/uploads/platforms")
         assert res.status_code == 200
@@ -203,10 +429,13 @@ class TestUploadsAPIAndWorker:
         monkeypatch.setattr("app.uploader.worker.get_uploader", lambda p: _FakeUploader())
 
         worker = client.app.state.upload_worker
-        import threading
-        worker._cancels[task_id] = threading.Event()
-        worker._running[task_id] = "youtube"
-        worker._run_task(task_id)
+        monkeypatch.setattr("app.uploader.worker.check_platform_readiness", lambda *a, **kw: {"ready": True})
+        calls = []
+        monkeypatch.setattr(worker._executor, "submit", lambda *args: calls.append(args))
+        assert worker._dispatch_one()
+        fn, tid, execution_id = calls.pop()
+        assert tid == task_id
+        fn(tid, execution_id)
 
         assert _artifact_readers[sample_assets["localization_id"]] == 0
         detail = client.get(f"/api/uploads/{task_id}").json()["upload"]
@@ -260,6 +489,8 @@ class TestUploadsAPIAndWorker:
         sub_res = client.post(f"/api/uploads/{task_id}/upload-subtitle")
         assert sub_res.status_code == 202
         assert sub_res.json()["detail"]["cid"] == 222
+        assert sub_res.json()["upload"]["subtitle_status"] == "confirmed"
+        assert client.post(f"/api/uploads/{task_id}/upload-subtitle").status_code == 409
 
         # Create screenshot dir and verify delete_video cleans it up
         sdir = data_dir / "uploads" / str(task_id)

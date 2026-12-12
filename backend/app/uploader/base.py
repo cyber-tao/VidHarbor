@@ -125,6 +125,7 @@ class ProgressReporter:
         self.speed = ""
         self.eta = ""
         self.activity: dict[str, Any] = {
+            "submission_state": "not_submitted",
             "started_at": act.get("started_at") or iso_utc(utcnow()),
             "finished_at": None,
             "failed_stage": None,
@@ -226,6 +227,8 @@ class ProgressReporter:
             })
             if detail:
                 entry["detail"] = {**dict(entry.get("detail") or {}), **detail}
+            if stage == "upload_subtitle" and self.activity.get("subtitle_status") in {"deferred", "uncertain"}:
+                entry["status"] = self.activity["subtitle_status"]
             steps[stage] = entry
         self._emit(force=True)
 
@@ -237,6 +240,24 @@ class ProgressReporter:
             if msg not in self.activity["warnings"]:
                 self.activity["warnings"].append(msg)
         self.log("warning", "%s", msg)
+        self._emit(force=True)
+
+    def record_submission(self, receipt: UploadResult | None = None) -> None:
+        """Flush before the irreversible action, then persist its receipt before ancillary work."""
+        with self._lock:
+            self.activity["submission_state"] = "uncertain" if receipt is None else "confirmed"
+            if receipt is not None:
+                self.activity["receipt"] = {
+                    "remote_id": receipt.remote_id,
+                    "remote_url": receipt.remote_url,
+                    "remote_status": receipt.remote_status,
+                    "schedule_verified": receipt.extra.get("schedule_verified") is True,
+                }
+        self._emit(force=True)
+
+    def record_subtitle(self, state: str) -> None:
+        with self._lock:
+            self.activity["subtitle_status"] = state
         self._emit(force=True)
 
     def add_screenshot(self, filename: str, stage: str, label: str = "") -> None:
@@ -261,38 +282,10 @@ class ProgressReporter:
             self.activity["error_code"] = ""
         self._emit(force=True)
 
-    def mark_failed(self, stage: str, error_code: str = "") -> None:
-        now = iso_utc(utcnow())
+    def record_rejection(self) -> None:
+        """Only a definitive refusal from the platform makes a full retry safe."""
         with self._lock:
-            failed_stage = stage or self.stage
-            self.stage = "failed"
-            self.speed = ""
-            self.eta = ""
-            self.activity["finished_at"] = now
-            self.activity["failed_stage"] = failed_stage
-            self.activity["error_code"] = error_code
-            steps = self.activity["steps"]
-            if failed_stage in steps:
-                entry = dict(steps[failed_stage])
-                entry["status"] = "failed"
-                entry["finished_at"] = now
-                steps[failed_stage] = entry
-        self._emit(force=True)
-
-    def mark_canceled(self, stage: str = "") -> None:
-        now = iso_utc(utcnow())
-        with self._lock:
-            active_stage = stage or self.stage
-            self.stage = "canceled"
-            self.speed = ""
-            self.eta = ""
-            self.activity["finished_at"] = now
-            steps = self.activity["steps"]
-            if active_stage in steps and steps[active_stage].get("status") == "running":
-                entry = dict(steps[active_stage])
-                entry["status"] = "canceled"
-                entry["finished_at"] = now
-                steps[active_stage] = entry
+            self.activity["submission_state"] = "not_submitted"
         self._emit(force=True)
 
     def log(self, level: str, message: str, *args: Any) -> None:
@@ -320,6 +313,10 @@ class UploadContext:
     def check_cancel(self) -> None:
         if self.cancel.is_set():
             raise UploadCancelled()
+
+    def begin_submission(self) -> None:
+        self.check_cancel()
+        self.reporter.record_submission()
 
 
 class PlatformUploader(ABC):

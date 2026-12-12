@@ -40,7 +40,9 @@ def invalidate_cache(platform: str | None = None) -> None:
 
 
 def _cookie_mtime_ns(settings: Settings, platform: str) -> int:
-    path = cookies_mod.cookie_path(settings, platform)
+    path = settings.cookie_file_for(platform)
+    if not path:
+        return 0
     try:
         return path.stat().st_mtime_ns if path.exists() else 0
     except OSError:
@@ -226,7 +228,7 @@ def probe_account(settings: Settings, platform: str, *, force_refresh: bool = Fa
     if prober is None:
         return AccountProbe(None, "", "")
 
-    jar = dict(cookies_mod.read_pairs(settings, platform))
+    jar = cookies_mod.cookie_jar(settings, platform)
     if not jar:
         return AccountProbe(False, "", "未导入 Cookies")
 
