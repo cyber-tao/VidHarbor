@@ -8,7 +8,8 @@ VidHarbor is a single-process Python 3.11+ (`FastAPI` + `uvicorn`) and Vue 3 SPA
 | --- | --- |
 | `backend/app/main.py` | FastAPI lifespan management, startup dependency self-checks, API router registration, and static SPA fallback |
 | `backend/app/config.py` | Three-tier settings resolution (`config.toml` < `VIDHARBOR_*` env vars < SQLite `app_settings`), cookie file resolution, and timezone parsing |
-| `backend/app/db.py` & `models.py` | SQLAlchemy 2.0 engine (`check_same_thread=False`, `busy_timeout=5000`) and tables for videos, subtitles, tags, download tasks, localization tasks, chart caches, schedules, and settings |
+| `backend/app/db.py` & `models.py` | SQLAlchemy 2.0 engine (`check_same_thread=False`, `busy_timeout=5000`) and tables for media, downloads, localization, uploads, chart caches, schedules, agent workflows and settings |
+| `backend/app/agent/` & `api/agent.py` | MCP discovery and production tools with separate owner review. The external agent uses the [operator Skill](../guide/agent.md) for a sweep. The server advances submitted work independently. |
 | `backend/app/uploader/` | Resolves media, generates metadata, submits uploads, and tracks receipts and uncertain submissions |
 | `backend/app/downloader/urlnorm.py` | Extracts HTTP(S) links and expands supported Douyin and TikTok short links |
 | `backend/app/downloader/options.py` | `DownloadOptions` validation, format selector synthesis (`build_format_selector`), and canonical ID extraction (`parse_source_id`, `equivalent_source_ids`) |
@@ -77,6 +78,10 @@ The pipeline uses eligible downloaded or embedded text subtitles first and trans
 Batch scratch files live under `<library>/.tmp/localizations/<batch_id>/`. Completed SRT, VTT, and optional dubbed MP4 files are published under `<library>/localizations/<video_id>/<batch_id>/<task_id>/`. Pending tasks survive a restart, and interrupted running tasks become failed and can be retried. Deleting a video removes its localization records and attempts to remove its generated files when file deletion is requested.
 
 See [provider settings](./configuration.md#localization-config) and the [localization API](./api.md#localizations-api).
+
+### Agent workflow records
+
+`agent_creator_observations` stores creator IDs from providers. `agent_trend_samples` records distinct chart observations. `agent_workflows` links downloads, localization and uploads by a unique request ID. Removing a video preserves the workflow record. A draft with missing assets can still be canceled. Enabling MCP starts periodic checks of submitted work. The client initiates each new research sweep.
 
 ## 6. Legacy database migration {#database-migration}
 

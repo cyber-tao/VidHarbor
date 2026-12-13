@@ -101,6 +101,8 @@ Docker 需先启用 `docker-compose.yml` 注释中的只读挂载。若日志提
 | `BIND_IP` | `0.0.0.0` | 宿主机监听网卡 IP（仅本机访问可设为 `127.0.0.1`） |
 | `TZ` | `Asia/Shanghai` | 容器时区 |
 | `TOKEN` | *(空)* | 可选访问令牌，注入为容器内 `VIDHARBOR_TOKEN` |
+| `MCP_TOKEN` | *(空)* | 独立的 Bearer 令牌，映射到 `VIDHARBOR_MCP_TOKEN`。需同时设置 `TOKEN`，详见 [Agent 接入](../guide/agent.md)。 |
+| `MCP_HOSTS` | *(空)* | `/mcp` 额外允许的 Host 请求头，多个值用逗号分隔。映射到 `VIDHARBOR_MCP_HOSTS`。 |
 | `GPU` | `auto` | 硬件转码模式（`auto`、`nvidia`、`intel`、`cpu`） |
 | `WITH_EVIL0CTAL` | `1` | `1` 自动部署并接线 Evil0ctal v5 兜底栈；`0` 跳过 |
 | `EVIL0CTAL_BASE_URL` | 独立运行默认 `http://host.docker.internal:8000`；脚本联动为 `http://api:8000` | 注入为 `VIDHARBOR_EVIL0CTAL__BASE_URL` |

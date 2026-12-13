@@ -101,6 +101,8 @@ The scripts read nonempty process variables before `.env`. The scripts use `GPU`
 | `BIND_IP` | `0.0.0.0` | Host interface IP (`127.0.0.1` for localhost-only) |
 | `TZ` | `Asia/Shanghai` | Container timezone |
 | `TOKEN` | *(empty)* | Optional access token mapped to `VIDHARBOR_TOKEN` |
+| `MCP_TOKEN` | *(empty)* | Separate bearer token mapped to `VIDHARBOR_MCP_TOKEN`. Requires `TOKEN`. See [Agent setup](../guide/agent.md). |
+| `MCP_HOSTS` | *(empty)* | Additional allowed Host headers for `/mcp`, separated by commas. Maps to `VIDHARBOR_MCP_HOSTS`. |
 | `GPU` | `auto` | Hardware transcoding mode (`auto`, `nvidia`, `intel`, `cpu`) |
 | `WITH_EVIL0CTAL` | `1` | `1` deploys and wires the Evil0ctal v5 stack; `0` skips it |
 | `EVIL0CTAL_BASE_URL` | `http://host.docker.internal:8000` (standalone) or `http://api:8000` (with `WITH_EVIL0CTAL=1`) | Mapped to `VIDHARBOR_EVIL0CTAL__BASE_URL` |

@@ -10,8 +10,8 @@ VidHarbor 将四平台热门榜单浏览、多选批量下载与 APScheduler 定
 
 | 平台 | 分类 | 支持的时间周期 | 数据源与多级降级链路 |
 | --- | --- | --- | --- |
-| **哔哩哔哩 (`bilibili`)** | `全站` (`all`)、8 个分区（`动画`、`音乐`、`游戏`、`娱乐`、`知识`、`科技`、`电影`、`鬼畜`），以及 `每周必看` (`weekly`)、`入站必刷` (`precious`) | 全站/必看/必刷为 `综合` (`default`)；8 个分区支持 `综合`、`三日榜` (`3d`)、`周榜` (`week`) | 官方 `ranking/v2`、`ranking/region?day=3\|7`、`popular/series/one`（需扫码登录）与 `popular/precious` |
-| **YouTube (`youtube`)** | `热门`、`音乐`、`游戏`、`科技`、`影视`、`播客`，以及自定义关键词（`custom:<词>`） | `今日` (`day`)、`本周` (`week`)、`本月` (`month`，默认) | **第一级：** 配置 `youtube.api_key` 后走官方 Data API v3（`videos.list?chart=mostPopular` 或按播放量排序的 `search.list`）。<br>**第二级：** 免登录 InnerTube `/youtubei/v1/search` 并按相对发布时间过滤周期。<br>**第三级：** `yt-dlp` 搜索页 flat 提取 |
+| **哔哩哔哩 (`bilibili`)** | `全站` (`all`)、8 个分区（`动画`、`音乐`、`游戏`、`娱乐`、`知识`、`科技`、`电影`、`鬼畜`）、`每周必看` (`weekly`)、`入站必刷` (`precious`) 和关键词 (`custom:<词>`) | 全站/必看/必刷/关键词为 `综合` (`default`)；8 个分区支持 `综合`、`三日榜` (`3d`)、`周榜` (`week`) | 官方 `ranking/v2`、`ranking/region?day=3\|7`、`popular/series/one`（需扫码登录）与 `popular/precious`。关键词通过 `search/type` 获取按播放量排序的第一页 |
+| **YouTube (`youtube`)** | `热门`、`音乐`、`游戏`、`科技`、`影视`、`播客`，以及自定义关键词（`custom:<词>`） | `今日` (`day`)、`本周` (`week`)、`本月` (`month`，默认)、`不限时间` (`all_time`) | **第一级：** 配置 `youtube.api_key` 后走官方 Data API v3（`videos.list?chart=mostPopular` 或按播放量排序的 `search.list`）。<br>**第二级：** 免登录 InnerTube `/youtubei/v1/search` 并按相对发布时间过滤周期。<br>**第三级：** `yt-dlp` 搜索页 flat 提取 |
 | **抖音 (`douyin`)** | `热搜榜` (`hot`，话题榜) + 自定义关键词视频搜索 (`custom:<词>`) | `实时` (`default`) | **热搜榜：** 官方 `aweme/v1/web/hot/search/list/`（返回热搜话题，点击卡片自动钻取该词的视频结果）。<br>**关键词视频搜索：** 应用内抖音 cookies + Evil0ctal `/tools/sign` 签名请求官方 `search/item` 接口 |
 | **TikTok (`tiktok`)** | `#funny`、`#music`、`#dance`、`#food`、`#gaming`、`#pets` + 自定义标签 (`custom:<tag>`) | `不限` (`default`) | 应用内 TikTok cookies + Evil0ctal `/tools/sign` 原生签名请求 `api/challenge/detail/` 与 `api/challenge/item_list/`（自动携带必填的 19 位随机 `device_id`） |
 
@@ -21,7 +21,7 @@ VidHarbor 将四平台热门榜单浏览、多选批量下载与 APScheduler 定
 
 YouTube 榜单的「今日」「本周」「本月」分别按最近 1、7、31 天计算。可用条目偏少或无法确认发布时间时，手动浏览可能出现超出周期的条目，页面会说明限制。选择以上周期时，定时抓取只下载能确认发布时间处于所选周期的条目。
 
-YouTube 的「不限时间」(`all_time`) 移除发布时间限制，适合搜索经典旧片。哔哩哔哩支持 `custom:<关键词>`，通过 `search/type` 获取按播放量排序的首批视频。更多跨平台检索方式见 [Codex 热点运营](./agent.md)。
+搜索经典旧片可选择「不限时间」。跨平台选题见 [Codex 热点运营](./agent.md)。
 
 ## 2. 批量选择下载与单次下载选项 {#batch-download}
 

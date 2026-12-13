@@ -8,7 +8,8 @@ VidHarbor 采用单进程 Python 3.11+（`FastAPI` + `uvicorn`）与 Vue 3 单�
 | --- | --- |
 | `backend/app/main.py` | FastAPI 生命周期管理、启动依赖自检、API 路由挂载与前端构建产物 SPA 回退托管 |
 | `backend/app/config.py` | 三层配置合并（`config.toml` < `VIDHARBOR_*` 环境变量 < SQLite `app_settings`）、平台专属 cookies 路径解析与时区校验 |
-| `backend/app/db.py` 与 `models.py` | SQLAlchemy 2.0 引擎（`check_same_thread=False`、`busy_timeout=5000`），存储视频、字幕、标签、下载任务、本地化任务、榜单缓存、定时任务和设置 |
+| `backend/app/db.py` 与 `models.py` | SQLAlchemy 2.0 引擎（`check_same_thread=False`、`busy_timeout=5000`），存储媒体、下载、本地化、上传、榜单缓存、定时任务、Agent 工作流及设置 |
+| `backend/app/agent/` 与 `api/agent.py` | MCP 提供选题与制作工具，控制台单独审批。外部 Agent 使用 [运营 Skill](../guide/agent.md) 发起一轮选题，服务端独立推进已提交的工作流。 |
 | `backend/app/uploader/` | 解析媒体与字幕、生成元数据、适配平台上传、记录提交回执和待核对状态 |
 | `backend/app/downloader/urlnorm.py` | 提取 HTTP(S) 链接并展开支持的抖音、TikTok 短链 |
 | `backend/app/downloader/options.py` | `DownloadOptions` 校验、`yt-dlp` 格式选择器拼装（`build_format_selector`）与规范视频 ID 提取（`parse_source_id`、`equivalent_source_ids`） |
@@ -77,6 +78,10 @@ VidHarbor 将网络下载并发与耗时的 CPU/GPU 转码并发完全解耦：
 临时文件位于 `<library>/.tmp/localizations/<batch_id>/`。任务完成后，SRT、VTT 及配音 MP4 写入 `<library>/localizations/<video_id>/<batch_id>/<task_id>/`。服务器重启后继续处理排队任务，中断的运行中任务标为失败，可重试。删除视频会移除关联任务记录，选择同时删除文件时也会尝试删除生成产物。
 
 具体选项和接口见[服务配置](./configuration.md#localization-config)及[字幕翻译与配音 API](./api.md#localizations-api)。
+
+### Agent 工作流与记录
+
+`agent_creator_observations` 保存平台返回的创作者 ID，`agent_trend_samples` 保存不同抓取时刻的榜单读数。`agent_workflows` 用唯一请求 ID 关联下载、本地化和上传记录。删除视频后仍保留工作流记录，待审稿缺少素材时只能取消。MCP 默认关闭，启用后定时检查已提交任务，下一轮选题由客户端触发。
 
 ## 6. 旧库迁移 {#database-migration}
 

@@ -4,7 +4,9 @@
 
 ## 连接 Codex
 
-1. 在 VidHarbor 主机配置两个不同的随机密钥。Docker Compose 在本机 `.env` 中设置 `TOKEN`、`MCP_TOKEN`。裸机使用环境变量 `VIDHARBOR_TOKEN`、`VIDHARBOR_MCP_TOKEN`。MCP 令牌至少 32 个 ASCII 字符，建议每个密钥分别用 `python -c "import secrets; print(secrets.token_urlsafe(32))"` 生成。重启服务后生效。控制台仍用原有令牌。不要把令牌提交到 Git、写进对话或让 Agent 读取服务端密钥。
+1. 为控制台和 MCP 设置不同的令牌。MCP 令牌至少 32 个可打印 ASCII 字符，不含空格。可分别用 `python -c "import secrets; print(secrets.token_urlsafe(32))"` 生成。不要把令牌提交到 Git 或写进对话。
+   - **Docker Compose**。在 `.env` 设置 `TOKEN` 和 `MCP_TOKEN`。在已配置的项目目录运行 `docker compose up -d --no-deps --wait vidharbor` 使环境变量生效。若同时升级源码，加上 `--build`。仅重启容器会保留旧环境变量。
+   - **裸机**。设置环境变量 `VIDHARBOR_TOKEN` 和 `VIDHARBOR_MCP_TOKEN`，然后重启服务。
 2. 本机连接使用 `http://127.0.0.1:8666/mcp`，传输为 Streamable HTTP。默认仅接受回环 Host 和无 Origin 的客户端请求。跨机器时使用可信的 HTTPS 反向代理。在 Compose 的 `MCP_HOSTS` 或裸机的 `VIDHARBOR_MCP_HOSTS` 添加代理转发的 Host，含非默认端口，多个用逗号分隔。限制访问来源。单独的管理令牌和 MCP 令牌缺一不可。
 3. 仅把 MCP 令牌提供给客户端进程的 `VIDHARBOR_MCP_TOKEN` 环境变量。按 [Codex MCP 说明](https://developers.openai.com/codex/mcp/) 把下面的配置加入受信任的客户端配置，按需调整地址。
 
@@ -67,11 +69,14 @@ default_tools_approval_mode = "writes"
 
 Skill 每次执行一轮，持续选题需要宿主按计划启动 Agent。可在已配置好的环境中用 [codex exec](https://developers.openai.com/codex/noninteractive/) 验证只读选题。需要交互确认的写操作可能被非交互运行取消。专用无人值守客户端应只为已授权的工具设置许可，服务端仍执行授权和预算检查。不要给日常客户端放开所有写操作。
 
-仓库支持真实 Codex CLI 的双向隔离验收。在 `backend` 下使用已登录的 Codex，确保已安装 FFmpeg 与 FFprobe。在 PowerShell 中执行以下命令，会消耗两次 Codex 会话的用量。
+双向隔离验收需要 FFmpeg、FFprobe 和已登录的 Codex CLI。先运行 `codex --version`，若默认命令不可用，改用可运行的可执行文件绝对路径。在 `backend` 下通过 PowerShell 运行以下命令，会消耗两次 Codex 会话的用量。
 
 ```powershell
-$env:CODEX_VIDHARBOR_E2E = (Get-Command codex).Source
-uv run --locked pytest -q -s tests/test_agent.py::test_codex_operator
+$previous = $env:CODEX_VIDHARBOR_E2E
+try {
+    $env:CODEX_VIDHARBOR_E2E = (Get-Command codex).Source
+    uv run --locked pytest -q -s tests/test_agent.py::test_codex_operator
+} finally { $env:CODEX_VIDHARBOR_E2E = $previous }
 ```
 
 此验收只向 Codex 发送合成场景，使用独立临时库、临时令牌和回环端口。榜单、下载来源、翻译、语音合成和平台请求使用测试替身，实际运行 MCP、入库、FFmpeg 混音导出和审核流程。测试只给临时客户端的建单工具配置许可，要求零上传。默认 `pytest` 跳过这两个外部会话。

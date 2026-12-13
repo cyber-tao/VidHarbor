@@ -56,7 +56,7 @@ Douyin's web APIs enforce `a_bogus` request signatures that frequently block `yt
 When `WITH_EVIL0CTAL=1` (the default in `.env`), `./deploy.sh` / `.\deploy.ps1`:
 
 - Clones `Evil0ctal/Douyin_TikTok_Download_API` into `tools/dtk`.
-- Generates random credentials in `tools/dtk/.env` and starts its 4-container stack (`postgres`, `redis`, `api`, and `browser`).
+- Generates random credentials in `tools/dtk/.env` and starts the upstream Compose stack with `--profile browser`. The services depend on the Evil0ctal version.
 - With no explicit URL or key, the scripts attempt initial setup and create a scoped `douyin:read` + `tiktok:read` key. The shared Compose network supplies `http://api:8000`. The scripts fill only a missing key for this managed address.
 
 The process environment takes priority over `.env`. Set `WITH_EVIL0CTAL=0` to skip managing the stack, including updates and shutdowns. This setting leaves existing containers running and does not switch off the application's fallback setting. Set `EVIL0CTAL_BASE_URL` and `EVIL0CTAL_API_KEY` for a separate instance.

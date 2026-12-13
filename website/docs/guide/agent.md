@@ -4,7 +4,9 @@ Find leads in a destination market and search for recent or archival material in
 
 ## Connect a client
 
-1. Configure two distinct random secrets on the server. For Compose, set `TOKEN` and `MCP_TOKEN` in the local `.env`. For a bare installation set `VIDHARBOR_TOKEN` and `VIDHARBOR_MCP_TOKEN`. The MCP token needs at least 32 ASCII characters. Generate each separately, for example with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Restart the server. Keep credentials out of Git and prompts.
+1. Set distinct console and MCP credentials. Use at least 32 printable ASCII characters without spaces for the MCP token. Generate each secret separately with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Keep them out of Git and prompts.
+   - **Compose**. Set `TOKEN` and `MCP_TOKEN` in `.env`. From the configured project directory run `docker compose up -d --no-deps --wait vidharbor` to apply environment changes. Add `--build` when upgrading from source. A container restart alone keeps the original environment.
+   - **Bare installation**. Set `VIDHARBOR_TOKEN` and `VIDHARBOR_MCP_TOKEN` and restart the server.
 2. Connect to `http://127.0.0.1:8666/mcp` using Streamable HTTP. The endpoint defaults to loopback Host headers and clients without an Origin. For remote access use a trusted HTTPS reverse proxy, restrict network access, and add the forwarded Host including any non-default port to `MCP_HOSTS` in Compose or `VIDHARBOR_MCP_HOSTS` on bare metal. Separate multiple hosts with commas. The endpoint stays disabled unless both credentials are configured.
 3. Give the client process only the MCP credential using the environment variable `VIDHARBOR_MCP_TOKEN`. Add this entry to your trusted [Codex MCP configuration](https://developers.openai.com/codex/mcp/), adjusting the URL if needed.
 
@@ -67,11 +69,14 @@ One plan covers one source and one language, with multiple distinct platforms. A
 
 One Skill invocation runs one sweep. The host can schedule additional invocations. Use [codex exec](https://developers.openai.com/codex/noninteractive/) for read-only research. Non-interactive sessions may cancel writes that require confirmation. Give dedicated unattended clients permission only for the intended tools. Server-side grants and limits still apply.
 
-For an opt-in test using two real Codex sessions, install FFmpeg and FFprobe, sign in to Codex CLI, and run this in PowerShell from `backend`. These sessions consume Codex usage.
+For an opt-in test using two real Codex sessions, install FFmpeg and FFprobe, sign in to Codex CLI, and verify `codex --version`. Run this in PowerShell from `backend`. If your default launcher fails, substitute the path to a working executable. These sessions consume Codex usage.
 
 ```powershell
-$env:CODEX_VIDHARBOR_E2E = (Get-Command codex).Source
-uv run --locked pytest -q -s tests/test_agent.py::test_codex_operator
+$previous = $env:CODEX_VIDHARBOR_E2E
+try {
+    $env:CODEX_VIDHARBOR_E2E = (Get-Command codex).Source
+    uv run --locked pytest -q -s tests/test_agent.py::test_codex_operator
+} finally { $env:CODEX_VIDHARBOR_E2E = $previous }
 ```
 
 The test sends synthetic scenarios to Codex and uses a temporary database, loopback server and test tokens. Providers for charts, downloads, translation, speech and uploads are replaced. MCP, ingestion, FFmpeg mixing and export run locally. Only the test client's creation tool receives a per-run approval. The test requires zero uploads. Ordinary pytest runs skip both external sessions.

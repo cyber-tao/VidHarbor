@@ -1,6 +1,6 @@
 # REST 与 SSE 接口参考
 
-接口由 `backend/app/main.py` 的 FastAPI 应用提供（版本 `0.6.0`）。任务时间戳使用带时区偏移量的 ISO 8601 格式，如 `2026-10-24T02:00:00.000+00:00`。
+接口由 `backend/app/main.py` 的 FastAPI 应用提供（版本 `0.7.0`）。任务时间戳使用带时区偏移量的 ISO 8601 格式，如 `2026-10-24T02:00:00.000+00:00`。
 
 ## 1. 访问令牌与会话鉴权 (`backend/app/api/access.py`) {#auth-session}
 
@@ -11,7 +11,7 @@
 
 | 方法与路径 | 是否需鉴权 | 说明 |
 | --- | --- | --- |
-| `GET /api/health` | 否 | 健康检查，返回 `{"ok": true, "version": "0.6.0"}` |
+| `GET /api/health` | 否 | 健康检查，返回 `{"ok": true, "version": "0.7.0"}` |
 | `GET /api/auth/session` | 否 | 返回 `{"required": bool, "authenticated": bool}` |
 | `POST /api/auth/session` | 否 | 请求体 `{"token":"..."}`。下发 `vidharbor_session` Cookie，设有 `HttpOnly`、`SameSite=Strict`，最长保存 365 天，HTTPS 下附加 `Secure`。服务端更换令牌后原会话失效。 |
 
@@ -114,7 +114,7 @@
 
 | 方法与路径 | 参数 / 请求体 | 响应与行为说明 |
 | --- | --- | --- |
-| `GET /api/uploads/platforms` | — | 返回 4 平台能力限制、分类目录与当前 Cookies/Playwright 就绪状态；`guarded_visibilities` 列出使用专用草稿操作或在提交前确认已选可见性的非公开模式。 |
+| `GET /api/uploads/platforms` | — | 返回四平台能力、分类、登录就绪状态和账号版本。`agent_enabled` 决定是否显示 Agent 待审稿入口。`guarded_visibilities` 列出使用专用草稿操作或在提交前确认可见性的非公开模式。 |
 | `POST /api/uploads/platforms/{platform}/check` | — | 主动校验平台登录态（B站在线验证并刷新最新分区缓存） |
 | `GET /api/uploads/sources/{video_id}` | — | 列出指定视频可用的本地化配音、库内字幕与 LLM 配置状态 |
 | `POST /api/uploads/generate-metadata` | `video_id`、`platform`、`language` 等 | 调用已配置 LLM 预览生成平台元数据并按字数/标签上限清洗 |

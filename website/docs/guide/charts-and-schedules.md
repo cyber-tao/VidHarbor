@@ -10,8 +10,8 @@ Each platform exposes different ranking dimensions. The **Trending Charts** page
 
 | Platform | Categories | Supported Periods | Upstream Source & Fallback Chain |
 | --- | --- | --- | --- |
-| **Bilibili** | `All` (`all`), 8 regions (`Anime`, `Music`, `Gaming`, `Entertainment`, `Knowledge`, `Tech`, `Movies`, `Kichiku`), plus `Weekly Must-Watch` (`weekly`) and `All-Time Classics` (`precious`) | `Overall` (`default`) for all; `3-Day` (`3d`) and `Weekly` (`week`) for the 8 regions | Official `ranking/v2`, `ranking/region?day=3\|7`, `popular/series/one` (requires Bilibili login), and `popular/precious` |
-| **YouTube** | `Trending`, `Music`, `Gaming`, `Tech`, `Movies & TV`, `Podcasts`, plus custom keyword search (`custom:<keyword>`) | `Today` (`day`), `This Week` (`week`), `This Month` (`month`, default) | **Tier 1:** Official YouTube Data API v3 (`videos.list?chart=mostPopular` or `search.list` by viewCount) when `youtube.api_key` is set.<br>**Tier 2:** Login-free InnerTube `/youtubei/v1/search` filtered by relative publish time.<br>**Tier 3:** `yt-dlp` flat search extraction |
+| **Bilibili** | `All` (`all`), 8 regions (`Anime`, `Music`, `Gaming`, `Entertainment`, `Knowledge`, `Tech`, `Movies`, `Kichiku`), `Weekly Must-Watch` (`weekly`), `All-Time Classics` (`precious`) and keyword search (`custom:<keyword>`) | `Overall` (`default`) for all; `3-Day` (`3d`) and `Weekly` (`week`) for the 8 regions | Official `ranking/v2`, `ranking/region?day=3\|7`, `popular/series/one` (requires Bilibili login), and `popular/precious`. Keyword search uses the first page of `search/type` ordered by plays. |
+| **YouTube** | `Trending`, `Music`, `Gaming`, `Tech`, `Movies & TV`, `Podcasts`, plus custom keyword search (`custom:<keyword>`) | `Today` (`day`), `This Week` (`week`), `This Month` (`month`, default), `All Time` (`all_time`) | **Tier 1:** Official YouTube Data API v3 (`videos.list?chart=mostPopular` or `search.list` by viewCount) when `youtube.api_key` is set.<br>**Tier 2:** Login-free InnerTube `/youtubei/v1/search` filtered by relative publish time.<br>**Tier 3:** `yt-dlp` flat search extraction |
 | **Douyin** | `Hot Search` (`hot`, topic list) + custom keyword video search (`custom:<keyword>`) | `Live` (`default`) | **Hot Search:** Official `aweme/v1/web/hot/search/list/` (topic items; clicking a topic drills into its video search).<br>**Video Search:** Official `aweme/v1/web/search/item/` signed via Evil0ctal `/tools/sign` + Douyin cookies |
 | **TikTok** | `#funny`, `#music`, `#dance`, `#food`, `#gaming`, `#pets` + custom hashtag (`custom:<tag>`) | `All Time` (`default`) | Official `api/challenge/detail/` → `api/challenge/item_list/` (with required 19-digit `device_id`) signed via Evil0ctal `/tools/sign` + TikTok cookies |
 
@@ -21,7 +21,7 @@ Chart responses are cached in SQLite (`charts_cache`) for **30 minutes (`TTL_SEC
 
 YouTube's day, week, and month options use rolling windows of 1, 7, and 31 days. When few results match or publication dates are unavailable, manual browsing may show additional results with a warning. Scheduled downloads using these windows only include items with a known publication age inside the selected window.
 
-YouTube's `all_time` removes the date filter for archive searches. Bilibili accepts `custom:<keyword>` and uses `search/type` to get the first page ordered by plays. See [Codex & MCP workflows](./agent.md) for cross-market discovery.
+Select All Time to search the YouTube archive without a date filter. See [Codex & MCP workflows](./agent.md) for cross-market discovery.
 
 ## 2. Batch Download & Per-Task Options {#batch-download}
 

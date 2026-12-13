@@ -56,7 +56,7 @@ Docker 镜像内置的 Debian Bookworm `ffmpeg` 不包含 AMD AMF 专有编码�
 默认 `WITH_EVIL0CTAL=1` 时，`./deploy.sh` / `.\deploy.ps1` 会全自动完成：
 
 - 克隆 `Evil0ctal/Douyin_TikTok_Download_API` 到 `tools/dtk`。
-- 在 `tools/dtk/.env` 生成随机密钥并启动 `postgres`、`redis`、`api`、`browser` 四个容器。
+- 在 `tools/dtk/.env` 生成随机密钥，按上游 Compose 的 `--profile browser` 启动服务。容器清单取决于所用的 Evil0ctal 版本。
 - 未显式指定地址和密钥时，脚本会尝试初始化并创建拥有 `douyin:read` 和 `tiktok:read` 权限的密钥。共享网络通过 Compose 提供地址 `http://api:8000`，脚本只为该托管地址补充缺失的密钥。
 
 进程环境变量优先于 `.env`。`WITH_EVIL0CTAL=0` 会跳过这套服务的部署、更新和停止，已经运行的容器仍会保留。应用内是否启用兜底由设置页单独控制。独立实例可通过 `EVIL0CTAL_BASE_URL` 和 `EVIL0CTAL_API_KEY` 指定。

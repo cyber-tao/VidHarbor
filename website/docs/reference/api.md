@@ -1,6 +1,6 @@
 # REST & SSE API Reference
 
-FastAPI serves these endpoints from `backend/app/main.py` (version `0.6.0`). Task timestamps use ISO 8601 with an explicit offset, such as `2026-10-24T02:00:00.000+00:00`.
+FastAPI serves these endpoints from `backend/app/main.py` (version `0.7.0`). Task timestamps use ISO 8601 with an explicit offset, such as `2026-10-24T02:00:00.000+00:00`.
 
 ## 1. Authentication & Session (`backend/app/api/access.py`) {#auth-session}
 
@@ -11,7 +11,7 @@ When `VIDHARBOR_TOKEN` (`TOKEN` in `.env`) is set, every `/api/*` endpoint excep
 
 | Method & Path | Auth Required | Description |
 | --- | --- | --- |
-| `GET /api/health` | No | Returns `{"ok": true, "version": "0.6.0"}` |
+| `GET /api/health` | No | Returns `{"ok": true, "version": "0.7.0"}` |
 | `GET /api/auth/session` | No | Returns `{"required": bool, "authenticated": bool}` |
 | `POST /api/auth/session` | No | Submit `{"token":"..."}` to get the `vidharbor_session` cookie with `HttpOnly`, `SameSite=Strict`, a 365-day maximum age, and `Secure` over HTTPS. Changing the server token invalidates old cookies. |
 
@@ -114,7 +114,7 @@ Upload snapshots include `account_revision`, `execution_id`, and microsecond tim
 
 | Method & Path | Parameters / Body | Response & Behavior |
 | --- | --- | --- |
-| `GET /api/uploads/platforms` | — | Lists capabilities, category catalogs, and Cookie/Playwright readiness for all 4 platforms. `guarded_visibilities` lists the non-public modes that use a draft-specific action or validate the selection before posting. |
+| `GET /api/uploads/platforms` | — | Returns capabilities, categories, account readiness and revisions. `agent_enabled` controls the Agent reviews entry. `guarded_visibilities` lists non-public modes with a draft action or visibility check before posting. |
 | `POST /api/uploads/platforms/{platform}/check` | — | Verifies login state (checks Bilibili session live and refreshes category cache) |
 | `GET /api/uploads/sources/{video_id}` | — | Lists available dubbed tracks, subtitles, and LLM readiness for a library video |
 | `POST /api/uploads/generate-metadata` | `video_id`, `platform`, `language`, etc. | Generates and sanitizes platform-specific title, category, description, and tags with the configured LLM |

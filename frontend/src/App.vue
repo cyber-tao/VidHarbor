@@ -257,7 +257,7 @@ const nav = computed(() => [
               <span class="inline-block h-1.5 w-1.5 rounded-full" :class="events.connected ? 'bg-emerald-400' : 'bg-zinc-600'"></span>
               {{ events.connected ? t('app.sseConnected') : t('app.sseDisconnected') }}
             </div>
-            <div class="mt-1">VidHarbor v0.6.0</div>
+            <div class="mt-1">VidHarbor v0.7.0</div>
           </div>
         </aside>
 
