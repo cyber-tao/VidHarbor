@@ -181,7 +181,7 @@ const MESSAGES = {
       refreshing: '刷新中…',
       refresh: '刷新榜单',
       downloadSelected: '下载所选 ({n})',
-      customYoutube: '自定义关键词，如「AI」…',
+      customKeyword: '自定义关键词，如「AI」…',
       customDouyin: '自定义关键词，如「猫咪」…',
       customTiktok: '自定义标签，如 cats…',
       searchBtn: '查询',
@@ -965,7 +965,7 @@ const MESSAGES = {
       refreshing: 'Refreshing…',
       refresh: 'Refresh Chart',
       downloadSelected: 'Download Selected ({n})',
-      customYoutube: 'Custom keyword, e.g. "AI"…',
+      customKeyword: 'Custom keyword, e.g. "AI"…',
       customDouyin: 'Custom keyword, e.g. "cats"…',
       customTiktok: 'Custom hashtag, e.g. cats…',
       searchBtn: 'Search',
@@ -1693,6 +1693,7 @@ const PERIOD_EN = {
   week: 'Weekly',
   day: 'Today',
   month: 'This Month',
+  all_time: 'All Time',
 }
 
 export function tPeriod(id, fallbackName = '', platform = '') {

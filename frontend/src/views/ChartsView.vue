@@ -49,20 +49,20 @@ function pickPeriod(p) { load(platform.value, category.value, p.id) }
 function applyCustom() {
   const kw = customText.value.trim()
   if (!kw) return
-  load(platform.value, `custom:${kw}`)
+  load(platform.value, `custom:${kw}`, period.value)
   customText.value = ''
 }
 
 const items = computed(() => data.value?.items ?? [])
 const currentCategory = computed(() =>
-  (data.value?.categories ?? []).find((c) => c.id === category.value))
+  (data.value?.categories ?? []).find((c) => category.value.startsWith('custom:') ? c.allow_custom : c.id === category.value))
 const periods = computed(() => currentCategory.value?.periods ?? [])
 const allowCustom = computed(() =>
   (data.value?.categories ?? []).some((c) => c.allow_custom))
 const customPlaceholder = computed(() =>
-  platform.value === 'youtube' ? t('charts.customYoutube')
+  platform.value === 'tiktok' ? t('charts.customTiktok')
   : platform.value === 'douyin' ? t('charts.customDouyin')
-  : t('charts.customTiktok'))
+  : t('charts.customKeyword'))
 const selectedUrls = computed(() => Object.values(selected.value).map((i) => i.url))
 const downloadableItems = computed(() => items.value.filter((i) => i.downloadable))
 const allSelected = computed(() =>

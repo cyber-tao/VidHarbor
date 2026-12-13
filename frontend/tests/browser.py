@@ -173,10 +173,13 @@ class Fixtures:
         if path == "/api/tags":
             return {"tags": [{"name": "beta", "count": 3}]}
         if path.startswith("/api/charts/"):
+            youtube = path.endswith("/youtube")
+            periods = [{"id": "month", "name": "本月"}, {"id": "all_time", "name": "不限时间"}] if youtube else []
             return {
-                "category": "all", "period": "default",
+                "category": query.get("category", ["all"])[0],
+                "period": query.get("period", ["month" if youtube else "default"])[0],
                 "items": [{"source_id": "1", "title": "Chart entry", "url": "https://example.invalid/", "downloadable": True}],
-                "categories": [{"id": "all", "name": "All", "periods": []}],
+                "categories": [{"id": "all", "name": "All", "periods": periods, "allow_custom": True}],
             }
         if path == "/api/schedules":
             return {"schedules": [{
@@ -371,6 +374,21 @@ def check_lists(page: Page, fixtures: Fixtures):
     expect(page.get_by_text("offline").first).to_be_visible()
     expect(page.get_by_text("Chart entry")).to_have_count(0)
     fixtures.fail.remove("/api/charts/youtube")
+
+    go(page, "/charts", "en")
+    keyword = page.get_by_placeholder(re.compile("Custom keyword"))
+    expect(keyword).to_be_visible()
+    page.get_by_role("button", name="YouTube").click()
+    page.get_by_role("button", name="All Time", exact=True).click()
+    keyword.fill("archive")
+    with page.expect_request("**/api/charts/youtube?*") as search:
+        keyword.press("Enter")
+    params = parse_qs(urlsplit(search.value.url).query)
+    assert params["category"] == ["custom:archive"] and params["period"] == ["all_time"]
+    with page.expect_request("**/api/charts/youtube?*") as change:
+        page.get_by_role("button", name="This Month", exact=True).click()
+    params = parse_qs(urlsplit(change.value.url).query)
+    assert params["category"] == ["custom:archive"] and params["period"] == ["month"]
 
     go(page, "/schedules")
     page.get_by_text("编辑", exact=True).click()
